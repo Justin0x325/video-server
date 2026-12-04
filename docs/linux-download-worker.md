@@ -135,6 +135,8 @@ python3 scripts/test_api.py --url https://api.example.com/hg --token-file ./api-
 
 搜索下一页时沿用 `q`、`source` 和上次返回的 `channel`，页码取 `nextPage`。如果返回了 `cursor`，将其序列化成 JSON 字符串作为查询参数。新建请求返回 `202`。两个提交接口都支持 `Idempotency-Key`。相同键与相同参数返回原批次，不同参数返回 `409`。不同键会重新核对分集并复用仍有效的本地文件或既有队列任务。
 
+删除成品后重新提交同一部剧，旧批次保留已完成分集的历史计数，新批次显示重新下载进度。重新下载期间，旧批次详情中仅有历史完成状态的分集省略 `fileId`。成品读取接口仍按本地文件的校验结果决定是否可读。
+
 分类批次以首次出现的整剧 ID 去重，`maxSeries` 统计本轮选中的剧数。达到任一上限即停止扫描，随后处理这一轮已选短剧。若在半页达到剧数上限，会保存这一页的剩余短剧。下一轮处理这半页时占用当前轮的一页配额，累计从上游成功读取的 `pagesScanned` 保持原值。`scan.canContinue` 为真时，可以发送 `{"round":2,"maxPages":2,"maxSeries":25}` 从检查点继续。重复发送相同轮次和参数会返回同一轮的结果。`scan.stopReason` 能区分达到上限、目录到尾、连续重复页和目录读取失败。`admission.existing`、`admission.shared` 和 `admission.downloaded` 分别统计本地复用、沿用队列和本批次实际已下载的分集数。
 
 下载提交、分类扫描和增量核对在后台运行。开始后使用响应头 `Location` 查询到 `phase`、下载计数及分集状态。`phase: settled` 表示已处理完入队，本批次仍可能在下载。暂停期间 `counts.held` 统计因没有活动批次需要而停住的分集。取消是终态，后续可创建新批次复用已有文件。

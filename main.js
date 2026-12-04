@@ -2356,6 +2356,10 @@ function durableBatchTasks(state, job, tasksById, ownTasks) {
   return [...attached].map(id => tasksById.get(id)).filter(Boolean);
 }
 
+function hasHistoricalCompletion(state, batchId, completed, task) {
+  return completed.has(task.id) && !state.taskConsumers(task).includes(batchId);
+}
+
 function indexDurableBatchTasks() {
   const byId = new Map(), own = new Map();
   for (const task of downloadTasks) {
@@ -2450,7 +2454,12 @@ function serviceDownloadBackend(state) {
     return job?.origin?.kind === 'service' ? job : null;
   };
   const tasksFor = (job, { byId, own } = indexDurableBatchTasks()) => durableBatchTasks(state, job, byId, own);
-  const held = task => batchTaskHeld(task) && (task.resumeAfterRestart || task.retryAt || isTaskInFlight(task));
+  const taskHistory = (job, tasks) => {
+    const completed = state.completedTaskIds(job.id);
+    return tasks.map(task => task.status !== 'completed' && hasHistoricalCompletion(state, job.id, completed, task)
+      ? { id: task.id, hongguoInfo: task.hongguoInfo, status: 'completed', historicalCompletion: true } : task);
+  };
+  const held = task => !task.historicalCompletion && batchTaskHeld(task) && (task.resumeAfterRestart || task.retryAt || isTaskInFlight(task));
   const summarizeJob = (job, tasks, series) => {
     const counts = { queued: 0, downloading: 0, completed: 0, retrying: 0, failed: 0, held: 0 };
     for (const task of tasks) {
@@ -2635,7 +2644,7 @@ function serviceDownloadBackend(state) {
       if (!batches.length) return { jobs: [], nextBefore };
       const taskIndex = indexDurableBatchTasks();
       const seriesById = new Map(seriesRegistry.map(series => [series.series_id, series]));
-      const jobs = batches.map(job => summarizeJob(job, tasksFor(job, taskIndex), seriesById.get(job.origin.seriesId)));
+      const jobs = batches.map(job => summarizeJob(job, taskHistory(job, tasksFor(job, taskIndex)), seriesById.get(job.origin.seriesId)));
       return { jobs, nextBefore };
     },
     getJobSeries(id, { offset, limit }) {
@@ -2655,7 +2664,7 @@ function serviceDownloadBackend(state) {
       if (!job) return null;
       const seriesId = job.origin.seriesId;
       const series = seriesRegistry.find(item => item.series_id === seriesId);
-      const tasks = tasksFor(job);
+      const tasks = taskHistory(job, tasksFor(job));
       const summary = summarizeJob(job, tasks, series);
       const category = summary.type === 'category';
       if (!category) tasks.sort((a, b) => a.hongguoInfo?.vid_index - b.hongguoInfo?.vid_index);
@@ -2666,7 +2675,7 @@ function serviceDownloadBackend(state) {
       const episodes = tasks.slice(offset, offset + episodeLimit).map(task => ({
         ...(category && { seriesId: task.hongguoInfo?.series_id, title: task.hongguoInfo?.series_title }),
         index: task.hongguoInfo?.vid_index, status: held(task) ? (job.cancelledAt ? 'cancelled' : 'paused') : task.status,
-        ...(task.status === 'completed' && { fileId: task.id, actualQuality: task.actualQuality || null }),
+        ...(task.status === 'completed' && !task.historicalCompletion && { fileId: task.id, actualQuality: task.actualQuality || null }),
         ...(task.retryAt && { retryAt: task.retryAt }),
         ...(task.error && { error: safeErrorText(task.error) }),
       }));
@@ -2731,7 +2740,9 @@ async function retryDownloadBatch(id) {
       }
       return confirmed.get(seriesId).get(String(vid)) === Number(vid_index);
     };
-    const eligible = task => task.status === 'failed' && !task.retryAt && matchesPreview(task);
+    const completed = state.completedTaskIds(job.id);
+    const eligible = task => task.status === 'failed' && !task.retryAt &&
+      !hasHistoricalCompletion(state, job.id, completed, task) && matchesPreview(task);
     let changed = [];
     for (let index = 0; index < candidates.length; index++) {
       if (index > 0 && index % 100 === 0) await new Promise(resolve => setImmediate(resolve));

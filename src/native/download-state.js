@@ -26,6 +26,9 @@ function openDownloadState(file) {
         batch TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (batch, task)
       );
       CREATE INDEX IF NOT EXISTS download_batch_task_owners ON download_batch_tasks (task, batch);
+      CREATE TABLE IF NOT EXISTS download_batch_task_completions (
+        batch TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (batch, task)
+      );
       CREATE TABLE IF NOT EXISTS download_task_consumers (
         task TEXT NOT NULL, attempt TEXT NOT NULL, batch TEXT NOT NULL, PRIMARY KEY (task, attempt, batch)
       );
@@ -68,7 +71,7 @@ function openDownloadState(file) {
       throw error;
     }
   }
-  function records(table, key, prepend = false, afterWrite) {
+  function records(table, key, prepend = false, { beforeWrite, afterWrite } = {}) {
     const columns = prepend ? 'rowid, id, payload' : 'id, payload';
     const values = prepend ? `(SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${table}), ?, ?` : '?, ?';
     const upsert = db.prepare(`INSERT INTO ${table} (${columns}) VALUES (${values}) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload`);
@@ -78,6 +81,7 @@ function openDownloadState(file) {
       for (const row of rows) {
         const id = row?.[key];
         if (id == null || String(id).length === 0) throw new Error('下载记录缺少唯一编号');
+        beforeWrite?.(row);
         statement.run(String(id), JSON.stringify(row));
         afterWrite?.(row);
       }
@@ -103,6 +107,11 @@ function openDownloadState(file) {
   const taskMembership = db.prepare('SELECT task FROM download_batch_tasks WHERE batch=? ORDER BY rowid');
   const taskBatches = db.prepare('SELECT batch FROM download_batch_tasks WHERE task=?');
   const readTask = db.prepare('SELECT payload FROM download_tasks WHERE id=?');
+  const readCompletedTask = db.prepare("SELECT payload FROM download_tasks WHERE id=? AND json_extract(payload, '$.status')='completed'");
+  const addTaskCompletion = db.prepare(`INSERT OR IGNORE INTO download_batch_task_completions
+    SELECT ?, ? WHERE EXISTS (SELECT 1 FROM download_batches WHERE id=?)`);
+  const completedTasks = db.prepare(`SELECT task FROM download_batch_task_completions WHERE batch=?
+    UNION SELECT task FROM download_batch_admissions WHERE batch=? AND kind IN ('existing', 'downloaded', 'repaired')`);
   const addConsumer = db.prepare('INSERT OR IGNORE INTO download_task_consumers VALUES (?, ?, ?)');
   const readConsumers = db.prepare('SELECT batch FROM download_task_consumers WHERE task=? AND attempt=?');
   const clearOldConsumers = db.prepare('DELETE FROM download_task_consumers WHERE task=? AND attempt<>?');
@@ -119,6 +128,7 @@ function openDownloadState(file) {
   const eraseBatch = db.prepare('DELETE FROM download_batches WHERE id=?');
   const eraseItems = db.prepare('DELETE FROM download_batch_items WHERE batch=?');
   const eraseMembership = db.prepare('DELETE FROM download_batch_tasks WHERE batch=?');
+  const eraseTaskCompletions = db.prepare('DELETE FROM download_batch_task_completions WHERE batch=?');
   const listItems = db.prepare('SELECT item, status, error FROM download_batch_items WHERE batch=? ORDER BY sequence LIMIT ? OFFSET ?');
   const countItemStatuses = db.prepare('SELECT status, COUNT(*) AS count FROM download_batch_items WHERE batch=? GROUP BY status');
   const findItem = db.prepare('SELECT 1 FROM download_batch_items WHERE batch=? AND series=?');
@@ -133,19 +143,34 @@ function openDownloadState(file) {
     confirmed=(SELECT json_object('id', ?, 'episodes', json(episodes)) FROM download_batch_check_items
       WHERE batch=item.batch AND series=item.series)
     WHERE batch=? AND series IN (SELECT series FROM download_batch_check_items WHERE batch=?)`);
-  const tasks = records('download_tasks', 'id', false, task => {
-    const { desktopBatchId: batch, desktopBatchRun: run, desktopBatchAdmission: kind, desktopBatchResult: result } = task;
-    if (!batch || !run || !kind || !['pending', 'completed'].includes(task.status)) return;
-    const row = readBatch.get(batch);
-    const job = row && JSON.parse(row.payload);
-    if (!job?.trackEpisodes || job.run !== run) return;
-    if (task.downloadAttempt && task.status === 'pending') {
-      clearOldConsumers.run(task.id, task.downloadAttempt);
-      addConsumer.run(task.id, task.downloadAttempt, batch);
-    }
-    addAdmission.run(batch, run, task.id, kind);
-    if (task.status === 'completed' && (result === 'existing' || result === 'downloaded'))
-      finishAdmission.run(result, result, batch, run, task.id);
+  function taskConsumers(task) {
+    const rows = task.downloadAttempt ? readConsumers.all(task.id, task.downloadAttempt) : legacyConsumers.all(task.id);
+    return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
+  }
+  function rememberTaskCompletion(task) {
+    for (const batch of taskConsumers(task)) addTaskCompletion.run(batch, task.id, batch);
+  }
+  const tasks = records('download_tasks', 'id', false, {
+    beforeWrite(task) {
+      if (task.status !== 'pending') return;
+      const previous = readCompletedTask.get(task.id);
+      if (previous) rememberTaskCompletion(JSON.parse(previous.payload));
+    },
+    afterWrite(task) {
+      if (task.status === 'completed') rememberTaskCompletion(task);
+      const { desktopBatchId: batch, desktopBatchRun: run, desktopBatchAdmission: kind, desktopBatchResult: result } = task;
+      if (!batch || !run || !kind || !['pending', 'completed'].includes(task.status)) return;
+      const row = readBatch.get(batch);
+      const job = row && JSON.parse(row.payload);
+      if (!job?.trackEpisodes || job.run !== run) return;
+      if (task.downloadAttempt && task.status === 'pending') {
+        clearOldConsumers.run(task.id, task.downloadAttempt);
+        addConsumer.run(task.id, task.downloadAttempt, batch);
+      }
+      addAdmission.run(batch, run, task.id, kind);
+      if (task.status === 'completed' && (result === 'existing' || result === 'downloaded'))
+        finishAdmission.run(result, result, batch, run, task.id);
+    },
   });
   const series = records('download_series', 'series_id', true);
   function saveItem(id, { item, offset, detail, status, error }) {
@@ -185,6 +210,7 @@ function openDownloadState(file) {
         if (!eraseBatch.run(id).changes) return false;
         eraseItems.run(id);
         eraseMembership.run(id);
+        eraseTaskCompletions.run(id);
         clearAdmissions.run(id);
         eraseCatalog.run(id);
         eraseCheck.run(id);
@@ -248,10 +274,12 @@ function openDownloadState(file) {
         if (batch.trackEpisodes) {
           for (const { taskId, kind } of admissions) {
             addAdmission.run(id, batch.run, taskId, kind);
+            if (kind === 'existing') addTaskCompletion.run(id, taskId, id);
             if (kind === 'shared') {
               const record = readTask.get(taskId);
               const task = record && JSON.parse(record.payload);
               if (task?.downloadAttempt) addConsumer.run(taskId, task.downloadAttempt, id);
+              if (task?.status === 'completed') addTaskCompletion.run(id, taskId, id);
             }
           }
         }
@@ -312,10 +340,8 @@ function openDownloadState(file) {
     },
     taskIds(id) { return taskMembership.all(id).map(row => row.task); },
     taskBatches(id) { return taskBatches.all(id).map(row => row.batch); },
-    taskConsumers(task) {
-      const rows = task.downloadAttempt ? readConsumers.all(task.id, task.downloadAttempt) : legacyConsumers.all(task.id);
-      return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
-    },
+    completedTaskIds(id) { return new Set(completedTasks.all(id, id).map(row => row.task)); },
+    taskConsumers,
   };
 }
 

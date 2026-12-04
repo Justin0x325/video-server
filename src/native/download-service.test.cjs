@@ -1,7 +1,62 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const os = require('node:os');
+const vm = require('node:vm');
 const { test } = require('node:test');
 const { startDownloadService } = require('./download-service');
+const { openDownloadState } = require('./download-state');
+
+test('history and batch detail keep an old completion when the same episode is downloaded again', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const original = 'a'.repeat(64), shared = 'b'.repeat(64), replacement = 'c'.repeat(64);
+  const seriesId = '7609630308928867352';
+  const item = { seriesId };
+  const entry = { item, status: 'submitted', offset: 1 };
+  for (const id of [original, shared, replacement]) {
+    state.createBatch({ id, run: id, phase: 'settled', trackEpisodes: true, origin: { kind: 'service', seriesId } }, [{ item }]);
+  }
+  const task = { id: 'same-episode', status: 'pending', desktopBatchId: original, desktopBatchRun: original,
+    desktopBatchAdmission: 'download', downloadAttempt: 'initial', hongguoInfo: { series_id: seriesId, vid_index: 1 } };
+  state.tasks.update([task]);
+  state.commitItem(original, entry, [task.id], 1, [{ taskId: task.id, kind: 'download' }]);
+  state.commitItem(shared, entry, [task.id], 0, [{ taskId: task.id, kind: 'shared' }]);
+  state.tasks.update([{ ...task, status: 'completed', desktopBatchResult: 'downloaded' }]);
+
+  const redownload = { ...task, desktopBatchId: replacement, desktopBatchRun: replacement,
+    desktopBatchAdmission: 'repair', downloadAttempt: 'replacement' };
+  state.tasks.update([redownload]);
+  state.commitItem(replacement, entry, [task.id], 1, [{ taskId: task.id, kind: 'repair' }]);
+  Object.assign(redownload, { status: 'downloading' });
+
+  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
+  const parts = [
+    source.slice(source.indexOf('function durableBatchTasks('), source.indexOf('function serviceHongguoCategory(')),
+    source.slice(source.indexOf('function serviceDownloadBackend('), source.indexOf('const batchActions =')),
+  ];
+  const backend = vm.runInNewContext(`${parts.join('\n')}\nserviceDownloadBackend(state);`, {
+    state, downloadTasks: [redownload], seriesRegistry: [], storageError: null, batchRunnerError: '',
+    batchTaskHeld: () => false, isTaskInFlight: () => true, hasCompleteTaskFile: () => false, safeErrorText: String,
+  });
+  const token = 'batch-history-test';
+  const server = await startDownloadService({ token, port: 0, root: os.tmpdir() }, backend);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const get = async route => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/download-jobs${route}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const history = (await get('')).body.jobs;
+  assert.deepEqual(history.map(job => [job.id, job.status, job.counts.completed, job.counts.downloading]), [
+    [replacement, 'running', 0, 1], [shared, 'completed', 1, 0], [original, 'completed', 1, 0],
+  ]);
+  assert.deepEqual((await get(`/${original}`)).body.episodes, [{ index: 1, status: 'completed' }]);
+  assert.equal((await get(`/${original}/files/${task.id}`)).status, 404);
+  Object.assign(redownload, { status: 'failed', error: 'replacement failed' });
+  assert.equal((await get(`/${replacement}`)).body.status, 'completed_with_errors');
+  assert.equal((await get(`/${original}`)).body.status, 'completed');
+});
 
 test('download service authenticates callers and preserves the entire Hongguo ID', async () => {
   const seriesId = '7609630308928867352';

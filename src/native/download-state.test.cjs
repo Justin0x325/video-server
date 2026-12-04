@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 const { DOWNLOAD_STATE_FILE, openDownloadState } = require('./download-state');
 const { createBatchRunner } = require('./batch-runner');
@@ -60,6 +61,16 @@ test('a new attempt excludes historical memberships and retains current sharing 
   state = openDownloadState(file);
   assert.deepEqual(state.taskBatches(task.id), ['A', 'B', 'C']);
   assert.deepEqual(state.taskConsumers(state.tasks.read()[0]), ['C']);
+  assert.deepEqual([...state.completedTaskIds('A')], [task.id]);
+  assert.deepEqual([...state.completedTaskIds('B')], [task.id]);
+  assert.equal(state.completedTaskIds('C').size, 0);
+
+  state.close();
+  const legacy = new DatabaseSync(file);
+  legacy.exec('DROP TABLE download_batch_task_completions');
+  legacy.close();
+  state = openDownloadState(file);
+  assert.deepEqual([...state.completedTaskIds('A')], [task.id]);
 });
 
 test('retry preserves the confirmed scope and reports changes to confirmed episodes once', async t => {
