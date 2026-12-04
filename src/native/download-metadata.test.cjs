@@ -6,6 +6,11 @@ const { test } = require('node:test');
 const { exportDownloadMetadata } = require('./download-metadata');
 const { fetchEpisodeComments } = require('./danmaku');
 
+const videoDetail = (seriesId, ...episodes) => ({ series_id: seriesId, episodes });
+const episodeCounts = (vid, index, likes, comments) => ({
+  vid, vid_index: index, like_count: likes, comment_count: comments,
+});
+
 test('exports a shared series document and per-episode metadata, and retries only missing data', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
@@ -16,12 +21,15 @@ test('exports a shared series document and per-episode metadata, and retries onl
     async publicDetails(_seriesId, vid) {
       if (vid) {
         commentsRequests++;
-        return { success: true, episode_like_count: 12,
-          episode_reviews: { total: 82, items: [{ author: '公开用户', content: '评论', likes: 3 }] } };
+        return { success: true, episode_like_count: 99,
+          episode_reviews: { total: 81, items: [{ author: '公开用户', content: '评论', likes: 3 }] } };
       }
       seriesRequests++;
       return { success: true, title: '样本', rating: 8.8, rating_count: 20, favorite_count: 47,
         like_count: 90, reviews: { total: 30, items: [{ content: '剧评', avatar: 'https://example.com/a?token=hidden' }] } };
+    },
+    async videoDetail(seriesId) {
+      return videoDetail(seriesId, episodeCounts('7654321', 1, 12, 82), episodeCounts('7654322', 2, 0, 0));
     },
     async danmaku({ vid }) {
       if (failDanmaku && vid === '7654321') return { success: false };
@@ -38,12 +46,14 @@ test('exports a shared series document and per-episode metadata, and retries onl
   assert.equal(series.public.favorite_count, 47);
   assert.equal(series.public.reviews.items[0].avatar, 'https://example.com/a');
   const episode = await read('E1.metadata.json');
-  assert.equal(episode.public.like_count, 12);
+  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 12, comment_count: 82 });
   assert.equal(episode.comments.limited, true);
   assert.equal(episode.comments.items[0].content, '评论');
   assert.equal(episode.comments.items[0].likes, 3);
   assert.equal(episode.danmaku.status, 'error');
-  assert.equal((await read('E2.metadata.json')).danmaku.items[0].time, 4.5);
+  const second = await read('E2.metadata.json');
+  assert.equal(second.danmaku.items[0].time, 4.5);
+  assert.deepEqual(second.public, { status: 'available', source: 'video_detail', like_count: 0, comment_count: 0 });
   failDanmaku = false;
   await exportDownloadMetadata(input('7654321', 1));
   assert.equal((await read('E1.metadata.json')).danmaku.items[0].text, '弹幕');
@@ -59,7 +69,7 @@ test('upgrades old metadata and preserves old danmaku while retrying a truncated
   const available = { status: 'available' };
   await fs.writeFile(seriesFile, JSON.stringify({ kind: 'series', series_id: seriesId, source: 'hongguo', public: available }));
   await fs.writeFile(episodeFile, JSON.stringify({ kind: 'episode', series_id: seriesId, episode_id: episodeId,
-    quality: '720p', public: available, comments: available,
+    quality: '720p', public: { ...available, source: 'video_detail' }, comments: available,
     danmaku: { ...available, truncated: true, items: [{ time: 1, text: '已抓到' }, { time: 2, text: '只在旧数据中' }] },
   }));
   let attempts = 0, mediaProbes = 0, officialReads = 0;
@@ -131,18 +141,21 @@ test('backfills existing third-party series catalog fields once', async t => {
   assert.equal(requests, 1);
 });
 
-test('records the public request failure and backfills comments independently from danmaku', async t => {
+test('retries episode counts from video detail independently of web comments and danmaku', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-public-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
-  let failing = true, danmakuRequests = 0;
+  let phase = 'failed', danmakuRequests = 0;
   const options = {
     savePath: path.join(folder, 'E1.mp4'), episode: { series_id: '1234567', vid: '7654321', vid_index: 1 }, check() {},
     fetchers: {
       async publicDetails(_seriesId, vid) {
         if (!vid) return { success: true, title: '样本' };
-        if (failing) return { success: false, code: 'PUBLIC_DETAILS_HTTP', http_status: 503, stage: 'episode_directory',
-          retryable: true, error: '官网请求失败（HTTP 503）' };
-        return { success: true, episode_like_count: 15, episode_reviews: null };
+        return { success: false, source_limited: true };
+      },
+      async videoDetail(seriesId) {
+        if (phase === 'failed') throw Object.assign(new Error('请求失败'), { status: 503 });
+        const index = phase === 'mismatch' ? 2 : 1;
+        return videoDetail(seriesId, episodeCounts('7654321', index, 15, null));
       },
       async danmaku() { danmakuRequests++; return { success: true, items: [{ time: 1, text: '弹幕' }] }; },
     },
@@ -150,13 +163,17 @@ test('records the public request failure and backfills comments independently fr
   const read = () => fs.readFile(path.join(folder, 'E1.metadata.json'), 'utf8').then(JSON.parse);
   await exportDownloadMetadata(options);
   let episode = await read();
-  assert.deepEqual(episode.public, { status: 'error', code: 'PUBLIC_DETAILS_HTTP', reason: '官网请求失败（HTTP 503）',
-    http_status: 503, stage: 'episode_directory', retryable: true });
-  assert.deepEqual(episode.comments, episode.public);
-  failing = false;
+  assert.deepEqual(episode.public, { status: 'error', source: 'video_detail', code: 'VIDEO_DETAIL_REQUEST_FAILED',
+    reason: '红果分集详情请求失败', http_status: 503 });
+  assert.equal(episode.comments.code, 'EPISODE_COMMENTS_UNAVAILABLE');
+  phase = 'mismatch';
   await exportDownloadMetadata(options);
   episode = await read();
-  assert.equal(episode.public.like_count, 15);
+  assert.equal(episode.public.code, 'VIDEO_DETAIL_EPISODE_MISMATCH');
+  phase = 'ready';
+  await exportDownloadMetadata(options);
+  episode = await read();
+  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 15, comment_count: null });
   assert.equal(episode.comments.status, 'unavailable');
   assert.equal(danmakuRequests, 1);
 });
@@ -168,7 +185,8 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   const file = path.join(folder, 'E1.metadata.json');
   const available = { status: 'available' };
   await fs.writeFile(file, JSON.stringify({ kind: 'episode', schema_version: 2, series_id: seriesId, episode_id: vid,
-    public: available, danmaku: available, comments: { ...available, limited: true, items: [{ content: '原官网预览' }] },
+    public: { status: 'unavailable', code: 'EPISODE_COMMENTS_UNAVAILABLE' },
+    danmaku: available, comments: { ...available, limited: true, items: [{ content: '原官网预览' }] },
   }));
 
   const cursors = [];
@@ -180,6 +198,7 @@ test('upgrades a saved web preview to the first five pages of signed episode com
     savePath: path.join(folder, 'E1.mp4'), episode: { series_id: seriesId, vid }, check() {},
     fetchers: {
       async publicDetails() { return { success: true, title: '样本' }; },
+      async videoDetail(seriesId) { return videoDetail(seriesId, episodeCounts(vid, 1, 21, 400)); },
       comments(options) {
         assert.equal(options.seriesId, seriesId);
         assert.equal(options.vid, vid);
@@ -198,6 +217,7 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   await exportDownloadMetadata(input);
   assert.deepEqual(cursors, ['', 'cursor-1', 'cursor-2', 'cursor-3', 'cursor-4']);
   const episode = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 21, comment_count: 400 });
   assert.deepEqual(episode.comments, {
     status: 'available', source: 'official', total: 400, limited: true, pages: 5, received_count: 10,
     captured_count: 1, stop_reason: 'page_limit', items: [{ id: '7200000000000000001', author: '作者',
@@ -215,7 +235,11 @@ test('explicit refresh rereads successful fields once per directory and keeps da
     fetchers: {
       async publicDetails(_sid, episodeId) {
         if (!episodeId) return { success: true, rating: ++seriesCalls };
-        return episodesFail ? { success: false } : { success: true, episode_like_count: 9 };
+        return { success: false };
+      },
+      async videoDetail(sid) {
+        if (episodesFail) throw new Error('刷新失败');
+        return videoDetail(sid, episodeCounts('7654321', 1, 9, 3), episodeCounts('7654322', 2, 8, 4));
       },
       async danmaku() { return { success: true, items: [{ id: String(++captures), time: 1, text: '条目' }] }; },
     },

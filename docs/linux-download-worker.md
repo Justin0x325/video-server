@@ -169,7 +169,9 @@ with urlopen(request, timeout=10) as response:
 
 已校验的视频会先标记为完成。读取失败标记为 `error`，公开来源缺项标记为 `unavailable`。重启服务会升级已有视频的旧版元数据，并重试上次读取失败或截断的弹幕。新旧弹幕合并后写回原目录。
 
-红果分集的公开点赞来自官网播放器页面。分集评论通过单集评论接口最多采集 5 页，每页请求 20 条，遇到末页或游标停止变化时提前结束。评论的 `total` 是上游报告数，`captured_count` 是去重后实际保存数。页数达到上限且仍有更多评论时，记录 `limited: true` 和 `stop_reason: page_limit`。接口失败且本轮没有可保存的评论时，可保留已有评论或使用官网预览。公开数据请求失败时，JSON 中会记录 `code`，以及可用的 `stage`、`http_status` 或 `network_failure`。官网限制或缺少某个字段时标记为 `unavailable`。服务重启后可以重试此前读取失败的公开资料，已经校验的视频和已采集的弹幕可继续复用。
+红果分集 JSON 的 `public.like_count` 和 `public.comment_count` 来自 `video_detail` 返回的分集列表，`public.source` 记为 `video_detail`。同剧各集共用短期缓存，按剧目 ID、分集 ID 和已知集序核对归属。缺少单个计数时该字段为 `null`，两个计数均缺失时标记为 `unavailable`。服务重启或手动补采时会尝试更新旧的官网分集数据。
+
+分集评论通过单集评论接口最多采集 5 页，每页请求 20 条，遇到末页或游标停止变化时提前结束。评论的 `total` 是上游报告数，`captured_count` 是去重后实际保存数。页数达到上限且仍有更多评论时，记录 `limited: true` 和 `stop_reason: page_limit`。接口失败且本轮没有可保存的评论时，可保留已有评论或使用官网预览。公开数据请求失败时，JSON 中会记录 `code`，以及可用的 `stage`、`http_status` 或 `network_failure`。服务重启后可以重试此前读取失败的公开资料，已经校验的视频和已采集的弹幕可继续复用。
 
 ### 手动刷新已下载视频的元数据
 

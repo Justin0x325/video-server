@@ -1000,6 +1000,8 @@ async function fetchAppEpisodeList(seriesId, options = {}) {
             series_title: seriesTitle,
             cover: safeDetailCover(item.cover_url || item.series_cover) || seriesCover,
             content_type: contentType,
+            like_count: parseSearchInteger(item.digged_count),
+            comment_count: parseSearchInteger(item.comment_count),
             web_available: null,
             locked: item.disable_play === true,
         };

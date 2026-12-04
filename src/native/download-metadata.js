@@ -3,11 +3,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
+const { fetchAppEpisodeDetails } = require('./hongguo');
 const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
 
 const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
 const VERSION = 2;
+const VIDEO_DETAIL_SOURCE = 'video_detail';
 const complete = result => ['available', 'unavailable'].includes(result?.status);
 const currentDanmaku = (value, version) => version === VERSION && complete(value) && !value.truncated;
 const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
@@ -53,6 +55,28 @@ function commentCount(value) {
   if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
   const count = Number(value);
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal }) {
+  const source = VIDEO_DETAIL_SOURCE;
+  let details;
+  try {
+    details = await fetchDetails(seriesId, { signal });
+  } catch (error) {
+    return { status: 'error', source, code: 'VIDEO_DETAIL_REQUEST_FAILED', reason: '红果分集详情请求失败',
+      ...(Number.isInteger(error?.status) && { http_status: error.status }),
+      ...(error?.networkFailure && { network_failure: error.networkFailure }) };
+  }
+  const hasIndex = Number.isSafeInteger(index) && index > 0;
+  const row = details?.series_id === seriesId && Array.isArray(details.episodes) &&
+    details.episodes.find(item => item?.vid === vid && (!hasIndex || item.vid_index === index));
+  if (!row) return { status: 'error', source, code: 'VIDEO_DETAIL_EPISODE_MISMATCH', reason: '红果分集详情与已下载分集不一致' };
+  const likes = row.like_count ?? null;
+  const comments = row.comment_count ?? null;
+  if (likes === null && comments === null) {
+    return { status: 'unavailable', source, code: 'EPISODE_FIELD_UNAVAILABLE', reason: '红果分集详情未提供点赞数和评论数' };
+  }
+  return { status: 'available', source, like_count: likes, comment_count: comments };
 }
 
 function buildEpisodeComments(result, vid) {
@@ -200,6 +224,7 @@ async function exportSeries(file, options) {
 async function exportEpisode(file, options) {
   const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia, fileFingerprint, sourceProvider, refresh } = options;
   const episodeId = String(episode.vid);
+  const episodeIndex = Number(episode.vid_index);
   const snapshot = await readSidecar(file);
   const previous = snapshot.data;
   if (previous && (previous.kind !== 'episode' || previous.series_id !== seriesId || previous.episode_id !== episodeId)) {
@@ -208,22 +233,19 @@ async function exportEpisode(file, options) {
   const fingerprint = fileFingerprint || null;
   const mediaCurrent = !refresh && previous?.media && previous.media.file_fingerprint === fingerprint;
   const danmakuCurrent = !refresh && currentDanmaku(previous?.danmaku, previous?.schema_version);
-  const usePublic = !refresh && complete(previous?.public);
   const supported = source === 'hongguo' && publicId.test(seriesId) && publicId.test(episodeId);
+  const usePublic = !refresh && complete(previous?.public) && (!supported || previous.public.source === VIDEO_DETAIL_SOURCE);
   const fetchComments = supported && fetchers.comments;
   const useComments = !refresh && complete(previous?.comments) && (!fetchComments || previous.comments.source === 'official');
   if (previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null) &&
       (!probeMedia || mediaCurrent) && danmakuCurrent && usePublic && useComments) return;
   let details;
   const readDetails = () => details ??= fetchers.publicDetails(seriesId, episodeId, {
-    episodeIndex: Number(episode.vid_index), reviewsLimit: 1000,
+    episodeIndex, reviewsLimit: 1000,
   }).catch(() => null);
   const publicData = usePublic ? previous.public : supported
-    ? readDetails().then(result => publicEpisodeOutcome(result, value => {
-      const likes = value.episode_like_count ?? null;
-      const total = value.episode_reviews?.total ?? null;
-      return likes === null && total === null ? null : { like_count: likes, comment_count: total };
-    }, '官网未提供本集的点赞数和评论数')) : unsupported();
+    ? loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal })
+    : unsupported();
   const readPreview = () => readDetails().then(result => publicEpisodeOutcome(result,
     value => value.episode_reviews && publicReviews(value.episode_reviews, true), '官网未提供本集的公开评论'));
   let comments = useComments ? previous.comments : unsupported();
@@ -249,7 +271,7 @@ async function exportEpisode(file, options) {
     kind: 'episode', schema_version: VERSION, series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
     title: episode.ep_title || episode.title || '', video: path.basename(savePath), quality: quality || null,
     source_provider: sourceProvider || null, media: resolvedMedia || (refresh && previous?.media?.file_fingerprint === fingerprint ? previous.media : null),
-    public: refresh ? keepSuccessful(previous?.public, resolvedPublic) : resolvedPublic,
+    public: keepSuccessful(previous?.public, resolvedPublic),
     comments: refresh ? keepSuccessful(previous?.comments, resolvedComments) : resolvedComments, danmaku: resolvedDanmaku,
     fetched_at: new Date().toISOString(),
   }, check);
@@ -264,7 +286,9 @@ async function exportDownloadMetadata(options) {
   const source = publicId.test(seriesId) ? 'hongguo' : seriesId.includes(':') ? seriesId.split(':', 1)[0] : 'unknown';
   const input = {
     ...options, seriesId, source, check() { signal?.throwIfAborted(); check(); },
-    fetchers: options.fetchers || { publicDetails: fetchPublicDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku },
+    fetchers: options.fetchers || {
+      publicDetails: fetchPublicDetails, videoDetail: fetchAppEpisodeDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku,
+    },
   };
   input.check();
   const seriesFile = path.join(path.dirname(savePath), 'series.metadata.json');

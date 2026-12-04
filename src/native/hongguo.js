@@ -645,6 +645,18 @@ async function resolveSeriesId(shareUrl) {
 /**
  * 获取全集剧集列表
  */
+function fetchAppEpisodeDetails(seriesId, { signal } = {}) {
+  const key = `app-episode-details:${seriesId}:${currentDownloadProxyId() ?? 'default'}`;
+  return cachedRequest(key, 60000, async requestSignal => {
+    const budget = boundedSignal(requestSignal, APP_DETAIL_LIST_TIMEOUT_MS);
+    try {
+      return await require('./app-source').fetchAppEpisodeList(seriesId, { signal: budget.signal });
+    } finally {
+      budget.dispose();
+    }
+  }, { signal });
+}
+
 async function fetchEpisodeList(seriesId, options = {}) {
   if (String(seriesId).startsWith('dramabox:')) return require('./dramabox').fetchEpisodeList(seriesId, options);
   if (String(seriesId).startsWith('reelshort:')) return require('./reelshort').fetchEpisodeList(seriesId);
@@ -1563,6 +1575,7 @@ function decryptMp4File(srcPath, dstPath, key) {
 module.exports = {
   resolveSeriesId,
   fetchEpisodeList,
+  fetchAppEpisodeDetails,
   fetchEpisodeListFromWeb,
   resolvePublicPlayerEpisodeId,
   fetchPublicFallbackPlayUrl,

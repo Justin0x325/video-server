@@ -53,6 +53,7 @@ function fixture(tabResponse, { legacyResponse, preloadResponse = tabResponse, v
     } };
     vm.runInNewContext(fs.readFileSync(require.resolve('./app-source'), 'utf8'), context);
     return { context, calls, signatures, registrations: () => registrations, resets: () => resets,
+        fetchDetail: seriesId => module.exports.fetchAppEpisodeList(seriesId),
         fetch: options => module.exports.fetchAppPlayUrl(vid, { quality: '1080p', signal, ...options }) };
 }
 
@@ -71,6 +72,20 @@ function assertPlayerBinding(f, request, index) {
     assert.ok(Buffer.from(request.headers['x-argus'], 'base64').length > 4);
     assert.ok(Buffer.from(request.headers['x-ladon'], 'base64').length > 4);
 }
+
+test('video detail preserves episode counts including string counts, zero and missing fields', async () => {
+    const seriesId = '7700946421087751192';
+    const f = fixture(response({ code: 0, data: { video_data: { series_id: seriesId, video_list: [
+        { vid, vid_index: 1, digged_count: 0, comment_count: '7206' },
+        { vid: '7700946421087751194', vid_index: 2, digged_count: -1 },
+    ] } } }));
+    const { episodes } = await f.fetchDetail(seriesId);
+    assert.equal(new URL(f.calls[0].url).pathname, '/novel/player/video_detail/v1/');
+    assert.equal(episodes[0].like_count, 0);
+    assert.equal(episodes[0].comment_count, 7206);
+    assert.equal(episodes[1].like_count, null);
+    assert.equal(episodes[1].comment_count, null);
+});
 
 test('production playback uses current-app preload first and the exact episode', async () => {
     const f = fixture(response({ code: 0, data: { '1004': { [vid]: { video_model: model() }, '999': {} } } }));
