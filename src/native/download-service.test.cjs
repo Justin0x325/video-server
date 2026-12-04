@@ -1,0 +1,107 @@
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const { test } = require('node:test');
+const { startDownloadService } = require('./download-service');
+
+test('download service authenticates callers and preserves the entire Hongguo ID', async () => {
+  const seriesId = '7609630308928867352';
+  const id = 'a'.repeat(64);
+  const previewId = 'b71d6172-ca1d-4746-8eae-8a24ac27db9d';
+  const requests = [];
+  const server = await startDownloadService({ token: 'private-test-token', port: 0, root: os.tmpdir() }, {
+    submit(input) {
+      requests.push(input);
+      return { id, seriesId: input.seriesId, reused: requests.length > 1 };
+    },
+    hasJob: value => value === id,
+    health: () => ({ success: true, worker: 'ready' }),
+    listJobs: page => ({ jobs: [{ id, seriesId }], nextBefore: null, page }),
+    getJobSeries: (value, page) => ({ id: value, series: [{ seriesId, status: 'submitted' }], nextOffset: null, page }),
+    getJob: (value, page) => ({ id: value, seriesId, status: 'running', ...page }),
+    search: async (keyword, options) => ({ success: true, results: [{ seriesId, title: keyword }], ...options }),
+    getSeries: async input => ({ success: true, ...input }),
+    listCategories: async source => ({ success: true, source }),
+    getCategoryPage: async (request, page) => ({ success: true, ...request, page }),
+    submitCategory: input => ({ id, ...input }),
+    continueCategory: (value, input) => ({ success: true, id: value, ...input }),
+    control: (value, action) => ({ success: true, id: value, action }),
+    checkUpdate: value => ({ success: true, id: value, previewId, status: 'checking' }),
+    applyUpdate: (value, confirmed) => confirmed === previewId ? { success: true, id: value, status: 'applying' }
+      : { success: false, error: '核对已过期' },
+    retry: async () => ({ success: true, count: 1 }),
+    getFile: () => null,
+  });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const headers = { Authorization: 'Bearer private-test-token' };
+  const submit = data => fetch(url + '/v1/download-jobs', {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'Idempotency-Key': 'example' },
+    body: JSON.stringify(data),
+  });
+  try {
+    assert.equal((await fetch(url + '/v1/search?q=test')).status, 401);
+    assert.equal((await fetch(url + '/v1/download-jobs')).status, 401);
+    assert.equal((await submit({ seriesId: Number(seriesId) })).status, 400);
+    assert.equal((await submit({ seriesId, source: 'hema' })).status, 400);
+    const accepted = await submit({ seriesId });
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.headers.get('location'), '/v1/download-jobs/' + id);
+    assert.deepEqual(requests[0], { seriesId, source: 'hongguo', quality: 'auto', key: 'example' });
+    assert.equal((await submit({ seriesId })).status, 200);
+    const state = await fetch(url + accepted.headers.get('location'), { headers });
+    assert.equal((await state.json()).seriesId, seriesId);
+    const missing = await fetch(url + accepted.headers.get('location') + '/files/unavailable', { headers });
+    assert.equal(missing.status, 404);
+    const retry = await fetch(url + accepted.headers.get('location') + '/retry', { method: 'POST', headers });
+    assert.equal(retry.status, 202);
+    const search = await fetch(url + '/v1/search?q=' + encodeURIComponent('短剧'), { headers });
+    assert.equal((await search.json()).results[0].title, '短剧');
+    const request = (route, data) => fetch(url + route, { headers,
+      ...(data !== undefined && { method: 'POST', body: JSON.stringify(data) }) });
+    assert.deepEqual(await request('/v1/download-jobs').then(res => res.json()), {
+      jobs: [{ id, seriesId }], nextBefore: null, page: { limit: 20 },
+    });
+    assert.deepEqual(await request('/v1/download-jobs?limit=3&before=15').then(res => res.json()).then(x => x.page), {
+      before: 15, limit: 3,
+    });
+    for (const query of ['limit=0', 'limit=101', 'before=0', 'before=-1']) {
+      assert.equal((await request('/v1/download-jobs?' + query)).status, 400);
+    }
+    const members = await request(`/v1/download-jobs/${id}/series?offset=20&limit=5`).then(res => res.json());
+    assert.deepEqual(members, { id, series: [{ seriesId, status: 'submitted' }], nextOffset: null, page: { offset: 20, limit: 5 } });
+    assert.equal((await request(`/v1/download-jobs/${id}/series?limit=101`)).status, 400);
+    assert.equal((await request(`/v1/download-jobs/${id}/series`, {})).status, 404);
+    assert.equal((await request('/v1/search?q=剧&channel=app&page=2')).status, 400);
+    const cursor = { search_id: 'search', passback: '', next_offset: 30 };
+    const next = await request('/v1/search?' + new URLSearchParams({ q: '短剧', channel: 'app', page: 2, cursor: JSON.stringify(cursor) }));
+    assert.deepEqual((await next.json()).cursor, cursor);
+    assert.equal((await (await request('/v1/series?source=xifan&seriesId=xifan:source:series')).json()).seriesId, 'xifan:source:series');
+    assert.equal((await request('/v1/series?source=hema&seriesId=' + seriesId)).status, 400);
+    assert.equal((await (await request('/v1/categories?source=hema')).json()).source, 'hema');
+    assert.equal((await (await request('/v1/category-page?source=hema&category=0&page=2')).json()).page, 2);
+    assert.equal((await request('/v1/category-download-jobs', { category: 'real-drama' })).status, 400);
+    assert.equal((await request('/v1/category-download-jobs', { category: 'real-drama', maxSeries: 0 })).status, 400);
+    const category = await request('/v1/category-download-jobs', { category: 'real-drama', startPage: 4, maxSeries: 1 });
+    assert.equal(category.status, 202);
+    assert.deepEqual(await category.json(), { id, source: 'hongguo', category: 'real-drama', genre: '', maxPages: null,
+      maxSeries: 1, startPage: 4, quality: 'auto' });
+    const continuation = await request(`/v1/download-jobs/${id}/continue`, { round: 2, maxPages: 2 });
+    assert.equal(continuation.status, 202);
+    assert.deepEqual(await continuation.json(), { success: true, id, round: 2, maxPages: 2, maxSeries: null });
+    assert.equal((await request(`/v1/download-jobs/${id}?offset=30&limit=1`).then(res => res.json())).offset, 30);
+    assert.equal((await request('/v1/health').then(res => res.json())).worker, 'ready');
+    for (const action of ['pause', 'resume', 'cancel']) {
+      const controlled = await request(`/v1/download-jobs/${id}/${action}`, {});
+      assert.equal(controlled.status, 202);
+      assert.equal(controlled.headers.get('location'), `/v1/download-jobs/${id}`);
+      assert.equal((await controlled.json()).action, action);
+    }
+    const update = await request(`/v1/download-jobs/${id}/check-update`, {});
+    assert.equal(update.status, 202);
+    assert.equal((await update.json()).previewId, previewId);
+    assert.equal((await request(`/v1/download-jobs/${id}/apply-update`, {})).status, 400);
+    assert.equal((await request(`/v1/download-jobs/${id}/apply-update`, { previewId: 'a'.repeat(36) })).status, 409);
+    assert.equal((await request(`/v1/download-jobs/${id}/apply-update`, { previewId })).status, 202);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

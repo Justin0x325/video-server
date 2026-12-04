@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { fetchPublicDetails } = require('./public-details');
+const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
+
+const publicId = /^\d{6,30}$/;
+const pendingSeries = new Map();
+const VERSION = 2;
+const complete = result => ['available', 'unavailable'].includes(result?.status);
+const currentDanmaku = (value, version) => version === VERSION && complete(value) && !value.truncated;
+const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
+const keepSuccessful = (previous, latest) => previous?.status === 'available' && latest.status !== 'available' ? previous : latest;
+
+function publicUrl(value) {
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function outcome(result, fields) {
+  if (result?.success || result?.partial) {
+    return { status: result.partial ? 'partial' : 'available', ...fields(result) };
+  }
+  if (result?.source_limited) return { status: 'unavailable', code: 'EPISODE_COMMENTS_UNAVAILABLE', reason: '官网未公开本集数据' };
+  if (['PUBLIC_DETAILS_HTTP', 'PUBLIC_DETAILS_TIMEOUT', 'PUBLIC_DETAILS_NETWORK', 'PUBLIC_DETAILS_INVALID'].includes(result?.code)) {
+    const { code, error: reason, http_status, stage, retryable, network_failure } = result;
+    return { status: 'error', code, reason, http_status, stage, retryable, network_failure };
+  }
+  return { status: 'error', reason: '公开数据读取失败' };
+}
+
+function publicEpisodeOutcome(result, fields, missing) {
+  if (!result?.success) return outcome(result, fields);
+  const value = fields(result);
+  return value ? { status: 'available', ...value } : { status: 'unavailable', code: 'EPISODE_FIELD_UNAVAILABLE', reason: missing };
+}
+
+function publicReviews(reviews, preview = false) {
+  const total = reviews?.total ?? null;
+  const items = (reviews?.items || []).map(item => ({ ...item, avatar: publicUrl(item.avatar) }));
+  return { total, limited: preview || total != null && total > items.length, items };
+}
+
+function commentCount(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+function buildEpisodeComments(result, vid) {
+  const pages = result?.pages || [];
+  const items = [];
+  const seen = new Set();
+  let total = null;
+  let received = 0;
+  for (const page of pages) {
+    total = commentCount((page.common_list_info ?? page).total) ?? total;
+    received += page.data_list.length;
+    for (const row of page.data_list) {
+      const { common, comment_id: rawId, stat } = row?.comment || {};
+      const content = common?.content?.text;
+      if (String(common?.status) !== '1' || String(common.group_id) !== vid ||
+          typeof content !== 'string' || !content.trim()) continue;
+      const id = typeof rawId === 'string' && /^\d{1,30}$/.test(rawId) ? rawId : String(commentCount(rawId) ?? '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      const user = common.user_info?.base_info;
+      const created = commentCount(common.create_timestamp);
+      items.push({ ...(id && { id }),
+        author: typeof user?.user_name === 'string' ? user.user_name.slice(0, 200) : '',
+        avatar: publicUrl(user?.user_avatar), content: content.slice(0, 20000),
+        created_at: created && created < 1e12 ? created * 1000 : created,
+        likes: commentCount(stat?.digg_count), replies: commentCount(stat?.reply_count), rating: null,
+      });
+    }
+  }
+  const stopReason = result?.stop_reason ?? 'request_error';
+  const available = result?.success && ['source_end', 'page_limit'].includes(stopReason);
+  return { status: available ? 'available' : pages.length ? 'partial' : 'error', source: 'official',
+    total, limited: stopReason !== 'source_end' || total != null && total > items.length,
+    pages: pages.length, received_count: received, captured_count: items.length, stop_reason: stopReason, items };
+}
+
+function buildDanmaku(previous, result) {
+  const current = outcome(result, value => ({
+    truncated: Boolean(value.truncated), items: value.items || [],
+  }));
+  const previousItems = previous?.items || [];
+  const latestItems = current.items || [];
+  const fallbackKey = item => `${Number(item.time).toFixed(3)}|${item.text}`;
+  const ids = new Map();
+  const noIds = new Map();
+  const known = new Set();
+  for (const item of [...previousItems, ...latestItems]) {
+    const key = fallbackKey(item);
+    if (item.id) {
+      ids.set(item.id, { ...ids.get(item.id), ...item });
+      known.add(key);
+    } else noIds.set(key, item);
+  }
+  const items = [...ids.values(), ...[...noIds.entries()].filter(([key]) => !known.has(key)).map(([, item]) => item)]
+    .sort((a, b) => a.time - b.time);
+  if (current.truncated || current.status === 'error' && items.length) current.status = 'partial';
+  return { ...current, ...(current.status === 'partial' && { truncated: true }),
+    pages: result?.pages ?? null, received_count: result?.received ?? null, stop_reason: result?.stop_reason ?? null,
+    total: items.length, captured_count: items.length, source_total: null, items };
+}
+
+async function readSidecar(file) {
+  try {
+    const stat = await fs.lstat(file, { bigint: true });
+    if (!stat.isFile()) throw new Error('元数据目标不是普通文件');
+    return { stat, data: JSON.parse(await fs.readFile(file, 'utf8')) };
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return { stat: null, data: null };
+  }
+}
+
+// Preserve externally replaced files. Publish complete JSON with an atomic rename.
+async function writeSidecar(file, snapshot, data, check) {
+  const temp = path.join(path.dirname(file), '.hg-metadata-' + randomUUID() + '.tmp');
+  check();
+  try {
+    await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    const current = await fs.lstat(file, { bigint: true }).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (Boolean(current) !== Boolean(snapshot.stat) || current && (
+      !current.isFile() || ['dev', 'ino', 'mtimeNs', 'ctimeNs', 'size'].some(key => current[key] !== snapshot.stat[key])
+    )) throw new Error('元数据文件已变化');
+    check();
+    if (snapshot.stat) await fs.rename(temp, file);
+    else await fs.link(temp, file);
+  } finally {
+    await fs.unlink(temp).catch(() => {});
+  }
+}
+
+async function exportSeries(file, options) {
+  const { series, seriesId, source, check, fetchers, fetchSeries, refresh, catalogRefreshed } = options;
+  const snapshot = await readSidecar(file);
+  const previous = snapshot.data;
+  if (previous && (previous.kind !== 'series' || previous.series_id !== seriesId || previous.source !== source)) {
+    throw new Error('剧目元数据目录冲突');
+  }
+  const catalogSupported = ['xifan', 'hema'].includes(source);
+  const registeredCatalog = Array.isArray(series?.tags) && typeof series?.completion_status === 'string';
+  const catalog = catalogSupported && !registeredCatalog && previous?.catalog_status !== 'available' && fetchSeries
+    ? await fetchSeries(seriesId).catch(() => null) : series;
+  const catalogReady = Array.isArray(catalog?.tags) && typeof catalog?.completion_status === 'string';
+  const episodes = (series?.episodes || catalog?.episodes || []).map(item => ({
+    episode_id: String(item.vid), index: item.vid_index, title: item.title || '',
+    locked: item.locked === true, web_available: item.web_available ?? null,
+    cover_url: publicUrl(item.cover), content_type: item.content_type || '',
+  }));
+  const publicCurrent = !refresh && previous?.schema_version === VERSION && complete(previous.public);
+  const refreshed = publicCurrent ? previous.public : publicId.test(seriesId) && source === 'hongguo'
+    ? outcome(await fetchers.publicDetails(seriesId, '', { reviewsLimit: 1000 }).catch(() => null), value => ({
+      title: value.title || '', description: value.description, cover_url: publicUrl(value.cover),
+      tags: value.tags, cast: value.cast?.map(person => ({ ...person, avatar: publicUrl(person.avatar) })),
+      total_episodes: value.total_episodes, published_at: value.published_at,
+      web_accessible_episodes: value.web_accessible_episodes, record_number: value.record_number,
+      series_group_id: value.series_group_id, rank_label: value.rank_label, heat: value.heat,
+      completion_status: value.completion_status, episode_label: value.episode_label,
+      rating: value.rating, rating_count: value.rating_count, like_count: value.like_count,
+      favorite_count: value.favorite_count,
+      reviews: publicReviews(value.reviews),
+    })) : unsupported();
+  if (!refresh && refreshed.status === 'error' && complete(previous?.public)) return { public: 'error' };
+  const publicInfo = refresh ? keepSuccessful(previous?.public, refreshed) : refreshed;
+  const tags = publicInfo.tags ?? (catalogReady ? catalog.tags : previous?.tags) ?? [];
+  const completion = publicInfo.completion_status ?? (catalogReady ? catalog.completion_status : previous?.completion_status) ?? 'unknown';
+  const catalogStatus = catalogSupported ? (catalogReady ? 'available' : previous?.catalog_status || 'error') : undefined;
+  const document = {
+    kind: 'series', schema_version: VERSION, series_id: seriesId, source,
+    title: publicInfo.title || series?.series_title || catalog?.series_title || previous?.title || options.episode.series_title,
+    cover_url: publicInfo.cover_url ?? publicUrl(series?.cover || catalog?.cover) ?? previous?.cover_url ?? null,
+    total_episodes: catalogRefreshed && series?.total != null ? series.total
+      : publicInfo.total_episodes ?? series?.total ?? catalog?.episode_count ?? previous?.total_episodes ?? null,
+    content_type: series?.content_type || previous?.content_type || '',
+    tags, completion_status: completion, catalog_status: catalogStatus,
+    episodes: episodes.length ? episodes : previous?.episodes || [], public: publicInfo,
+  };
+  const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
+  if (publicCurrent && Object.entries(document).every(([key, value]) => JSON.stringify(previous[key]) === JSON.stringify(value))) return report;
+  await writeSidecar(file, snapshot, { ...document, fetched_at: new Date().toISOString() }, check);
+  return report;
+}
+
+async function exportEpisode(file, options) {
+  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia, fileFingerprint, sourceProvider, refresh } = options;
+  const episodeId = String(episode.vid);
+  const snapshot = await readSidecar(file);
+  const previous = snapshot.data;
+  if (previous && (previous.kind !== 'episode' || previous.series_id !== seriesId || previous.episode_id !== episodeId)) {
+    throw new Error('分集元数据文件冲突');
+  }
+  const fingerprint = fileFingerprint || null;
+  const mediaCurrent = !refresh && previous?.media && previous.media.file_fingerprint === fingerprint;
+  const danmakuCurrent = !refresh && currentDanmaku(previous?.danmaku, previous?.schema_version);
+  const usePublic = !refresh && complete(previous?.public);
+  const supported = source === 'hongguo' && publicId.test(seriesId) && publicId.test(episodeId);
+  const fetchComments = supported && fetchers.comments;
+  const useComments = !refresh && complete(previous?.comments) && (!fetchComments || previous.comments.source === 'official');
+  if (previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null) &&
+      (!probeMedia || mediaCurrent) && danmakuCurrent && usePublic && useComments) return;
+  let details;
+  const readDetails = () => details ??= fetchers.publicDetails(seriesId, episodeId, {
+    episodeIndex: Number(episode.vid_index), reviewsLimit: 1000,
+  }).catch(() => null);
+  const publicData = usePublic ? previous.public : supported
+    ? readDetails().then(result => publicEpisodeOutcome(result, value => {
+      const likes = value.episode_like_count ?? null;
+      const total = value.episode_reviews?.total ?? null;
+      return likes === null && total === null ? null : { like_count: likes, comment_count: total };
+    }, '官网未提供本集的点赞数和评论数')) : unsupported();
+  const readPreview = () => readDetails().then(result => publicEpisodeOutcome(result,
+    value => value.episode_reviews && publicReviews(value.episode_reviews, true), '官网未提供本集的公开评论'));
+  let comments = useComments ? previous.comments : unsupported();
+  if (!useComments && supported) {
+    comments = fetchComments ? fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
+      const current = buildEpisodeComments(result, episodeId);
+      if (current.status === 'available' || current.items.length) return current;
+      const preview = previous?.comments?.items?.length ? previous.comments : await readPreview();
+      if (!preview.items?.length) return current;
+      return { ...current, total: current.total ?? preview.total, status: 'partial',
+        captured_count: preview.items.length, items: preview.items, source: preview.source || 'web' };
+    }) : readPreview();
+  }
+  const media = !mediaCurrent && probeMedia ? probeMedia(savePath).catch(() => null)
+    .then(info => info && { ...info, file_fingerprint: fingerprint }) : previous?.media || null;
+  const danmaku = danmakuCurrent ? previous.danmaku : supported
+    ? Promise.resolve(media).then(info => fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: info?.duration_seconds,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)].filter(Boolean)), fresh: refresh || Boolean(previous?.danmaku),
+    })).catch(() => null)
+      .then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
+  const [resolvedPublic, resolvedComments, resolvedDanmaku, resolvedMedia] = await Promise.all([publicData, comments, danmaku, media]);
+  await writeSidecar(file, snapshot, {
+    kind: 'episode', schema_version: VERSION, series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
+    title: episode.ep_title || episode.title || '', video: path.basename(savePath), quality: quality || null,
+    source_provider: sourceProvider || null, media: resolvedMedia || (refresh && previous?.media?.file_fingerprint === fingerprint ? previous.media : null),
+    public: refresh ? keepSuccessful(previous?.public, resolvedPublic) : resolvedPublic,
+    comments: refresh ? keepSuccessful(previous?.comments, resolvedComments) : resolvedComments, danmaku: resolvedDanmaku,
+    fetched_at: new Date().toISOString(),
+  }, check);
+  return { public: resolvedPublic.status, comments: resolvedComments.status, danmaku: resolvedDanmaku.status,
+    media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' };
+}
+
+async function exportDownloadMetadata(options) {
+  const { savePath, episode, check, signal } = options;
+  const seriesId = String(episode?.series_id || '');
+  if (!seriesId || !episode?.vid || !path.isAbsolute(savePath) || !/\.mp4$/i.test(savePath)) return;
+  const source = publicId.test(seriesId) ? 'hongguo' : seriesId.includes(':') ? seriesId.split(':', 1)[0] : 'unknown';
+  const input = {
+    ...options, seriesId, source, check() { signal?.throwIfAborted(); check(); },
+    fetchers: options.fetchers || { publicDetails: fetchPublicDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku },
+  };
+  input.check();
+  const seriesFile = path.join(path.dirname(savePath), 'series.metadata.json');
+  const seriesJobs = options.seriesJobs || pendingSeries;
+  if (!seriesJobs.has(seriesFile)) {
+    let writing = exportSeries(seriesFile, input);
+    if (!options.seriesJobs) writing = writing.finally(() => seriesJobs.delete(seriesFile));
+    seriesJobs.set(seriesFile, writing);
+  }
+  const results = await Promise.allSettled([
+    seriesJobs.get(seriesFile), exportEpisode(savePath.replace(/\.mp4$/i, '.metadata.json'), input),
+  ]);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  return { series: results[0].value, episode: results[1].value };
+}
+
+module.exports = { exportDownloadMetadata };

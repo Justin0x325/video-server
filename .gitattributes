@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.service text eol=lf
+*.env.example text eol=lf
+/package-lock.json text eol=lf
+/vendor/npm/lock.sha256 text eol=lf

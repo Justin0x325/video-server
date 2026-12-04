@@ -1,0 +1,66 @@
+# 红果下载服务开发指南
+
+本仓库是面向 Linux 的独立服务 `HG_Server`。对外通过 HTTP 提供搜索、目录查询、按剧目 ID 或分类提交下载、批次状态查询和成品读取。Python 负责 HTTP 入口，常驻 Node Worker 复用桌面版的取源和媒体处理能力。桌面项目有独立的仓库和发布流程。
+
+## 当前架构
+
+```mermaid
+flowchart LR
+    Client[HTTP 调用方] --> Python[Python API]
+    Python --> Worker[Node Worker]
+    Worker --> Sources[红果 / 西饭 / 河马]
+    Worker --> DB[(SQLite 下载状态)]
+    Worker --> Media[暂存 / 媒体处理 / 校验]
+    Media --> Video[本地 MP4]
+    Video --> Metadata[同目录 JSON 元数据]
+    Video -->|已校验成品| Worker
+```
+
+| 层 | 入口 | 职责 |
+| --- | --- | --- |
+| 部署 | [`setup.sh`](setup.sh)、[`deploy/systemd/`](deploy/systemd/) | 检查和安装依赖，启动两个进程。目标运行时为 Linux、Node.js 24+、Python 3.10+、FFmpeg 和 FFprobe。 |
+| Python HTTP 入口 | [`python_service.py`](python_service.py) | 校验外部请求的密钥，将请求转发给同机 Worker，并流式转发已校验的成品。默认监听 `127.0.0.1:8080`。 |
+| Worker HTTP 与业务入口 | [`src/native/download-service.js`](src/native/download-service.js)、[`main.js`](main.js) | Worker 默认监听 `127.0.0.1:8787`。路由层负责参数校验和 HTTP 响应，`serviceDownloadBackend` 连接搜索、目录、批次与下载队列。正常入口为 `npm start`。 |
+| 来源与网络 | [`src/native/hongguo.js`](src/native/hongguo.js)、[`src/native/catalog.js`](src/native/catalog.js)、[`src/native/xifan.js`](src/native/xifan.js)、[`src/native/hema.js`](src/native/hema.js) | 复用来源适配、取片源和回退逻辑。播放来源顺序由现有策略控制，动态来源包由 [`source-pack.js`](src/native/source-pack.js) 验证签名。 |
+| 批次与持久化 | [`src/native/batch-runner.js`](src/native/batch-runner.js)、[`src/native/download-state.js`](src/native/download-state.js)、[`src/store.js`](src/store.js) | 批次按页扫描、按容量分段入队、核对增量并恢复断点。`download-state.sqlite` 保存批次、剧目、分集任务、入队进度和任务与批次的关联。 |
+| 下载与交付 | [`main.js`](main.js) 的 `pumpQueue`、`executeHongguoDownload` 和 [`src/native/download-publication.js`](src/native/download-publication.js) | 取源、传输、按需处理 MP4 或 HLS，验证成品后发布，更新任务状态。 [`download-temporary.js`](src/native/download-temporary.js) 管理下载暂存及其归属。 |
+| 元数据 | [`src/native/download-metadata.js`](src/native/download-metadata.js)、[`src/native/public-details.js`](src/native/public-details.js)、[`src/native/danmaku.js`](src/native/danmaku.js) | 视频完成后后台写出剧目和分集 JSON。元数据各部分独立记录采集状态，并支持升级旧文件和补采截断的弹幕。 |
+
+一个资料目录由一个 Worker 实例持有。`HG_DOWNLOAD_SERVICE_DATA` 指定资料目录，`HG_DOWNLOAD_SERVICE_OUTPUT` 指定视频根目录。一键启动默认分别使用项目下的 `state/` 和 `downloads/`。视频和同目录 JSON 落本地。后续接入 OBS 时，从已校验成品的读取接口获取数据，上传结果单独跟踪。[部署及接口契约](docs/linux-download-worker.md)
+
+## 修改边界
+
+1. **沿现有入口实现。** 对外 HTTP 经 Python 转发，业务状态由 Node 管理。新增或修改 API 时同时核对 Worker 路由、Python 转发、HTTP 测试客户端和部署文档中的相应部分。批量操作快速返回任务 ID，由状态接口提供进度。目录、历史和详情继续使用分页和已有的请求限制。
+2. **保持调用契约兼容。** 剧目 ID 和分集 ID 保持字符串，页号与分页参数沿用接口声明的类型。提交保留 `Idempotency-Key` 的复用与冲突语义。对已有调用方使用的字段、HTTP 状态码和 JSON 结构优先做兼容扩展。需要调整契约时说明受影响的调用方和迁移方式。
+3. **改动落在负责该行为的层。** 先找现有适配器、队列、校验、持久化和重试机制。复用桌面版核心行为时沿用已验证的实现，避免在 Python 或其他入口重写一套。把重命名、格式调整和无关重构留在各自的改动中。
+4. **保留部署和交付边界。** `HG_PYTHON_SERVICE_TOKEN` 用于调用 Python，`HG_DOWNLOAD_SERVICE_TOKEN` 用于 Python 调用 Worker。Worker 的 HTTP 监听保持在回环接口。对外交付通过批次 ID 和 `fileId` 解析已校验文件。保留根目录、文件归属、符号链接、来源 URL 和重定向校验。日志与验收记录不得包含密钥、代理凭据、设备档案或带签名的媒体地址。
+5. **对新增依赖和配置提供完整路径。** 新配置给出默认行为、示例和错误反馈。变更运行时、生产依赖或启动脚本时同步检查锁文件、离线包方案和 systemd 配置。临时目录、输出文件、运行数据和凭据按项目的忽略规则留在本地。
+
+## 下载和数据的正确性标准
+
+| 场景 | 后续改动必须满足的行为 |
+| --- | --- |
+| 查重和复用 | 剧目 ID、分集 ID、集序共同确认分集归属。复用成品前确认文件、目标归属及实际清晰度。文件失效时重新核对。同名短剧、同名文件、不同来源或不同分集不得互相覆盖。 |
+| 共用分集与并发控制 | 区分批次历史关联、当前尝试的消费者及该次实际下载统计。一个批次暂停或取消时，另一个活跃批次仍需要的任务继续运行。旧尝试的晚到回调不得覆盖新一轮的状态。 |
+| 分页与重启 | 保存分类扫描的页码、当前页剩余项、分段入队进度及重试时间。续扫和恢复从已提交的断点接回。来源重复页、空页、无效游标和请求失败应有可辨别的状态。大批量处理受队列容量约束。 |
+| 增量与失败重试 | 核对记录确认时允许补的分集范围。实际入队前重新检查远端身份、本地文件和共享队列。核对后已由其他批次补齐的分集复用，远端已撤下、锁定或换身份的分集记录跳过。重试只推进待处理的项。 |
+| 文件发布与恢复 | 在输出卷内暂存和校验，先持久化发布凭据，再以硬链接发布成品，随后登记完成。重启时依据凭据确认已发布文件或继续发布。数据库里的 `completed` 和一个同名文件都不足以单独证明成品可交付。清理限于可确认归属的暂存文件。 |
+| 片源和代理 | 沿用现有清晰度与回退策略，区分来源拒绝、网络故障和本地文件错误。同一次分集尝试绑定同一下载代理。轮换影响之后启动的分集，代理故障沿用队列重试和冷却。后台元数据使用常规网络配置。 |
+| 元数据 | 元数据在视频完成后独立采集。同目录 JSON 原子写入，旧文件根据版本升级。弹幕补采合并已取得的数据，区分本地保存数、接口返回数和未知的全量。截断、预览和暂不可用都要有明确标记，改动 JSON 时保留旧字段的可读性。 |
+
+## 交付前如何验证
+
+```bash
+npm test
+python3 -m unittest discover -s tests
+```
+
+| 改动涉及 | 验收重点 |
+| --- | --- |
+| API 和 Python 转发 | 通过真实 HTTP 入口验证鉴权、参数错误、重复提交、历史分页和状态查询。成品接口同时验证任务未完成、文件变化和可正常读取的路径。 |
+| 批次、SQLite 或重试 | 覆盖共用分集的批次暂停或取消、任务中途关闭后恢复、少量失败的定向重试，以及核对与确认之间状态变化。数据库迁移用旧结构或旧数据验证。 |
+| 本地文件发布 | 覆盖写入途中、发布凭据持久化后、成品已发布但数据库仍未更新三种中断点。复查恢复后没有重复下载、漏集或误删。 |
+| 来源、代理、媒体或元数据 | 用固定样本验证超时、终止条件及部分数据保留。下载链路改动再通过正常 Worker 入口做单集验证。真实视频验收随机从红果选剧，使用独立资料和输出目录，全程静音。 |
+| 安装与部署 | 在目标 Linux 验证涉及的依赖检查、启动、`/v1/health` 和重启恢复。Windows 或模拟环境的验证结果按实际平台记录。 |
+
+用户可见的变更更新 [`CHANGELOG.md`](CHANGELOG.md)。接口与部署变化更新 [`docs/linux-download-worker.md`](docs/linux-download-worker.md)。交付说明记录实际运行的验证、结果和仍待确认的环境。保留上游署名、贡献者致谢、来源声明和许可证。新增或移植第三方代码时，在 [`NOTICE`](NOTICE) 或 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 标注来源、版本或提交及许可证。

@@ -1,0 +1,159 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const axios = require('axios');
+const { fetchPublicDetails, parsePublicDetails } = require('./public-details');
+
+const SID = '7503745441910017049';
+const VID = '7503780574541122622';
+const html = (seriesId = SID, vid = '') => {
+  const reviews = { total_count: '15536', reviews: Array.from({ length: 1200 }, (_, i) =>
+    ({ content: `评${i}`, user_name: `u${i}`, create_time: '123', digg_count: '2', rating: 5 })) };
+  return `window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail: {
+    seriesDetail: { series_id: seriesId }, vid, seriesSocialInfo: { reviews }, episodeSocialInfo: { reviews },
+  } } })};`;
+};
+
+test('公开详情默认仍为50条，导出可取1000条，不改字段协议和身份校验', () => {
+  const small = parsePublicDetails(html(SID, VID), SID, VID);
+  assert.equal(small.reviews.items.length, 50);
+  assert.equal(small.episode_reviews.items.length, 50);
+  const big = parsePublicDetails(html(SID, VID), SID, VID, { reviewsLimit: 1000 });
+  assert.equal(big.reviews.items.length, 1000);
+  assert.equal(big.episode_reviews.items.length, 1000);
+  assert.equal(big.reviews.total, 15536);
+  assert.deepEqual(big.reviews.items[0], { author: 'u0', avatar: '', content: '评0', created_at: 123000, likes: 2, rating: 5 });
+  assert.throws(() => parsePublicDetails(html(), '1234567'), /剧集不匹配/);
+  assert.throws(() => parsePublicDetails(html(SID, VID), SID, '1234567'), /分集不匹配/);
+});
+
+test('reads the current official cast, ranking, release and accessibility fields', () => {
+  const details = { series_id: SID, episode_cnt: 71, accessible_episode_cnt: 5, record_number: '备案示例',
+    season_info: { series_group_id: '7600000000000000001' }, tags: Array.from({ length: 13 }, (_, index) => `标签${index}`),
+    celebrities: [{ nickname: '演员甲', sub_title: '演员资料', celebrity_id: '7600000000000000002', avatar: 'https://img.example/cast' }] };
+  const social = { rank_label: '真人剧热播榜 No.4', hot_score_data: { score: 1234, text: '1234热度' } };
+  const data = parsePublicDetails(`window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail: {
+    seriesDetail: details, seriesSocialInfo: social,
+  } } })}`, SID);
+  assert.equal(data.tags.length, 13);
+  assert.equal(data.web_accessible_episodes, 5);
+  assert.equal(data.record_number, '备案示例');
+  assert.equal(data.series_group_id, '7600000000000000001');
+  assert.equal(data.rank_label, '真人剧热播榜 No.4');
+  assert.deepEqual(data.heat, { score: 1234, text: '1234热度' });
+  assert.deepEqual(data.cast[0], { name: '演员甲', role: '', subtitle: '演员资料', id: '7600000000000000002', avatar: 'https://img.example/cast' });
+});
+
+test('50与1000条缓存独立，同上限并发去重，失败后可重新请求', async t => {
+  let calls = 0;
+  let fail = false;
+  t.mock.method(axios, 'get', async url => {
+    calls++;
+    if (fail) throw new Error('offline');
+    return { data: html(new URL(url).searchParams.get('series_id')) };
+  });
+  const small = await fetchPublicDetails(SID);
+  assert.equal(small.reviews.items.length, 50);
+  const [a, b] = await Promise.all([
+    fetchPublicDetails(SID, '', { reviewsLimit: 1000 }), fetchPublicDetails(SID, '', { reviewsLimit: 1000 }),
+  ]);
+  assert.equal(a.reviews.items.length, 1000);
+  assert.deepEqual(b, a);
+  assert.equal(calls, 2);
+  assert.equal((await fetchPublicDetails(SID)).reviews.items.length, 50);
+  assert.equal(calls, 2);
+  const other = '7503745441910017050';
+  fail = true;
+  assert.equal((await fetchPublicDetails(other, '', { reviewsLimit: 1000 })).success, false);
+  fail = false;
+  assert.equal((await fetchPublicDetails(other, '', { reviewsLimit: 1000 })).reviews.items.length, 1000);
+  assert.equal(calls, 4);
+});
+
+test('同源同剧锁集跳转明确不可获取，不跟随或返回其他分集评论', async t => {
+  t.mock.method(axios, 'get', async (url, options) => {
+    assert.equal(options.maxRedirects, 0);
+    throw { response: { status: 302, headers: { location: `/player/${SID}/1234567?pc_locked_episode=${VID}` } } };
+  });
+  const result = await fetchPublicDetails(SID, VID);
+  assert.equal(result.success, false);
+  assert.equal(result.code, 'EPISODE_COMMENTS_UNAVAILABLE');
+  assert.equal(result.source_limited, true);
+  assert.equal(result.items, undefined);
+  assert.match(result.error, /未开放/);
+});
+
+test('跨站跨剧与普通跳转、HTTP错误和超时不误报来源未开放', async t => {
+  const locations = [
+    `https://example.com/player/${SID}/1234567?pc_locked_episode=${VID}`,
+    `/player/1234567/1234567?pc_locked_episode=${VID}`,
+    `/player/${SID}/1234567`,
+    `/player/${SID}/1234567?pc_locked_episode=1234567`,
+    `/detail?series_id=${SID}&pc_locked_episode=${VID}`,
+    `https://user:pass@hongguoduanju.com/player/${SID}/1234567?pc_locked_episode=${VID}`,
+    'http://[invalid',
+  ];
+  let failure;
+  t.mock.method(axios, 'get', async () => { throw failure; });
+  for (const location of locations) {
+    failure = { response: { status: 302, headers: { location } } };
+    const result = await fetchPublicDetails(SID, VID);
+    assert.equal(result.success, false);
+    assert.equal(result.code, 'PUBLIC_DETAILS_HTTP', location);
+    assert.equal(result.http_status, 302);
+    assert.equal(result.source_limited, undefined);
+  }
+  for (const status of [404, 503]) {
+    failure = { response: { status, headers: { location: `/player/${SID}/1234567?pc_locked_episode=${VID}` } } };
+    const result = await fetchPublicDetails(SID, VID);
+    assert.equal(result.code, 'PUBLIC_DETAILS_HTTP');
+    assert.equal(result.http_status, status);
+    assert.equal(result.retryable, status === 503);
+  }
+  failure = { code: 'ECONNABORTED' };
+  assert.equal((await fetchPublicDetails(SID, VID)).code, 'PUBLIC_DETAILS_TIMEOUT');
+  failure = { code: 'ENOTFOUND', message: 'raw proxy credential' };
+  const unavailable = await fetchPublicDetails(SID, VID);
+  assert.equal(unavailable.network_failure, 'DNS');
+  assert.doesNotMatch(unavailable.error, /raw proxy credential/);
+});
+
+test('旧分集地址 404 且播放器目录故障时，从同剧详情页恢复评论', async t => {
+  const seriesId = '7503745441910017051', playerId = 'v1_public_fixture';
+  const calls = [];
+  t.mock.method(axios, 'get', async url => {
+    const route = new URL(url);
+    calls.push(route.pathname);
+    if (route.pathname.endsWith(`/${VID}`)) throw { response: { status: 404 } };
+    if (route.pathname === `/player/${seriesId}`) throw { response: { status: 503 } };
+    if (route.pathname === '/detail') return { data: `window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail_page: {
+      isSuccess: true, series_id: seriesId, seriesDetail: { series_id: seriesId, accessible_episode_cnt: 1, vid_list: [playerId] },
+    } } })};` };
+    assert.equal(route.pathname, `/player/${seriesId}/${playerId}`);
+    return { data: html(seriesId, playerId) };
+  });
+  const result = await fetchPublicDetails(seriesId, VID, { episodeIndex: 1 });
+  assert.equal(result.success, true);
+  assert.equal(result.episode_id, VID);
+  assert.equal(result.episode_reviews.total, 15536);
+  assert.deepEqual(calls, [`/player/${seriesId}/${VID}`, `/player/${seriesId}`, '/detail', `/player/${seriesId}/${playerId}`]);
+});
+
+test('从官网可播集数识别限制，缺少评论字段时保留已返回的点赞', async t => {
+  const seriesId = '7503745441910017052';
+  t.mock.method(axios, 'get', async url => {
+    const route = new URL(url).pathname;
+    if (route.endsWith(`/${VID}`)) throw { response: { status: 404 } };
+    assert.equal(route, `/player/${seriesId}`);
+    return { data: `window._ROUTER_DATA=${JSON.stringify({ loaderData: { 'player_(series_id)/page': {
+      seriesDetail: { series_id: seriesId, accessible_episode_cnt: 1, vid_list: ['v1_public_fixture'] },
+    } } })};` };
+  });
+  const result = await fetchPublicDetails(seriesId, VID, { episodeIndex: 2 });
+  assert.equal(result.code, 'EPISODE_COMMENTS_UNAVAILABLE');
+  assert.equal(result.source_limited, true);
+  const likesOnly = parsePublicDetails(`window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail: {
+    vid: VID, seriesDetail: { series_id: seriesId }, episodeSocialInfo: { episode_like_count: 7 },
+  } } })};`, seriesId, VID);
+  assert.equal(likesOnly.episode_reviews, null);
+  assert.equal(likesOnly.episode_like_count, 7);
+});

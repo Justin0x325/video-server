@@ -1,0 +1,330 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+
+const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
+
+function openDownloadState(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 3000;
+      CREATE TABLE IF NOT EXISTS initialized (id INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS download_tasks (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS download_series (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS download_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS download_batch_items (
+        batch TEXT NOT NULL, series TEXT NOT NULL, sequence INTEGER NOT NULL,
+        item TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', detail TEXT,
+        offset INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY (batch, series)
+      );
+      CREATE INDEX IF NOT EXISTS download_batch_next ON download_batch_items (batch, status, sequence);
+      CREATE INDEX IF NOT EXISTS download_batch_order ON download_batch_items (batch, sequence);
+      CREATE TABLE IF NOT EXISTS download_batch_tasks (
+        batch TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (batch, task)
+      );
+      CREATE INDEX IF NOT EXISTS download_batch_task_owners ON download_batch_tasks (task, batch);
+      CREATE TABLE IF NOT EXISTS download_task_consumers (
+        task TEXT NOT NULL, attempt TEXT NOT NULL, batch TEXT NOT NULL, PRIMARY KEY (task, attempt, batch)
+      );
+      CREATE TABLE IF NOT EXISTS download_batch_admissions (
+        batch TEXT NOT NULL, run TEXT NOT NULL, task TEXT NOT NULL, kind TEXT NOT NULL,
+        PRIMARY KEY (batch, run, task)
+      );
+      CREATE INDEX IF NOT EXISTS download_batch_admission_task ON download_batch_admissions (task, kind, batch, run);
+      CREATE TABLE IF NOT EXISTS download_batch_catalog (
+        batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL,
+        PRIMARY KEY (batch, series)
+      );
+      CREATE TABLE IF NOT EXISTS download_batch_check_items (
+        batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL, PRIMARY KEY (batch, series)
+      );
+    `);
+    if (!db.prepare('PRAGMA table_info(download_batch_items)').all().some(column => column.name === 'confirmed')) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE download_batch_items ADD COLUMN confirmed TEXT;
+        UPDATE download_batch_items AS item SET confirmed = (
+          SELECT json_object('id', json_extract(batch.payload, '$.preview.id'), 'episodes', json(candidate.episodes))
+          FROM download_batch_check_items AS candidate JOIN download_batches AS batch ON batch.id=candidate.batch
+          WHERE candidate.batch=item.batch AND candidate.series=item.series
+            AND json_extract(batch.payload, '$.preview.status') IN ('applying', 'applied')
+        ) WHERE item.status IN ('pending', 'failed');
+        COMMIT;`);
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  function transaction(work) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  }
+  function records(table, key, prepend = false, afterWrite) {
+    const columns = prepend ? 'rowid, id, payload' : 'id, payload';
+    const values = prepend ? `(SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${table}), ?, ?` : '?, ?';
+    const upsert = db.prepare(`INSERT INTO ${table} (${columns}) VALUES (${values}) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload`);
+    const insert = db.prepare(`INSERT INTO ${table} (id, payload) VALUES (?, ?)`);
+    const erase = db.prepare(`DELETE FROM ${table} WHERE id = ?`);
+    function write(statement, rows) {
+      for (const row of rows) {
+        const id = row?.[key];
+        if (id == null || String(id).length === 0) throw new Error('下载记录缺少唯一编号');
+        statement.run(String(id), JSON.stringify(row));
+        afterWrite?.(row);
+      }
+    }
+    return {
+      read: () => db.prepare(`SELECT payload FROM ${table} ORDER BY rowid`).all().map(row => JSON.parse(row.payload)),
+      insert: rows => write(insert, rows),
+      replace(rows) { transaction(() => { db.exec(`DELETE FROM ${table}`); write(insert, rows); }); },
+      update(rows, removed = []) { transaction(() => { for (const id of removed) erase.run(id); write(upsert, rows); }); },
+    };
+  }
+  const writeBatch = db.prepare('INSERT INTO download_batches VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload');
+  const saveBatch = batch => writeBatch.run(batch.id, JSON.stringify(batch));
+  const readBatch = db.prepare('SELECT payload FROM download_batches WHERE id=?');
+  const readServiceBatchPage = db.prepare(`SELECT rowid AS cursor, payload FROM download_batches
+    WHERE rowid < ? AND json_extract(payload, '$.origin.kind') = 'service' ORDER BY rowid DESC LIMIT ?`);
+  const addItem = db.prepare(
+    'INSERT OR IGNORE INTO download_batch_items (batch, series, sequence, item, status, detail) VALUES (?, ?, ?, ?, ?, ?)');
+  const nextSequence = db.prepare('SELECT COALESCE(MAX(sequence), -1) + 1 AS value FROM download_batch_items WHERE batch=?');
+  const updateItem = db.prepare('UPDATE download_batch_items SET status=?, offset=?, detail=?, error=? WHERE batch=? AND series=?');
+  const findNextItem = db.prepare("SELECT * FROM download_batch_items WHERE batch=? AND status='pending' ORDER BY sequence LIMIT 1");
+  const addMembership = db.prepare('INSERT OR IGNORE INTO download_batch_tasks VALUES (?, ?)');
+  const taskMembership = db.prepare('SELECT task FROM download_batch_tasks WHERE batch=? ORDER BY rowid');
+  const taskBatches = db.prepare('SELECT batch FROM download_batch_tasks WHERE task=?');
+  const readTask = db.prepare('SELECT payload FROM download_tasks WHERE id=?');
+  const addConsumer = db.prepare('INSERT OR IGNORE INTO download_task_consumers VALUES (?, ?, ?)');
+  const readConsumers = db.prepare('SELECT batch FROM download_task_consumers WHERE task=? AND attempt=?');
+  const clearOldConsumers = db.prepare('DELETE FROM download_task_consumers WHERE task=? AND attempt<>?');
+  const legacyConsumers = db.prepare(`SELECT DISTINCT admission.batch FROM download_batch_admissions AS admission
+    JOIN download_batches AS batch ON batch.id=admission.batch
+    WHERE admission.task=? AND admission.kind='shared' AND json_extract(batch.payload, '$.run')=admission.run`);
+  const addAdmission = db.prepare('INSERT OR IGNORE INTO download_batch_admissions VALUES (?, ?, ?, ?)');
+  const finishAdmission = db.prepare(`
+    UPDATE download_batch_admissions SET kind=CASE WHEN kind='repair' AND ?='downloaded' THEN 'repaired' ELSE ? END
+    WHERE batch=? AND run=? AND task=? AND kind IN ('download', 'repair')
+  `);
+  const countAdmissions = db.prepare('SELECT kind, COUNT(*) AS count FROM download_batch_admissions WHERE batch=? AND run=? GROUP BY kind');
+  const clearAdmissions = db.prepare('DELETE FROM download_batch_admissions WHERE batch=?');
+  const eraseBatch = db.prepare('DELETE FROM download_batches WHERE id=?');
+  const eraseItems = db.prepare('DELETE FROM download_batch_items WHERE batch=?');
+  const eraseMembership = db.prepare('DELETE FROM download_batch_tasks WHERE batch=?');
+  const listItems = db.prepare('SELECT item, status, error FROM download_batch_items WHERE batch=? ORDER BY sequence LIMIT ? OFFSET ?');
+  const countItemStatuses = db.prepare('SELECT status, COUNT(*) AS count FROM download_batch_items WHERE batch=? GROUP BY status');
+  const findItem = db.prepare('SELECT 1 FROM download_batch_items WHERE batch=? AND series=?');
+  const findConfirmedItem = db.prepare('SELECT confirmed FROM download_batch_items WHERE batch=? AND series=?');
+  const listFailedItems = db.prepare("SELECT item, error FROM download_batch_items WHERE batch=? AND status='failed' ORDER BY sequence LIMIT ? OFFSET ?");
+  const readCatalog = db.prepare('SELECT episodes FROM download_batch_catalog WHERE batch=? AND series=?');
+  const writeCatalog = db.prepare('INSERT INTO download_batch_catalog VALUES (?, ?, ?) ON CONFLICT(batch, series) DO UPDATE SET episodes=excluded.episodes');
+  const eraseCatalog = db.prepare('DELETE FROM download_batch_catalog WHERE batch=?');
+  const eraseCheck = db.prepare('DELETE FROM download_batch_check_items WHERE batch=?');
+  const saveCheck = db.prepare('INSERT INTO download_batch_check_items VALUES (?, ?, ?)');
+  const resetCheckedItems = db.prepare(`UPDATE download_batch_items AS item SET status='pending', detail=NULL, offset=0, error=NULL,
+    confirmed=(SELECT json_object('id', ?, 'episodes', json(episodes)) FROM download_batch_check_items
+      WHERE batch=item.batch AND series=item.series)
+    WHERE batch=? AND series IN (SELECT series FROM download_batch_check_items WHERE batch=?)`);
+  const tasks = records('download_tasks', 'id', false, task => {
+    const { desktopBatchId: batch, desktopBatchRun: run, desktopBatchAdmission: kind, desktopBatchResult: result } = task;
+    if (!batch || !run || !kind || !['pending', 'completed'].includes(task.status)) return;
+    const row = readBatch.get(batch);
+    const job = row && JSON.parse(row.payload);
+    if (!job?.trackEpisodes || job.run !== run) return;
+    if (task.downloadAttempt && task.status === 'pending') {
+      clearOldConsumers.run(task.id, task.downloadAttempt);
+      addConsumer.run(task.id, task.downloadAttempt, batch);
+    }
+    addAdmission.run(batch, run, task.id, kind);
+    if (task.status === 'completed' && (result === 'existing' || result === 'downloaded'))
+      finishAdmission.run(result, result, batch, run, task.id);
+  });
+  const series = records('download_series', 'series_id', true);
+  function saveItem(id, { item, offset, detail, status, error }) {
+    updateItem.run(status, offset, detail ? JSON.stringify(detail) : null, error || null, id, item.seriesId);
+  }
+  function linkTasks(id, taskIds) {
+    for (const task of taskIds) addMembership.run(id, task);
+  }
+  function append(batch, entries, start) {
+    let added = 0;
+    for (const [index, entry] of entries.entries()) {
+      const result = addItem.run(batch.id, entry.item.seriesId, start + index, JSON.stringify(entry.item), 'pending',
+        entry.detail ? JSON.stringify(entry.detail) : null);
+      if (batch.update && result.changes) {
+        added++;
+        writeCatalog.run(batch.id, entry.item.seriesId, '[]');
+      }
+    }
+    return added;
+  }
+  return {
+    close: () => db.close(),
+    initialize(legacy = {}) {
+      transaction(() => {
+        if (db.prepare('SELECT 1 FROM initialized WHERE id=1').get()) return;
+        tasks.insert(legacy.tasks || []);
+        series.insert(legacy.series || []);
+        db.exec('INSERT INTO initialized VALUES (1)');
+      });
+    },
+    tasks, series,
+    createBatch(batch, entries) {
+      transaction(() => { saveBatch(batch); append(batch, entries, 0); });
+    },
+    deleteBatch(id) {
+      return transaction(() => {
+        if (!eraseBatch.run(id).changes) return false;
+        eraseItems.run(id);
+        eraseMembership.run(id);
+        clearAdmissions.run(id);
+        eraseCatalog.run(id);
+        eraseCheck.run(id);
+        return true;
+      });
+    },
+    saveBatch,
+    saveBatches(batches) { transaction(() => { for (const batch of batches) saveBatch(batch); }); },
+    appendBatchPage(batch, entries) {
+      transaction(() => {
+        const added = append(batch, entries, nextSequence.get(batch.id).value);
+        saveBatch(batch.update ? { ...batch, update: { ...batch.update, newSeries: batch.update.newSeries + added } } : batch);
+      });
+    },
+    getBatch(id) { const row = readBatch.get(id); return row ? JSON.parse(row.payload) : null; },
+    listBatches() { return db.prepare('SELECT payload FROM download_batches ORDER BY rowid DESC').all().map(row => JSON.parse(row.payload)); },
+    listServiceBatches({ before, limit }) {
+      const rows = readServiceBatchPage.all(before ?? Number.MAX_SAFE_INTEGER, limit + 1);
+      const nextBefore = rows.length > limit ? rows[limit - 1].cursor : null;
+      return { batches: rows.slice(0, limit).map(row => JSON.parse(row.payload)), nextBefore };
+    },
+    listItems(id, limit, offset) { return listItems.all(id, limit, offset).map(row => JSON.parse(row.item)); },
+    listBatchItems(id, limit, offset) {
+      return listItems.all(id, limit, offset).map(row => ({ item: JSON.parse(row.item), status: row.status, error: row.error }));
+    },
+    hasItem(id, seriesId) { return !!findItem.get(id, seriesId); },
+    beginCheck(batch) {
+      transaction(() => { eraseCheck.run(batch.id); saveBatch(batch); });
+    },
+    commitCheck(batch, item, episodes) {
+      transaction(() => {
+        if (episodes.length) saveCheck.run(batch.id, item.seriesId, JSON.stringify(episodes));
+        saveBatch(batch);
+      });
+    },
+    knownEpisodes(id, seriesId) { return JSON.parse(readCatalog.get(id, seriesId)?.episodes || '[]'); },
+    applyCheck(batch) {
+      return transaction(() => {
+        const reset = resetCheckedItems.run(batch.preview.id, batch.id, batch.id).changes;
+        clearAdmissions.run(batch.id);
+        saveBatch(batch);
+        return reset;
+      });
+    },
+    nextItem(id) {
+      const row = findNextItem.get(id);
+      return row && { item: JSON.parse(row.item), offset: row.offset, detail: row.detail ? JSON.parse(row.detail) : null,
+        confirmed: row.confirmed ? JSON.parse(row.confirmed) : null };
+    },
+    confirmedItem(id, seriesId) {
+      const row = findConfirmedItem.get(id, seriesId);
+      return row?.confirmed ? JSON.parse(row.confirmed) : null;
+    },
+    saveItem,
+    commitItem(id, entry, taskIds, count, admissions = [], episodeNumbers, skipped = []) {
+      transaction(() => {
+        saveItem(id, entry);
+        linkTasks(id, taskIds);
+        const current = readBatch.get(id);
+        const batch = JSON.parse(current.payload);
+        if (batch.trackEpisodes) {
+          for (const { taskId, kind } of admissions) {
+            addAdmission.run(id, batch.run, taskId, kind);
+            if (kind === 'shared') {
+              const record = readTask.get(taskId);
+              const task = record && JSON.parse(record.payload);
+              if (task?.downloadAttempt) addConsumer.run(taskId, task.downloadAttempt, id);
+            }
+          }
+        }
+        if (skipped.length && entry.confirmed?.id === batch.preview?.id) {
+          batch.preview.skipped = (batch.preview.skipped || 0) + skipped.length;
+          const examples = skipped.slice(0, 20).map(([vid, index]) => ({ seriesId: entry.item.seriesId, vid, index }));
+          batch.preview.skippedEpisodes = [...(batch.preview.skippedEpisodes || []), ...examples].slice(0, 20);
+        }
+        if (episodeNumbers) {
+          const previous = readCatalog.get(id, entry.item.seriesId);
+          const known = new Set(previous ? JSON.parse(previous.episodes) : []);
+          const previousCount = known.size;
+          for (const number of episodeNumbers) known.add(number);
+          writeCatalog.run(id, entry.item.seriesId, JSON.stringify([...known]));
+          if (batch.update) {
+            if (previous) batch.update.newEpisodes += known.size - previousCount;
+            else batch.update.untrackedSeries++;
+          }
+        }
+        saveBatch({ ...batch, retryAt: null, retrySeries: null, seriesAttempts: 0, error: null,
+          admitted: (batch.admitted || 0) + count });
+      });
+    },
+    resetItems(id, failedOnly, previewId) {
+      const scope = previewId ? "AND json_extract(confirmed, '$.id')=?" : '';
+      return db.prepare(`UPDATE download_batch_items SET status='pending', detail=NULL, offset=0, error=NULL${failedOnly ? '' : ', confirmed=NULL'}
+        WHERE batch=? ${failedOnly ? "AND status='failed'" : ''} ${scope}`).run(id, ...(previewId ? [previewId] : [])).changes;
+    },
+    beginUpdate(batch, failedOnly, previewId) {
+      return transaction(() => {
+        const reset = this.resetItems(batch.id, failedOnly, previewId);
+        if (previewId && !reset) return 0;
+        if (!failedOnly) clearAdmissions.run(batch.id);
+        saveBatch(batch);
+        return reset;
+      });
+    },
+    countItems(id) {
+      const counts = { pending: 0, submitted: 0, failed: 0 };
+      for (const { status, count } of countItemStatuses.all(id))
+        counts[status] = count;
+      return counts;
+    },
+    failedItems(id, limit, offset) {
+      return listFailedItems.all(id, limit, offset).map(({ item, error }) => {
+        const { seriesId, title } = JSON.parse(item);
+        return { seriesId, title, error };
+      });
+    },
+    episodeCounts(batch) {
+      if (!batch.trackEpisodes) return { existing: null, shared: null, required: batch.admitted ?? null, downloaded: null, repaired: 0, repairPending: 0 };
+      const counts = Object.fromEntries(countAdmissions.all(batch.id, batch.run).map(({ kind, count }) => [kind, count]));
+      const repaired = counts.repaired || 0;
+      const repairPending = counts.repair || 0;
+      const downloaded = (counts.downloaded || 0) + repaired;
+      return { existing: counts.existing || 0, shared: counts.shared || 0,
+        required: (counts.download || 0) + repairPending + downloaded, downloaded, repaired, repairPending };
+    },
+    taskIds(id) { return taskMembership.all(id).map(row => row.task); },
+    taskBatches(id) { return taskBatches.all(id).map(row => row.batch); },
+    taskConsumers(task) {
+      const rows = task.downloadAttempt ? readConsumers.all(task.id, task.downloadAttempt) : legacyConsumers.all(task.id);
+      return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
+    },
+  };
+}
+
+function readDownloadSnapshot(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const read = table => db.prepare(`SELECT payload FROM ${table} ORDER BY rowid`).all().map(row => JSON.parse(row.payload));
+    return { tasks: read('download_tasks'), series: read('download_series') };
+  } finally { db.close(); }
+}
+
+module.exports = { DOWNLOAD_STATE_FILE, openDownloadState, readDownloadSnapshot };

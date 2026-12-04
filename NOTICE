@@ -1,0 +1,30 @@
+红果下载服务 —— 来源与修改声明
+=================================
+
+本项目是基于现有 GPLv3 下载代码的独立 Linux 服务衍生项目。
+上游源码的版权归原作者、贡献者及相关权利人所有。项目名称用来说明软件用途和来源。
+
+源码来源
+--------
+
+- 本项目的直接取用基线为桌面版衍生快照 07dcfc31d301bf662edd2b3b99c8b746112218d6。
+- 桌面下载核心来自 jackotom/hongguo-drama v8.5。
+  https://github.com/jackotom/hongguo-drama/releases/tag/v8.5
+- 早期衍生项目由 zhenyong97 维护。
+  https://github.com/zhenyong97/hongguo-downloader
+- 原始项目由 327044572 提供。
+  https://github.com/327044572/hongguo-downloader
+
+本项目的修改
+------------
+
+- 2026-12-01：新增常驻 Node.js 下载进程和同机 HTTP 接口，供 Python 服务调用。复用下载、取源、校验、SQLite 批次和失败重试逻辑。
+- 2026-12-01：重写服务项目文档，移除桌面界面资源、Windows 启动脚本、旧发行文件及其构建依赖，改用独立的项目名称和版本。
+- 2026-12-02：从桌面版衍生快照 07dcfc31d301bf662edd2b3b99c8b746112218d6 及公开评论修复引入公开资料和评论模块，适配服务端元数据导出。弹幕模块及其签名模块沿用 dawei233/hongguo-drama 的 GPL-3.0 实现 c884fab6c6e36ad38173e251738b9b35f958383f，保留文件中的原始署名和来源链接。公开剧评的条数配置源于 jayeeliu 的 PR #61。
+
+许可与致谢
+----------
+
+本服务衍生版本依 GNU General Public License 3.0 授权。许可证全文见 LICENSE。已有源码和第三方组件中的许可证声明随原文件生效。原始来源声明、第三方许可及完整贡献者记录按原文归档在 licenses/upstream/。App 片源相关源码的具体来源和许可证见 src/native/licenses/。
+
+感谢原作者、上游项目和所有社区贡献者。第三方依赖和媒体处理工具的说明见 THIRD-PARTY-NOTICES.md。

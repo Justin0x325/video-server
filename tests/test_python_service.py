@@ -1,0 +1,145 @@
+import json
+import unittest
+from argparse import Namespace
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from unittest.mock import patch
+
+from python_service import Worker, create_server
+from scripts import test_api
+
+
+JOB = "a" * 64
+FILE = f"/v1/download-jobs/{JOB}/files/video"
+VIDEO = bytes(range(256)) * 1024
+
+
+@contextmanager
+def running(server):
+    thread = Thread(target=server.serve_forever)
+    with server:
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class FakeWorker(BaseHTTPRequestHandler):
+    def log_message(self, _format, *_args):
+        pass
+
+    def handle_request(self):
+        if self.path == FILE:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Disposition", 'attachment; filename="test.mp4"')
+            body = VIDEO
+        else:
+            self.send_response(202 if self.command == "POST" else 200)
+            self.send_header("Content-Type", "application/json")
+            if self.command == "POST":
+                self.send_header("Location", f"/v1/download-jobs/{JOB}")
+            body = json.dumps({
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "key": self.headers.get("Idempotency-Key"),
+                "body": self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(),
+            }).encode()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = handle_request
+    do_POST = handle_request
+
+
+class ServiceTest(unittest.TestCase):
+    def test_routes_use_internal_auth_and_stream_completed_video(self):
+        with running(ThreadingHTTPServer(("127.0.0.1", 0), FakeWorker)) as port:
+            with running(create_server(("127.0.0.1", 0), "front-test", Worker(port, "worker-test"))) as frontend:
+                def request(method, path, token="front-test", body=None, extra=None):
+                    connection = HTTPConnection("127.0.0.1", frontend, timeout=3)
+                    try:
+                        connection.request(method, path, body, {"Authorization": f"Bearer {token}", **(extra or {})})
+                        with connection.getresponse() as response:
+                            return response.status, response.headers, response.read()
+                    finally:
+                        connection.close()
+
+                self.assertEqual(request("GET", "/v1/categories", token="worker-test")[0], 401)
+                self.assertEqual(request("GET", "/internal")[0], 404)
+                self.assertEqual(request("GET", "http://example.invalid/v1/categories")[0], 400)
+                for route in ("/v1/health", "/v1/search?q=test&page=2", "/v1/series?seriesId=1234567890123456789",
+                              "/v1/categories?source=xifan", "/v1/category-page?category=hot-real-drama",
+                              "/v1/download-jobs?limit=10&before=18", f"/v1/download-jobs/{JOB}/series?offset=10&limit=5"):
+                    status, _, body = request("GET", route)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(body)["path"], route)
+                    self.assertEqual(json.loads(body)["auth"], "Bearer worker-test")
+                actions = ("continue", "retry", "pause", "resume", "cancel", "check-update", "apply-update")
+                for route in ("/v1/download-jobs", "/v1/category-download-jobs", *(f"/v1/download-jobs/{JOB}/{action}" for action in actions)):
+                    payload = '{"maxSeries":1}'
+                    status, headers, body = request("POST", route, body=payload, extra={"Idempotency-Key": "test-key"})
+                    self.assertEqual(status, 202)
+                    self.assertEqual(headers["Location"], f"/v1/download-jobs/{JOB}")
+                    self.assertEqual(json.loads(body)["body"], payload)
+                    self.assertEqual(json.loads(body)["key"], "test-key")
+                self.assertEqual(request("POST", "/v1/download-jobs", body="x" * 4097)[0], 413)
+                self.assertEqual(request("POST", f"/v1/download-jobs/{JOB}/series", body="{}")[0], 404)
+                status, headers, body = request("GET", FILE)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "video/mp4")
+                self.assertEqual(headers["Content-Disposition"], 'attachment; filename="test.mp4"')
+                self.assertEqual(body, VIDEO)
+
+    def test_worker_unavailable_returns_json_502(self):
+        with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"))) as port:
+            connection = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                connection.request("GET", "/v1/categories", headers={"Authorization": "Bearer front-test"})
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 502)
+                    self.assertIn("error", json.load(response))
+            finally:
+                connection.close()
+
+
+class MetadataConsoleTest(unittest.TestCase):
+    def test_menu_preview_uses_the_supplied_id_without_an_api_request(self):
+        series_id = "7609630308928867352"
+        with patch("sys.argv", ["test_api.py", "--url", "http://127.0.0.1:1"]), \
+                patch("builtins.input", side_effect=["10", series_id, "p", "0"]), \
+                patch("builtins.print"), \
+                patch.object(test_api.Api, "request") as request, \
+                patch.object(test_api, "metadata_runtime", return_value=("node", {})), \
+                patch.object(test_api.subprocess, "run", return_value=Namespace(returncode=0)) as run:
+            self.assertEqual(test_api.main(), 0)
+        request.assert_not_called()
+        command = run.call_args[0][0]
+        self.assertEqual(command[0], "node")
+        self.assertTrue(command[1].endswith("refresh-metadata.js"))
+        self.assertEqual(command[2:], [f"--series-id={series_id}", "--dry-run"])
+
+    def test_menu_can_refresh_a_selected_series_without_loading_a_token(self):
+        api = test_api.Api("http://127.0.0.1:8080")
+        options = Namespace(token_file=None)
+        console = test_api.Console(api, options)
+        console.selected_series_id = "7609630308928867352"
+        with patch("builtins.input", side_effect=["10", "s", "", "0"]), \
+                patch("builtins.print"), \
+                patch.object(test_api, "read_api_token") as token, \
+                patch.object(test_api, "refresh_metadata", return_value=0) as refresh:
+            console.run()
+        token.assert_not_called()
+        refresh.assert_called_once_with(console.selected_series_id, options, preview=False)
+
+    def test_cancel_returns_to_menu_without_refreshing(self):
+        console = test_api.Console(test_api.Api("http://127.0.0.1:8080"), Namespace(token_file=None))
+        with patch("builtins.input", side_effect=["10", "7609630308928867352", "q", "0"]), \
+                patch("builtins.print"), patch.object(test_api, "refresh_metadata") as refresh:
+            console.run()
+        refresh.assert_not_called()

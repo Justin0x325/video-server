@@ -1,0 +1,21 @@
+[Unit]
+Description=Hongguo Python HTTP service
+Wants=hongguo-worker.service
+After=hongguo-worker.service
+
+[Service]
+Type=simple
+User=hongguo
+Group=hongguo
+WorkingDirectory=/opt/hongguo-download-service
+EnvironmentFile=/etc/hongguo-download-service/api.env
+ExecStart=/usr/bin/python3 /opt/hongguo-download-service/python_service.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

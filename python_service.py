@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import hmac
+import json
+import os
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+
+READ_ROUTES = {"/v1/health", "/v1/search", "/v1/series", "/v1/categories", "/v1/category-page", "/v1/download-jobs"}
+SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/category-download-jobs"}
+JOB_ACTIONS = {"retry", "continue", "pause", "resume", "cancel", "check-update", "apply-update"}
+JOB_ROUTE = re.compile(r"/v1/download-jobs/(?:[a-f0-9-]{36}|[a-f0-9]{64})(?:/([a-z-]+|files/[a-z0-9_-]{1,80}))?")
+RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "Cache-Control", "Location")
+MAX_BODY = 4096
+
+
+@dataclass(frozen=True)
+class Worker:
+    port: int
+    token: str
+
+    @contextmanager
+    def request(self, method, route, body=None, headers=None):
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=45)
+        try:
+            connection.request(method, route, body, {**(headers or {}), "Authorization": f"Bearer {self.token}"})
+            with connection.getresponse() as response:
+                yield response
+        finally:
+            connection.close()
+
+
+def open_completed_video(worker, route):
+    """Open a verified local video stream. An OBS uploader can consume this same stream after completion."""
+    return worker.request("GET", route)
+
+
+class ServiceError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def create_server(bind, token, worker):
+    expected = f"Bearer {token}".encode("ascii")
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(45)
+            super().setup()
+
+        def log_message(self, _format, *_args):
+            pass
+
+        def send_json(self, status, message):
+            body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if status == 401:
+                self.send_header("WWW-Authenticate", "Bearer")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def read_body(self):
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
+                raise ServiceError(400, "请求体长度无效")
+            length = lengths[0] if lengths else "0"
+            if not re.fullmatch(r"[0-9]+", length):
+                raise ServiceError(400, "请求体长度无效")
+            length = length.lstrip("0") or "0"
+            if len(length) > 4 or int(length) > MAX_BODY:
+                raise ServiceError(413, "请求体过大")
+            body = self.rfile.read(int(length))
+            if len(body) != int(length):
+                raise ServiceError(400, "请求体不完整")
+            return body
+
+        def forward(self):
+            started = False
+            try:
+                received = self.headers.get("Authorization", "").encode("latin-1")
+                if not hmac.compare_digest(expected, received):
+                    raise ServiceError(401, "服务鉴权失败")
+                url = urlsplit(self.path)
+                if url.scheme or url.netloc or url.fragment or not url.path.startswith("/"):
+                    raise ServiceError(400, "请求路径无效")
+                match = JOB_ROUTE.fullmatch(url.path)
+                action = match[1] if match else None
+                video = action is not None and action.startswith("files/")
+                if self.command == "GET":
+                    allowed = url.path in READ_ROUTES or (match and (not action or action == "series" or video))
+                else:
+                    allowed = url.path in SUBMIT_ROUTES or action in JOB_ACTIONS
+                if not allowed:
+                    raise ServiceError(404, "接口不存在")
+                if video:
+                    request = open_completed_video(worker, url.path)
+                else:
+                    body = self.read_body() if self.command == "POST" else None
+                    headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key") if name in self.headers}
+                    request = worker.request(self.command, self.path, body, headers)
+                with request as response:
+                    if response.status == 401:
+                        raise ServiceError(502, "下载进程鉴权失败")
+                    self.send_response(response.status)
+                    for name in RESPONSE_HEADERS:
+                        value = response.getheader(name)
+                        if value is not None:
+                            self.send_header(name, value)
+                    started = True
+                    self.end_headers()
+                    while chunk := response.read1(64 * 1024):
+                        self.wfile.write(chunk)
+            except ServiceError as error:
+                self.send_json(error.status, str(error))
+            except (ValueError, UnicodeError):
+                if not started:
+                    self.send_json(400, "请求格式无效")
+            except (OSError, HTTPException):
+                if not started:
+                    self.send_json(502, "下载进程暂时不可用")
+
+        do_GET = forward
+        do_POST = forward
+
+    return ThreadingHTTPServer(bind, Handler)
+
+
+def main():
+    worker_token = os.environ.get("HG_DOWNLOAD_SERVICE_TOKEN", "")
+    token = os.environ.get("HG_PYTHON_SERVICE_TOKEN", worker_token)
+    if not all(re.fullmatch(r"[!-~]+", value) for value in (token, worker_token)):
+        raise SystemExit("请配置有效的服务密钥")
+    worker = Worker(int(os.environ.get("HG_DOWNLOAD_SERVICE_PORT", "8787")), worker_token)
+    bind = (os.environ.get("HG_PYTHON_SERVICE_HOST", "127.0.0.1"), int(os.environ.get("HG_PYTHON_SERVICE_PORT", "8080")))
+    with create_server(bind, token, worker) as server:
+        print(f"红果 Python 服务已启动，监听 {server.server_address}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

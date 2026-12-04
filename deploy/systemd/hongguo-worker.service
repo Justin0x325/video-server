@@ -1,0 +1,26 @@
+[Unit]
+Description=Hongguo download worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=hongguo
+Group=hongguo
+WorkingDirectory=/opt/hongguo-download-service
+EnvironmentFile=/etc/hongguo-download-service/worker.env
+ExecStart=/usr/bin/node /opt/hongguo-download-service/main.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+KillMode=mixed
+StateDirectory=hongguo-download-service
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
