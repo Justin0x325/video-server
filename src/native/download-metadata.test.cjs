@@ -11,6 +11,35 @@ const episodeCounts = (vid, index, likes, comments) => ({
   vid, vid_index: index, like_count: likes, comment_count: comments,
 });
 
+test('ID filenames keep existing episode metadata and refill the missing sidecar', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-id-metadata-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const seriesId = '1234567', vid = '7654321';
+  const folder = path.join(root, seriesId);
+  await fs.mkdir(folder);
+  const seriesFile = path.join(folder, `${seriesId}_metadata.json`);
+  const episodeFile = path.join(folder, `1_${vid}_metadata.json`);
+  let seriesReads = 0, episodeReads = 0;
+  const options = { savePath: path.join(folder, `1_${vid}.mp4`),
+    episode: { series_id: seriesId, vid, vid_index: 1 }, check() {}, fetchers: {
+      async publicDetails() { seriesReads++; return { success: true, title: '测试剧目' }; },
+      async videoDetail() { episodeReads++; return videoDetail(seriesId, episodeCounts(vid, 1, 7, 9)); },
+      async comments() { return { success: true, pages: [], stop_reason: 'source_end' }; },
+      async danmaku() { return { success: true, items: [] }; },
+    } };
+  await exportDownloadMetadata(options);
+  await fs.unlink(seriesFile);
+  await exportDownloadMetadata(options);
+  assert.equal(episodeReads, 1);
+  assert.equal(seriesReads, 2);
+  await fs.unlink(episodeFile);
+  await exportDownloadMetadata(options);
+  assert.equal(episodeReads, 2);
+  assert.equal(seriesReads, 2);
+  assert.deepEqual((await fs.readdir(folder)).sort(), [episodeFile, seriesFile].map(file => path.basename(file)).sort());
+  assert.equal(JSON.parse(await fs.readFile(episodeFile, 'utf8')).episode_id, vid);
+});
+
 test('exports a shared series document and per-episode metadata, and retries only missing data', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
@@ -26,6 +55,7 @@ test('exports a shared series document and per-episode metadata, and retries onl
       }
       seriesRequests++;
       return { success: true, title: '样本', rating: 8.8, rating_count: 20, favorite_count: 47,
+        cover: 'https://p9-reading-sign.fqnovelpic.com/novel-pic/poster~variant.jpeg?signature=sample',
         like_count: 90, reviews: { total: 30, items: [{ content: '剧评', avatar: 'https://example.com/a?token=hidden' }] } };
     },
     async videoDetail(seriesId) {
@@ -37,11 +67,20 @@ test('exports a shared series document and per-episode metadata, and retries onl
     },
   };
   const input = (vid, n) => ({ savePath: path.join(folder, 'E' + n + '.mp4'),
-    episode: { series_id: '1234567', vid, vid_index: n }, quality: '720p', check() {}, fetchers });
+    episode: { series_id: '1234567', vid, vid_index: n }, quality: '720p', check() {}, fetchers,
+    series: { episodes: [
+      { vid: '7654321', vid_index: 1, cover: '//p3-novel.byteimg.com/novel-pic/frame~variant.heic' },
+      { vid: '7654322', vid_index: 2, cover: 'https://example.com/frame.jpg?size=640' },
+    ] } });
   const read = async name => JSON.parse(await fs.readFile(path.join(folder, name), 'utf8'));
   await Promise.all([exportDownloadMetadata(input('7654321', 1)), exportDownloadMetadata(input('7654322', 2))]);
   assert.equal(seriesRequests, 1);
   const series = await read('series.metadata.json');
+  assert.equal(series.cover_url, 'https://p3-novel.byteimg.com/novel-pic/poster~tplv-shrink:640:0.image');
+  assert.equal(series.public.cover_url, series.cover_url);
+  assert.deepEqual(series.episodes.map(episode => episode.cover_url), [
+    'https://p3-novel.byteimg.com/novel-pic/frame~tplv-shrink:640:0.image', 'https://example.com/frame.jpg',
+  ]);
   assert.equal(series.public.rating, 8.8);
   assert.equal(series.public.favorite_count, 47);
   assert.equal(series.public.reviews.items[0].avatar, 'https://example.com/a');

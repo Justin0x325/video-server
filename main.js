@@ -46,6 +46,7 @@ const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporar
 
 const { publishDownloadFile, recoverDownloadPublication } = require('./src/native/download-publication');
 const { exportDownloadMetadata } = require('./src/native/download-metadata');
+const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./src/native/download-names');
 const { setDeviceIdentityFile: setDanmakuIdentityFile } = require('./src/native/danmaku');
 
 const { readFileIdentity, readFileIdentityAsync, sameFileObject, fileIdentityStillSameObject, legacyFileMatches } = require('./src/native/file-identity');
@@ -709,6 +710,13 @@ async function verifyDownloadQuality(file, quality, existing = false, verifyDeco
 const metadataQueue = new Map();
 const metadataRunning = new Set();
 let metadataController;
+let metadataWriteFailures = 0;
+
+function logRankEpisode(task, action, error) {
+  if (!serviceOptions.rankDownloadMode || !task.hongguoInfo) return;
+  const { series_id, vid_index, vid } = task.hongguoInfo;
+  console.log(`[Rank Download] ${series_id}/${vid_index}_${vid} ${action}${error ? ` · ${safeErrorText(error)}` : ''}`);
+}
 
 function queueDownloadMetadata(task, conflicts) {
   if (!metadataController || metadataController.signal.aborted || task.status !== 'completed' || !task.savePath) return;
@@ -728,7 +736,7 @@ function pumpDownloadMetadata() {
       const directory = task.directoryIdentity || readDirectoryIdentity(path.dirname(savePath));
       const episode = task.hongguoInfo;
       const series = seriesRegistry.find(item => String(item.series_id) === String(episode.series_id));
-      await exportDownloadMetadata({ savePath, episode, series, quality: task.actualQuality, signal,
+      const result = await exportDownloadMetadata({ savePath, episode, series, quality: task.actualQuality, signal,
         sourceProvider: task.sourceProvider, fileFingerprint: task.fileIdentity?.contentHash,
         probeMedia: probeDownloadedMedia,
         fetchSeries(seriesId) {
@@ -744,8 +752,14 @@ function pumpDownloadMetadata() {
             throw new Error('视频文件已变化');
         },
       });
-    }).catch(() => {
-      if (!signal.aborted) console.warn('[Metadata] 元数据文件写入失败，服务下次启动时会重试');
+      const details = Object.entries(result?.episode || {}).map(([field, status]) => `${field}=${status}`).join(' ');
+      logRankEpisode(task, result?.episode ? '分集元数据已写入' : '元数据已核对', details);
+    }).catch(error => {
+      if (!signal.aborted) {
+        metadataWriteFailures++;
+        logRankEpisode(task, '元数据写入失败', error.message);
+        console.warn('[Metadata] 元数据文件写入失败，服务下次启动时会重试');
+      }
     }).finally(() => {
       metadataRunning.delete(savePath);
       pumpDownloadMetadata();
@@ -858,6 +872,7 @@ async function executeHongguoDownload(task) {
         beforePublish();
         task.publication = receipt;
         saveDownloadTasks([task]);
+  logRankEpisode(task, '视频已校验并发布');
       }, beforePublish);
     };
     if (task.publication) {
@@ -905,6 +920,7 @@ async function executeHongguoDownload(task) {
       if (['download', 'repair'].includes(task.desktopBatchAdmission)) task.desktopBatchResult = 'existing';
       delete task.sourceRetries; delete task.sourceRetryLimit;
       saveDownloadTasks([task]);
+      logRankEpisode(task, '复用本地视频');
       queueDownloadMetadata(task);
       return;
     }
@@ -1069,6 +1085,7 @@ async function executeHongguoDownload(task) {
       if (error.code === 'ENOSPC' && task.desktopBatchId) pauseBatchForDisk(task.desktopBatchId, task);
     }
     saveDownloadTasks([task]);
+    if (task.status === 'failed') logRankEpisode(task, task.retryAt ? '等待重试' : '下载失败', task.error);
   } finally {
     if (temporary) {
       const result = await temporary.cleanup().catch(() => null);
@@ -1480,7 +1497,14 @@ function ordinarySourceFolder(seriesId) {
     : String(seriesId).startsWith('hema:') ? '河马短剧' : String(seriesId).startsWith('xifan:') ? '西饭短剧' : '红果短剧';
 }
 
+function rankSeriesDirectory(root, seriesId) {
+  if (serviceOptions.rankDownloadMode && /^\d{1,30}$/.test(String(seriesId))) return path.join(root, String(seriesId));
+  return null;
+}
+
 function seriesDownloadDir(root, seriesId, seriesTitle) {
+  const rankDirectory = rankSeriesDirectory(root, seriesId);
+  if (rankDirectory) return rankDirectory;
   const title = sanitizeFolderName(seriesTitle) || '未命名短剧';
   const suffix = createHash('sha256').update(String(seriesId)).digest('hex').slice(0, 12);
   return path.join(root, ordinarySourceFolder(seriesId), `${title}-${suffix}`);
@@ -1510,8 +1534,9 @@ function repairTaskDestination(task, knownConflicts) {
       && !taskMatchesEpisode(other, task.hongguoInfo?.series_id, task.hongguoInfo));
   if (conflicts && (conflicts.size || conflicts.length)) for (const item of [task, ...conflicts]) item.pathConflict = true;
   if (!task.pathConflict) return;
-  if (task.nasDestination) return;
-  const settings = getCurrentSettings(), info = task.hongguoInfo || {};
+  const info = task.hongguoInfo || {};
+  if (task.nasDestination || isIdNamedEpisode(task.savePath, info.series_id, info.vid, info.vid_index)) return;
+  const settings = getCurrentSettings();
   if (!task.classifiedDownload || !task.customDir) {
     task.customDir = seriesDownloadDir(settings.root || app.getPath('downloads'), info.series_id, info.series_title);
   }
@@ -1817,7 +1842,8 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
     || task.status === 'failed' && task.retryAt);
   const candidates = localEpisodeCandidates(indexDirectories || selectionBatch.indexSelectionDirectories(root), settings, seriesId, cleanSeriesTitle);
   const episodeFilename = episode => nasDestination ? nasEpisodeFilename(nasDestination, episode)
-    : selectionDestination ? selectionEpisodeFilename(episode.vid_index) : uniqueEpisodeFilename(settings, cleanSeriesTitle, episode);
+    : selectionDestination ? selectionEpisodeFilename(episode.vid_index, episode.vid)
+      : uniqueEpisodeFilename(settings, cleanSeriesTitle, episode);
   // Validate duplicate quality before changing the queue or files. Never replace a user's file.
   const nasReady = new Set();
   for (const ep of episodes) {
@@ -1858,7 +1884,7 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
     throw new Error('该剧正在下载到其他位置，请先暂停下载，再选择新的保存文件夹');
   const downloadDir = nasDestination ? nasDestination.directory : selectionDestination
     ? selectionBatch.createSelectionDirectory(selectionDestination.root,
-      selectionSeriesDirectory(selectionDestination, seriesId, seriesTitle))
+      selectionSeriesDirectory(selectionDestination, seriesId))
     : seriesDownloadDir(root, seriesId, cleanSeriesTitle);
   if (!nasDestination && !selectionDestination) fs.mkdirSync(downloadDir, { recursive: true });
   const directoryIdentity = nasDestination ? null : readDirectoryIdentity(downloadDir);
@@ -2052,7 +2078,13 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
     restoreQueueTasks({ snapshots: changedTasks, previousQueue });
     throw error;
   }
-  for (const task of newTasks) ;
+  if (selectionDestination) {
+    for (const task of [...newTasks, ...changedTasks.map(({ task }) => task)]) {
+      if (task.status !== 'completed') continue;
+      logRankEpisode(task, '复用本地视频');
+      queueDownloadMetadata(task);
+    }
+  }
   onAccepted?.(accepted);
   pumpQueue();
   return created;
@@ -2071,17 +2103,23 @@ function recentDownloadDirectoryIndex(root) {
   return lastDownloadDirectoryIndex.lookup;
 }
 
-function selectionEpisodeFilename(index) {
-  return `第${String(index).padStart(3, '0')}集.mp4`;
+function selectionEpisodeFilename(index, vid) {
+  if (vid === undefined) return `第${String(index).padStart(3, '0')}集.mp4`;
+  const filename = idEpisodeFilename(index, vid);
+  if (!filename) throw new Error('分集编号无效');
+  return filename;
 }
 
-function selectionSeriesDirectory(destination, seriesId, title) {
+function selectionSeriesDirectory(destination, seriesId) {
   const source = SELECTION_SOURCE_FOLDERS[destination.source];
   if (!source) throw new Error('选剧清单的来源无效');
+  const rankDirectory = rankSeriesDirectory(destination.root, seriesId);
+  if (rankDirectory) return rankDirectory;
   const category = sanitizeFolderName(destination.category) || '未分类';
   const genre = sanitizeFolderName(destination.genre);
-  const hash = selectionBatch.selectionFolderSuffix(seriesId);
-  return path.join(destination.root, source, category, genre, `${sanitizeFolderName(title) || '未命名短剧'}-${hash}`);
+  const directoryName = downloadIdName(seriesId);
+  if (!directoryName) throw new Error('节目编号无效');
+  return path.join(destination.root, source, category, genre, directoryName);
 }
 
 function taskMatchesEpisode(task, seriesId, episode) {
@@ -2092,6 +2130,10 @@ function taskMatchesEpisode(task, seriesId, episode) {
 }
 
 function localEpisodeCandidates(indexDirectories, settings, seriesId, title) {
+  const rankDirectory = rankSeriesDirectory(settings.root, seriesId);
+  if (rankDirectory) return episode => [{
+    file: path.join(rankDirectory, selectionEpisodeFilename(episode.vid_index, episode.vid)), classified: true,
+  }];
   const source = /^\d+$/.test(String(seriesId)) ? 'hongguo' : String(seriesId).split(':')[0];
   const classified = SELECTION_SOURCE_FOLDERS[source];
   const groups = [
@@ -2100,7 +2142,10 @@ function localEpisodeCandidates(indexDirectories, settings, seriesId, title) {
   ];
   const formats = new Set([settings.name_format, '剧名 集数', '剧名 集数 标题', '剧名']);
   return episode => groups.flatMap(group => {
-    if (group.classified) return [{ file: path.join(group.directory, selectionEpisodeFilename(episode.vid_index)), classified: true }];
+    if (group.classified) {
+      const vid = path.basename(group.directory) === downloadIdName(seriesId) ? episode.vid : undefined;
+      return [{ file: path.join(group.directory, selectionEpisodeFilename(episode.vid_index, vid)), classified: true }];
+    }
     const names = new Set();
     const folderTitle = path.basename(group.directory).slice(0, -13);
     for (const seriesTitle of new Set([title, folderTitle])) {
@@ -2123,11 +2168,17 @@ async function reusableLocalEpisode(candidates, seriesId, episode, quality, prim
       if (localEpisodePathConflict(file, seriesId, episode) || !isRegularFile(file) || fs.statSync(file).size <= 1024 * 100)
         throw new Error('已有同名视频无法确认属于本集，已保留原文件');
       const directory = path.dirname(file);
+      const idNamed = isIdNamedEpisode(file, seriesId, episode.vid, episode.vid_index);
+      if (idNamed) {
+        const recorded = downloadTasks.find(task => task.savePath === file && task.fileIdentity);
+        if (recorded && !fileIdentityStillSameObject(recorded.fileIdentity, file))
+          throw new Error('已有视频与下载记录不一致，已保留原文件');
+      }
       const directoryIdentity = readDirectoryIdentity(directory);
       if (directoryIdentity.directory !== directory) throw new Error('原下载目录已变化，请重新核对');
       validateDirectoryIdentity(directoryIdentity, file);
       const fileIdentity = readFileIdentity(file);
-      const actualQuality = await verifyDownloadQuality(file, quality, true);
+      const actualQuality = await verifyDownloadQuality(file, quality, true, idNamed);
       validateDirectoryIdentity(directoryIdentity, file);
       if (!fileIdentityMatches(fileIdentity, file) || localEpisodePathConflict(file, seriesId, episode))
         throw new Error('验证期间本地文件已变化，请重试');
@@ -2289,6 +2340,7 @@ function startDownloadBatchRunner(state) {
         if (existing && meetsQuality && taskMatchesEpisode(existing, item.seriesId, episode) && hasCompleteTaskFile(existing, conflicted)) {
           admissions.push({ taskId: existing.id, kind: existing.desktopBatchId === job.id && existing.desktopBatchRun === job.run
             ? existing.desktopBatchAdmission || 'existing' : 'existing' });
+          queueDownloadMetadata(existing, conflicted);
           return false;
         }
         return true;
@@ -2406,7 +2458,7 @@ async function inspectServiceUpdate(state, job, item, stillCurrent) {
   if (!stillCurrent()) return;
   const classification = await classifyBatchItem(item, detail);
   const title = detail.series_title || item.title;
-  const directory = selectionSeriesDirectory({ root: job.root, source: item.source, ...classification }, seriesId, title);
+  const directory = selectionSeriesDirectory({ root: job.root, source: item.source, ...classification }, seriesId);
   const candidates = localEpisodeCandidates(recentDownloadDirectoryIndex(job.root), getCurrentSettings(), seriesId, title);
   const tasks = new Map(downloadTasks.filter(task => String(task.hongguoInfo?.series_id) === seriesId)
     .map(task => [String(task.hongguoInfo.vid), task]));
@@ -2426,7 +2478,7 @@ async function inspectServiceUpdate(state, job, item, stillCurrent) {
       const field = task.status === 'downloading' ? 'downloading' : 'queued';
       counts[field]++;
     } else {
-      const primary = path.join(directory, selectionEpisodeFilename(index));
+      const primary = path.join(directory, selectionEpisodeFilename(index, vid));
       try {
         const paths = [{ file: primary, classified: true }, ...candidates(episode).filter(candidate => candidate.file !== primary)];
         if (await reusableLocalEpisode(paths, seriesId, episode, job.quality, primary)) {
@@ -2496,7 +2548,9 @@ function serviceDownloadBackend(state) {
     hasJob: id => !!lookup(id),
     health() {
       const error = storageError?.error || batchRunnerError || (batchClosing || quitCleanup ? '下载进程正在停止' : '');
-      return { success: !error, worker: error ? 'degraded' : 'ready', ...(error && { error: safeErrorText(error) }) };
+      return { success: !error, worker: error ? 'degraded' : 'ready', ...(error && { error: safeErrorText(error) }),
+        ...(serviceOptions.rankDownloadMode && { metadataPending: metadataQueue.size + metadataRunning.size, metadataWriteFailures }),
+      };
     },
     submit({ source, seriesId, quality, key }) {
       ensureQueue();
@@ -2826,6 +2880,10 @@ async function startWorker() {
     startupStage = '启动下载服务';
     downloadService = await startDownloadService(serviceOptions, serviceDownloadBackend(state));
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.quit());
+    if (serviceOptions.rankDownloadMode) {
+      process.stdin.once('end', () => app.quit());
+      process.stdin.resume();
+    }
     console.log('[Download Service]', downloadService.address().port);
     setDanmakuIdentityFile(path.join(serviceOptions.dataDir, 'danmaku-client.json'));
     metadataController = new AbortController();

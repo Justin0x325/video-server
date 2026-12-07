@@ -12,21 +12,29 @@ flowchart LR
     Worker --> DB[(SQLite 下载状态)]
     Worker --> Media[暂存 / 媒体处理 / 校验]
     Media --> Video[本地 MP4]
-    Video --> Metadata[同目录 JSON 元数据]
+    Video --> MetadataQueue[后台元数据队列]
+    MetadataQueue --> Metadata[同目录 JSON 元数据]
     Video -->|已校验成品| Worker
 ```
 
 | 层 | 入口 | 职责 |
 | --- | --- | --- |
-| 部署 | [`setup.sh`](setup.sh)、[`deploy/systemd/`](deploy/systemd/) | 检查和安装依赖，启动两个进程。目标运行时为 Linux、Node.js 24+、Python 3.10+、FFmpeg 和 FFprobe。 |
+| 部署 | [`setup.sh`](setup.sh)、[`deploy/systemd/`](deploy/systemd/) | 目标运行时为 Linux、Node.js 24+、Python 3.10+、FFmpeg 和 FFprobe。一键脚本用于前台启动，常驻部署由 systemd 分别托管 API 和 Worker，异常退出后 `RestartSec=5s`。 |
 | Python HTTP 入口 | [`python_service.py`](python_service.py) | 校验外部请求的密钥，将请求转发给同机 Worker，并流式转发已校验的成品。默认监听 `127.0.0.1:8080`。 |
 | Worker HTTP 与业务入口 | [`src/native/download-service.js`](src/native/download-service.js)、[`main.js`](main.js) | Worker 默认监听 `127.0.0.1:8787`。路由层负责参数校验和 HTTP 响应，`serviceDownloadBackend` 连接搜索、目录、批次与下载队列。正常入口为 `npm start`。 |
 | 来源与网络 | [`src/native/hongguo.js`](src/native/hongguo.js)、[`src/native/catalog.js`](src/native/catalog.js)、[`src/native/xifan.js`](src/native/xifan.js)、[`src/native/hema.js`](src/native/hema.js) | 复用来源适配、取片源和回退逻辑。播放来源顺序由现有策略控制，动态来源包由 [`source-pack.js`](src/native/source-pack.js) 验证签名。 |
 | 批次与持久化 | [`src/native/batch-runner.js`](src/native/batch-runner.js)、[`src/native/download-state.js`](src/native/download-state.js)、[`src/store.js`](src/store.js) | 批次按页扫描、按容量分段入队、核对增量并恢复断点。`download-state.sqlite` 保存批次、剧目、分集任务、入队进度和任务与批次的关联。 |
-| 下载与交付 | [`main.js`](main.js) 的 `pumpQueue`、`executeHongguoDownload` 和 [`src/native/download-publication.js`](src/native/download-publication.js) | 取源、传输、按需处理 MP4 或 HLS，验证成品后发布，更新任务状态。 [`download-temporary.js`](src/native/download-temporary.js) 管理下载暂存及其归属。 |
+| 下载与交付 | [`main.js`](main.js) 的 `pumpQueue`、`executeHongguoDownload` 和 [`src/native/download-publication.js`](src/native/download-publication.js) | 取源、传输、按需处理 MP4 或 HLS，验证成品后发布，更新任务状态。[`download-temporary.js`](src/native/download-temporary.js) 管理暂存归属，[`download-names.js`](src/native/download-names.js) 统一节目、分集和元数据命名。 |
 | 元数据 | [`src/native/download-metadata.js`](src/native/download-metadata.js)、[`src/native/public-details.js`](src/native/public-details.js)、[`src/native/danmaku.js`](src/native/danmaku.js) | 视频完成后后台写出剧目和分集 JSON。元数据各部分独立记录采集状态，并支持升级旧文件和补采截断的弹幕。 |
 
-一个资料目录由一个 Worker 实例持有。`HG_DOWNLOAD_SERVICE_DATA` 指定资料目录，`HG_DOWNLOAD_SERVICE_OUTPUT` 指定视频根目录。一键启动默认分别使用项目下的 `state/` 和 `downloads/`。视频和同目录 JSON 落本地。后续接入 OBS 时，从已校验成品的读取接口获取数据，上传结果单独跟踪。[部署及接口契约](docs/linux-download-worker.md)
+一个资料目录由一个 Worker 实例持有。`HG_DOWNLOAD_SERVICE_DATA` 指定资料目录，`HG_DOWNLOAD_SERVICE_OUTPUT` 指定视频根目录。一键启动默认分别使用项目下的 `state/` 和 `downloads/`。调用方通过 `/v1/download-jobs/{id}/files/{fileId}` 流式读取已校验 MP4。JSON 保存在视频旁边。[部署及接口契约](docs/linux-download-worker.md)
+
+### 任务模型与两个 Python 入口
+
+- **常驻服务验收。** [`scripts/test_api.py`](scripts/test_api.py) 是 Python HTTP API 的交互式客户端，默认连 `8080`，下载由常驻 Worker 完成。保持其分类目录 `<下载目录>/<来源>/<分类>/<可选题材>/<节目编号>/`。HTTP 契约是本仓库自己的 `/v1`，取源和媒体处理来自桌面分支。
+- **四榜批量下载。** [`scripts/download_hot_rankings.py`](scripts/download_hot_rankings.py) 要求 `--output-dir`。它用 `HG_DOWNLOAD_RANK_WORKER=1` 启动临时 Node 进程，在随机回环端口直接调用同一套 Worker `/v1` 分类接口。它用 `<输出目录>/.hongguo-rank-state/` 续跑，视频目录为 `<输出目录>/<节目编号>/`，日志追加到运行目录的 `log/download_hot_rankings.log`。
+- **命名与兼容。** 新分集产物为 `<集号>_<剧集编号>.mp4` 和 `<集号>_<剧集编号>_metadata.json`，整剧为 `<节目编号>_metadata.json`。集号不补零，来源 ID 始终以字符串处理。旧成品按原路径继续读取和复用。两种入口共享同一份命名、发布与元数据实现。
+- **持久化与恢复。** 批次是整剧或分类范围，按检查点分段安排分集任务。视频队列和元数据队列在 Worker 内存中，分别默认并发 3 和最多 2。SQLite 保存批次检查点、分集任务、消费者和发布凭据。当前视频状态 `completed` 以 MP4 交付为准，元数据采集状态在同目录 JSON。重启时恢复待执行的分集，并从已完成记录重新检查元数据。传输中断按分集重试。
 
 ## 修改边界
 

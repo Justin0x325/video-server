@@ -105,7 +105,7 @@ def read_api_token(api, token_file):
     return token
 
 
-def metadata_runtime():
+def metadata_runtime(operation="补录"):
     env = os.environ.copy()
     system_node = shutil.which("node")
     candidates = [system_node] if system_node else []
@@ -130,7 +130,7 @@ def metadata_runtime():
             continue
         if result.returncode == 0:
             return executable, env
-    raise RuntimeError("补录需要 Node.js 24+。Linux 可先运行 bash setup.sh --install-only。")
+    raise RuntimeError(f"{operation}需要 Node.js 24+。Linux 可先运行 bash setup.sh --install-only。")
 
 
 def refresh_metadata(series_id, options, *, preview=False):

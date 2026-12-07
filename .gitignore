@@ -9,6 +9,8 @@ __pycache__/
 /data/
 /state/
 /downloads/
+/log/
+.hongguo-rank-state/
 /build/ffmpeg/
 *.log
 *.sqlite

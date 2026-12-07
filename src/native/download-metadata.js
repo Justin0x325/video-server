@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
 const { fetchAppEpisodeDetails } = require('./hongguo');
 const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
+const { downloadIdName, isIdNamedEpisode } = require('./download-names');
 
 const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
@@ -15,10 +16,21 @@ const currentDanmaku = (value, version) => version === VERSION && complete(value
 const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
 const keepSuccessful = (previous, latest) => previous?.status === 'available' && latest.status !== 'available' ? previous : latest;
 
-function publicUrl(value) {
+function publicUrl(value, normalizeHongguoCover = false) {
   try {
-    const url = new URL(value);
+    const input = normalizeHongguoCover && typeof value === 'string' ? value.trim().replace(/^\/\//, 'https://') : value;
+    const url = new URL(input);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    if (normalizeHongguoCover) {
+      const isHeic = /\.heic$/i.test(url.pathname);
+      const isSignedCover = /-reading-sign\.fqnovelpic\.com$/i.test(url.hostname);
+      const isNovelPic = /(^|\.)(fqnovelpic\.com|byteimg\.com)$/i.test(url.hostname)
+        && url.pathname.startsWith('/novel-pic/') && url.pathname.includes('~');
+      if (isNovelPic && (isHeic || isSignedCover)) {
+        return `https://p3-novel.byteimg.com${url.pathname.split('~', 1)[0]}~tplv-shrink:640:0.image`;
+      }
+      if (isHeic) return null;
+    }
     url.search = '';
     url.hash = '';
     return url.href;
@@ -182,15 +194,16 @@ async function exportSeries(file, options) {
   const catalog = catalogSupported && !registeredCatalog && previous?.catalog_status !== 'available' && fetchSeries
     ? await fetchSeries(seriesId).catch(() => null) : series;
   const catalogReady = Array.isArray(catalog?.tags) && typeof catalog?.completion_status === 'string';
+  const coverUrl = value => publicUrl(value, source === 'hongguo');
   const episodes = (series?.episodes || catalog?.episodes || []).map(item => ({
     episode_id: String(item.vid), index: item.vid_index, title: item.title || '',
     locked: item.locked === true, web_available: item.web_available ?? null,
-    cover_url: publicUrl(item.cover), content_type: item.content_type || '',
+    cover_url: coverUrl(item.cover), content_type: item.content_type || '',
   }));
   const publicCurrent = !refresh && previous?.schema_version === VERSION && complete(previous.public);
   const refreshed = publicCurrent ? previous.public : publicId.test(seriesId) && source === 'hongguo'
     ? outcome(await fetchers.publicDetails(seriesId, '', { reviewsLimit: 1000 }).catch(() => null), value => ({
-      title: value.title || '', description: value.description, cover_url: publicUrl(value.cover),
+      title: value.title || '', description: value.description, cover_url: coverUrl(value.cover),
       tags: value.tags, cast: value.cast?.map(person => ({ ...person, avatar: publicUrl(person.avatar) })),
       total_episodes: value.total_episodes, published_at: value.published_at,
       web_accessible_episodes: value.web_accessible_episodes, record_number: value.record_number,
@@ -208,7 +221,7 @@ async function exportSeries(file, options) {
   const document = {
     kind: 'series', schema_version: VERSION, series_id: seriesId, source,
     title: publicInfo.title || series?.series_title || catalog?.series_title || previous?.title || options.episode.series_title,
-    cover_url: publicInfo.cover_url ?? publicUrl(series?.cover || catalog?.cover) ?? previous?.cover_url ?? null,
+    cover_url: publicInfo.cover_url ?? coverUrl(series?.cover || catalog?.cover) ?? previous?.cover_url ?? null,
     total_episodes: catalogRefreshed && series?.total != null ? series.total
       : publicInfo.total_episodes ?? series?.total ?? catalog?.episode_count ?? previous?.total_episodes ?? null,
     content_type: series?.content_type || previous?.content_type || '',
@@ -291,7 +304,8 @@ async function exportDownloadMetadata(options) {
     },
   };
   input.check();
-  const seriesFile = path.join(path.dirname(savePath), 'series.metadata.json');
+  const idNamed = isIdNamedEpisode(savePath, seriesId, episode.vid, episode.vid_index);
+  const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   const seriesJobs = options.seriesJobs || pendingSeries;
   if (!seriesJobs.has(seriesFile)) {
     let writing = exportSeries(seriesFile, input);
@@ -299,7 +313,7 @@ async function exportDownloadMetadata(options) {
     seriesJobs.set(seriesFile, writing);
   }
   const results = await Promise.allSettled([
-    seriesJobs.get(seriesFile), exportEpisode(savePath.replace(/\.mp4$/i, '.metadata.json'), input),
+    seriesJobs.get(seriesFile), exportEpisode(savePath.replace(/\.mp4$/i, idNamed ? '_metadata.json' : '.metadata.json'), input),
   ]);
   const failure = results.find(result => result.status === 'rejected');
   if (failure) throw failure.reason;

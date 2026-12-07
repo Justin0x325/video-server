@@ -18,7 +18,7 @@ function downloadServiceOptions(env, appData) {
   if (!token || !/^[!-~]+$/.test(token)) throw new Error('请设置 HG_DOWNLOAD_SERVICE_TOKEN');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('下载服务端口无效');
   if (!path.isAbsolute(dataDir) || !path.isAbsolute(root)) throw new Error('服务资料和下载目录必须是绝对路径');
-  return { token, port, dataDir, root };
+  return { token, port, dataDir, root, rankDownloadMode: env.HG_DOWNLOAD_RANK_WORKER === '1' };
 }
 
 class RequestError extends Error {

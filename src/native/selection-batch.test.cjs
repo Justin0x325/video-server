@@ -5,6 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const { readSelectionManifest, readEpisodeDirectory, prepareSelection, submitSelection, createSelectionDirectory, selectionFolderSuffix, indexSelectionDirectories } = require('./selection-batch');
+const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./download-names');
 
 const red = { seriesId: '1234', source: 'hongguo', title: '同名剧', category: '真人剧', genre: '都市' };
 const xifan = { seriesId: 'xifan:drama:1234', source: 'xifan', title: '同名剧', category: '都市' };
@@ -34,18 +35,25 @@ test('download path lookup joins classified and ordinary layouts without borrowi
   const foundFiles = new Set([ordinaryFile]);
   const downloadTasks = [];
   const main = fs.readFileSync(path.join(__dirname, '../../main.js'), 'utf8');
+  const serviceOptions = { root, rankDownloadMode: false };
   const vmContext = vm.createContext({
     fs: { existsSync: file => foundFiles.has(file), statSync: () => ({ size: 200000 }) },
-    path, createHash: require('node:crypto').createHash, downloadTasks, mergeTasks: [],
-    SELECTION_SOURCE_FOLDERS: { hongguo: '红果', hema: '河马' },
+    path, createHash: require('node:crypto').createHash, downloadTasks, mergeTasks: [], serviceOptions,
+    SELECTION_SOURCE_FOLDERS: { hongguo: '红果', hema: '河马' }, downloadIdName, idEpisodeFilename, isIdNamedEpisode,
     ordinarySourceFolder: () => '红果短剧',
-    selectionEpisodeFilename: index => `第${String(index).padStart(3, '0')}集.mp4`,
+    sanitizeFolderName: value => value || '',
     uniqueEpisodeFilename: (_settings, title, value) => title + '_第' + String(value.vid_index).padStart(3, '0') + '集.mp4',
     isRegularFile: () => true, readDirectoryIdentity: directory => ({ directory }),
     readFileIdentity: () => ({}), fileIdentityMatches: () => true, validateDirectoryIdentity: () => {},
+    fileIdentityStillSameObject: () => false,
     verifyDownloadQuality: async () => '720p',
   });
-  vm.runInContext(main.slice(main.indexOf('function taskMatchesEpisode('), main.indexOf('async function classifyBatchItem')), vmContext);
+  const functions = [
+    main.slice(main.indexOf('function rankSeriesDirectory('), main.indexOf('function seriesDownloadDir(')),
+    main.slice(main.indexOf('function selectionEpisodeFilename('), main.indexOf('function taskMatchesEpisode(')),
+    main.slice(main.indexOf('function taskMatchesEpisode('), main.indexOf('async function classifyBatchItem')),
+  ];
+  vm.runInContext(functions.join('\n'), vmContext);
   const candidates = vmContext.localEpisodeCandidates(indexSelectionDirectories(root), {}, sid, '新剧名')(episode);
   assert.equal((await vmContext.reusableLocalEpisode(candidates, sid, episode, '720p')).savePath, ordinaryFile);
   foundFiles.add(classifiedFile);
@@ -55,6 +63,29 @@ test('download path lookup joins classified and ordinary layouts without borrowi
   assert.equal(await vmContext.reusableLocalEpisode(candidates, sid, episode, '720p'), null);
   await assert.rejects(vmContext.reusableLocalEpisode(candidates, sid, episode, '720p', classifiedFile), /保留原文件/);
   assert.ok(candidates.every(candidate => !candidate.file.startsWith(directories[2] + path.sep)));
+
+  const rankedEpisode = { vid: '7456123456789012345', vid_index: 2 };
+  const destination = { root, source: 'hongguo', category: '真人剧', genre: '科幻' };
+  const classifiedIdDirectory = path.join(root, '红果', '真人剧', '科幻', sid);
+  assert.equal(vmContext.selectionSeriesDirectory(destination, sid), classifiedIdDirectory);
+  fs.mkdirSync(classifiedIdDirectory, { recursive: true });
+  const idFile = path.join(classifiedIdDirectory, `2_${rankedEpisode.vid}.mp4`);
+  foundFiles.add(idFile);
+  const idCandidates = vmContext.localEpisodeCandidates(indexSelectionDirectories(root), { root }, sid, '新剧名')(rankedEpisode);
+  assert.equal((await vmContext.reusableLocalEpisode(idCandidates, sid, rankedEpisode, '720p', idFile)).savePath, idFile);
+  assert.ok(idCandidates.some(candidate => candidate.file === classifiedFile));
+  assert.notEqual(downloadIdName('xifan:source:aB'), downloadIdName('xifan:source:ab'));
+  assert.ok(!idEpisodeFilename(2, `xifan:source:${'A'.repeat(200)}:${'B'.repeat(200)}`).includes(':'));
+
+  serviceOptions.rankDownloadMode = true;
+  assert.equal(vmContext.selectionSeriesDirectory(destination, sid), path.join(root, sid));
+  const rankFile = path.join(root, sid, `2_${rankedEpisode.vid}.mp4`);
+  const rankedCandidates = vmContext.localEpisodeCandidates(indexSelectionDirectories(root), { root }, sid, '新剧名')(rankedEpisode);
+  assert.deepEqual(Array.from(rankedCandidates, candidate => candidate.file), [rankFile]);
+  foundFiles.add(rankFile);
+  assert.equal((await vmContext.reusableLocalEpisode(rankedCandidates, sid, rankedEpisode, '720p', rankFile)).savePath, rankFile);
+  downloadTasks.push({ savePath: rankFile, fileIdentity: {}, hongguoInfo: { ...rankedEpisode, series_id: sid } });
+  await assert.rejects(vmContext.reusableLocalEpisode(rankedCandidates, sid, rankedEpisode, '720p', rankFile), /与下载记录不一致/);
 });
 
 test('desktop imports v1 manifests with BOM and preserves quality without inheriting their directories', async t => {

@@ -3,6 +3,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { safeErrorText } = require('./error-text');
 const { normalizeDownloadQuality } = require('./download-quality');
+const { downloadIdName } = require('./download-names');
 
 async function readSelectionManifest(file) {
   const limit = 32 * 1024 * 1024;
@@ -157,16 +158,19 @@ function indexSelectionDirectories(root) {
   return (source, seriesId, classified = true) => {
     const key = `${source}/${classified}`;
     if (!sources.has(key)) {
-      const bySuffix = new Map();
-      sources.set(key, bySuffix);
+      const byName = new Map();
+      sources.set(key, byName);
       let sourceRoot;
       try { sourceRoot = path.join(fs.realpathSync(root), source); } catch { return []; }
       const register = directory => {
-        const suffix = path.basename(directory).match(/-([a-f0-9]{12})$/)?.[1];
-        if (!suffix) return false;
-        const matches = bySuffix.get(suffix) || [];
+        const name = path.basename(directory);
+        const idNamed = classified && /^(?:\d{1,30}$|(?:xifan|hema)%3A)/.test(name);
+        const suffix = name.match(/-([a-f0-9]{12})$/)?.[1];
+        if (!idNamed && !suffix) return false;
+        const lookup = idNamed ? `id:${name}` : `legacy:${suffix}`;
+        const matches = byName.get(lookup) || [];
         matches.push(directory);
-        bySuffix.set(suffix, matches);
+        byName.set(lookup, matches);
         return true;
       };
       for (const category of directories(sourceRoot)) {
@@ -176,7 +180,9 @@ function indexSelectionDirectories(root) {
         }
       }
     }
-    return sources.get(key).get(selectionFolderSuffix(seriesId)) || [];
+    const byName = sources.get(key);
+    return [...(byName.get(`id:${downloadIdName(seriesId)}`) || []),
+      ...(byName.get(`legacy:${selectionFolderSuffix(seriesId)}`) || [])];
   };
 }
 
