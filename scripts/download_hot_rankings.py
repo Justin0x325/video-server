@@ -131,7 +131,7 @@ def submit_rankings(api, run_id):
         if job["status"] == "paused":
             api.post(f"{route}/resume")
             job = api.get(route, limit=1)
-        if job["status"] == "completed_with_errors":
+        if job["status"] == "completed_with_errors" or job["metadataCounts"]["failed"]:
             api.post(f"{route}/retry")
     return jobs
 
@@ -145,12 +145,14 @@ def wait_for_rankings(api, jobs):
         for route, label in list(remaining.items()):
             job = api.get(route, limit=1)
             counts, scan = job["counts"], job["scan"]
+            metadata = job["metadataCounts"]
             status = job["status"]
             summary = (
                 f"{job['phase']}/{status} · 已选 {job['seriesTotal']} 剧，扫描 {scan['pagesScanned']} 页"
                 f" · 分集完成 {counts['completed']}/{job['episodeTotal']}"
                 f"，下载中 {counts['downloading']}，重试 {counts['retrying']}，失败 {counts['failed']}"
                 f"，剧目核对失败 {job['items']['failed']}"
+                f" · 元数据完成 {metadata['completed']}，待采 {metadata['pending']}，失败 {metadata['failed']}"
             )
             if scan["stopReason"]:
                 summary += f" · {scan['stopReason']}"
@@ -159,25 +161,12 @@ def wait_for_rankings(api, jobs):
             if summaries.get(route) != summary:
                 LOG.info("%s · %s", label, summary)
                 summaries[route] = summary
-            if status != "running":
-                finished[route] = status, scan["stopReason"]
+            if status in ("paused", "cancelled") or (status != "running" and not metadata["pending"]):
+                finished[route] = status, scan["stopReason"], metadata["failed"] + metadata["unknown"]
                 del remaining[route]
         if remaining:
             time.sleep(5)
     return finished
-
-
-def wait_for_metadata(api):
-    previous = None
-    while True:
-        health = api.get("health")
-        pending = health["metadataPending"]
-        if not pending:
-            return health["metadataWriteFailures"]
-        if pending != previous:
-            LOG.info("等待 %d 个分集核对元数据。", pending)
-            previous = pending
-        time.sleep(5)
 
 
 def main():
@@ -197,14 +186,11 @@ def main():
         with local_worker(output_dir, state_dir) as api:
             run_id, marker = current_run(state_dir)
             finished = wait_for_rankings(api, submit_rankings(api, run_id))
-            metadata_failures = wait_for_metadata(api)
-            if metadata_failures:
-                LOG.error("有 %d 个分集的元数据写入失败，详细原因见日志。", metadata_failures)
-            if not metadata_failures and all(result == ("completed", "end_of_catalog") for result in finished.values()):
+            if all(result == ("completed", "end_of_catalog", 0) for result in finished.values()):
                 marker.unlink()
                 LOG.info("四个榜单均已扫描到末页，视频和元数据已处理完成。")
                 return 0
-            if any(status == "cancelled" or stop == "repeated_pages" for status, stop in finished.values()):
+            if any(status == "cancelled" or stop == "repeated_pages" for status, stop, _ in finished.values()):
                 marker.unlink()
                 LOG.error("部分榜单未处理到末页。下次运行会重新扫描，已校验文件可以复用。")
             else:

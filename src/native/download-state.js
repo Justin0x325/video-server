@@ -3,6 +3,8 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
+const PENDING_METADATA = `json_extract(payload, '$.status') = 'completed'
+  AND COALESCE(json_extract(payload, '$.metadata.status'), 'pending') IN ('pending', 'retry')`;
 
 function openDownloadState(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -13,6 +15,7 @@ function openDownloadState(file) {
       PRAGMA busy_timeout = 3000;
       CREATE TABLE IF NOT EXISTS initialized (id INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS download_tasks (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS download_tasks_pending_metadata ON download_tasks (id) WHERE ${PENDING_METADATA};
       CREATE TABLE IF NOT EXISTS download_series (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS download_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS download_batch_items (
@@ -202,6 +205,9 @@ function openDownloadState(file) {
       });
     },
     tasks, series,
+    pendingMetadataTaskIds() {
+      return db.prepare(`SELECT id FROM download_tasks WHERE ${PENDING_METADATA}`).all().map(row => row.id);
+    },
     createBatch(batch, entries) {
       transaction(() => { saveBatch(batch); append(batch, entries, 0); });
     },
@@ -274,12 +280,12 @@ function openDownloadState(file) {
         if (batch.trackEpisodes) {
           for (const { taskId, kind } of admissions) {
             addAdmission.run(id, batch.run, taskId, kind);
-            if (kind === 'existing') addTaskCompletion.run(id, taskId, id);
-            if (kind === 'shared') {
+            if (kind === 'existing' || kind === 'shared') {
               const record = readTask.get(taskId);
               const task = record && JSON.parse(record.payload);
-              if (task?.downloadAttempt) addConsumer.run(taskId, task.downloadAttempt, id);
-              if (task?.status === 'completed') addTaskCompletion.run(id, taskId, id);
+              if (task?.downloadAttempt && (kind === 'shared' || ['pending', 'retry'].includes(task.metadata?.status)))
+                addConsumer.run(taskId, task.downloadAttempt, id);
+              if (kind === 'existing' || task?.status === 'completed') addTaskCompletion.run(id, taskId, id);
             }
           }
         }

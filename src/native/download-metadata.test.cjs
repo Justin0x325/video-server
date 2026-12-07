@@ -27,7 +27,7 @@ test('ID filenames keep existing episode metadata and refill the missing sidecar
       async comments() { return { success: true, pages: [], stop_reason: 'source_end' }; },
       async danmaku() { return { success: true, items: [] }; },
     } };
-  await exportDownloadMetadata(options);
+  assert.equal((await exportDownloadMetadata(options)).complete, true);
   await fs.unlink(seriesFile);
   await exportDownloadMetadata(options);
   assert.equal(episodeReads, 1);
@@ -37,6 +37,9 @@ test('ID filenames keep existing episode metadata and refill the missing sidecar
   assert.equal(episodeReads, 2);
   assert.equal(seriesReads, 2);
   assert.deepEqual((await fs.readdir(folder)).sort(), [episodeFile, seriesFile].map(file => path.basename(file)).sort());
+  assert.equal(JSON.parse(await fs.readFile(episodeFile, 'utf8')).episode_id, vid);
+  await fs.writeFile(episodeFile, '{broken');
+  assert.equal((await exportDownloadMetadata(options)).complete, true);
   assert.equal(JSON.parse(await fs.readFile(episodeFile, 'utf8')).episode_id, vid);
 });
 

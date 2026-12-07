@@ -153,6 +153,8 @@ python3 scripts/download_hot_rankings.py --output-dir /path/to/videos
 
 下载提交、分类扫描和增量核对在后台运行。开始后使用响应头 `Location` 查询到 `phase`、下载计数及分集状态。`phase: settled` 表示已处理完入队，本批次仍可能在下载。暂停期间 `counts.held` 统计因没有活动批次需要而停住的分集。取消是终态，后续可创建新批次复用已有文件。
 
+原有 `status`、`counts` 和 `fileId` 继续表示视频任务。批次响应的 `metadataCounts` 分别统计 `pending`（含等待重试）、`completed`、`failed` 和仅有历史完成记录时的 `unknown`。视频全部可用、资料待补时，`deliveryStatus` 为 `downloaded`。资料也符合策略时为 `completed`。资料重试耗尽时为 `completed_with_errors`。分集有自己的 `metadataStatus`、可用的 `metadataRetryAt` 和 `metadataError`，MP4 在视频完成后即可读取。
+
 批次完成入队后，可以在分集仍下载时提交增量核对。`preview.checked` 和 `preview.seriesTotal` 是核对进度，`preview.seriesFailed` 记录未成功核对的剧数。`preview.counts` 包含远端新增 `new`、本地缺失 `missing`、已有 `existing`、排队和自动重试 `queued`、下载中 `downloading`、失败 `failed`、锁定 `locked` 及本次可补 `pending`。等待 `preview.status` 到 `ready` 后，使用对应 `previewId` 确认。补全和失败重试均使用已确认的分集范围。源目录撤下、锁定或更换身份的确认分集计入 `preview.skipped`，`preview.skippedEpisodes` 提供最多 20 条明细。分类中的其他短剧可以用分类续扫另行加入。
 
 ```python
@@ -183,7 +185,9 @@ with urlopen(request, timeout=10) as response:
 
 弹幕包含播放时间、文本、颜色、位置，以及来源提供的弹幕 ID、发布时间、点赞数和回复数。`received_count` 为本轮接口返回条数，`captured_count` 与兼容字段 `total` 为累计保存条数，`source_total` 未获知时为 `null`。`stop_reason` 记录最后一次采集如何结束，`timeline_end` 表示已扫到本地视频的时间轴末尾。剧评的 `limited` 表示公开预览，弹幕的 `partial` 或 `truncated` 表示采集未结束或触发本地护栏。每轮弹幕采集最多 40 页或 3,000 条，连续空页在来源明确还有下一页且游标前进时仍会继续。
 
-已校验的视频会先标记为完成。读取失败标记为 `error`，公开来源缺项标记为 `unavailable`。重启服务会升级已有视频的旧版元数据，并重试上次读取失败或截断的弹幕。新旧弹幕合并后写回原目录。
+已校验的视频会先标记为完成，并在同一次 SQLite 写入中登记元数据待采。新提交会重新核对复用视频对应的两份 JSON，文件齐全时复用，缺失时只补缺少的部分。再次启动只恢复待采和待重试记录，没有元数据状态的旧分集会检查一次。已完成项的 JSON 如果后来被手动删掉，可通过新建批次或手动补录重新核对。只要待采记录对应的有效路径可以安全恢复，缺失的 MP4 会先重下。
+
+来源缺项 `unavailable` 和达到采集策略上限可作为已处理。临时读取或写入失败按 30 秒、2 分钟、5 分钟退避重试，耗尽后在详情中显示失败，可以从原批次手动重试。分页游标只保留在单次采集内，重试重新调用缺失区块，弹幕会合并已保存的内容。已写好的 JSON 会在重复执行时重新核对并复用。
 
 红果分集 JSON 的 `public.like_count` 和 `public.comment_count` 来自 `video_detail` 返回的分集列表，`public.source` 记为 `video_detail`。同剧各集共用短期缓存，按剧目 ID、分集 ID 和已知集序核对归属。缺少单个计数时该字段为 `null`，两个计数均缺失时标记为 `unavailable`。服务重启或手动补采时会尝试更新旧的官网分集数据。
 
@@ -191,11 +195,11 @@ with urlopen(request, timeout=10) as response:
 
 ### 手动刷新已下载视频的元数据
 
-运行 `python3 scripts/test_api.py`，选择 `10` 并输入已下载短剧的完整剧目 ID。输入 `p` 预览、按回车补录，或输入 `q` 返回。补录只处理指定短剧。Python 直接调用本机元数据模块读取 SQLite，复用 Worker 的取数和校验逻辑。读取上游数据仍需要网络连接。补录更新同目录 JSON，视频文件和下载记录保持原样。
+运行 `python3 scripts/test_api.py`，选择 `10` 并输入已下载短剧的完整剧目 ID。输入 `p` 预览、按回车补录，或输入 `q` 返回。补录只处理指定短剧。Python 直接调用本机元数据模块读取 SQLite，复用 Worker 的取数和校验逻辑。读取上游数据仍需要网络连接。补录更新同目录 JSON 和采集状态，保留视频及下载状态。
 
 使用服务的 `HG_DOWNLOAD_SERVICE_DATA` 和 `HG_DOWNLOAD_SERVICE_OUTPUT` 环境变量，或者显式传 `--data-dir` 和 `--output-dir`。默认使用项目下的 `state/` 和 `downloads/`。系统安装的 Node.js 24+ 和 FFprobe 可直接复用，Linux 也会查找一键脚本安装到 `.runtime/` 的工具。Windows 上可用 `python` 执行同一个脚本并传入相同参数。
 
-正式补录前停止使用同一资料目录的 Worker，保证只有一个进程写入元数据。预览只核对本地记录和文件，可在 Worker 运行时执行。脚本逐集打印进度。来源暂不可用时保留先前已成功取得的资料，弹幕与已存记录合并。统计中把来源受限、部分采集、读取错误和写入失败分开。补录结束后回到菜单，可根据结果再次补录。
+正式补录前停止使用同一资料目录的 Worker，保证只有一个进程写入元数据。预览只核对本地记录和文件，可在 Worker 运行时执行。脚本逐集打印进度，并更新已有 SQLite 分集任务的元数据状态。来源暂不可用时保留先前已成功取得的资料，弹幕与已存记录合并。统计中把来源受限、部分采集、读取错误和写入失败分开。补录结束后回到菜单，可根据结果再次补录。
 
 分集下载、处理和校验完成后，先保存在本地下载目录，再写入 SQLite 完成记录。`python_service.open_completed_video()` 使用批次 ID 和分集 `fileId` 对应的路由打开已校验成品流。后续可由上传任务复用此入口，将成品流写入 OBS，并把上传结果单独记录。
 

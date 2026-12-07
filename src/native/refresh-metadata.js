@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { createNodeDownloadPlatform } = require('./node-download-platform');
-const { DOWNLOAD_STATE_FILE, readDownloadSnapshot } = require('./download-state');
+const { DOWNLOAD_STATE_FILE, openDownloadState, readDownloadSnapshot } = require('./download-state');
 const { readFileIdentity, fileIdentityStillSameObject, legacyFileMatches } = require('./file-identity');
 const { pathConflicts } = require('./download-task-view');
 const { createProxyConfig } = require('./proxy-config');
@@ -62,7 +62,7 @@ function updatedSeries(previous, detail, total) {
     episodes: [...detail.episodes, ...previousOnly].sort((a, b) => a.vid_index - b.vid_index) };
 }
 
-async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats }) {
+async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats, saveMetadata }) {
   process.env.HG_DOWNLOAD_SERVICE_DATA = dataDir;
   const proxy = createProxyConfig();
   const network = proxy.normalizeSettings({ proxy_enabled: true, proxy_mode: 'system', ...settings });
@@ -124,6 +124,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
           quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
           probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
         });
+        saveMetadata(task.id, result?.complete ? 'completed' : 'pending');
         const directory = path.dirname(task.savePath);
         if (!reported.has(directory)) {
           reported.add(directory);
@@ -171,17 +172,25 @@ async function main() {
   const abort = () => controller.abort();
   process.once('SIGINT', abort);
   process.once('SIGTERM', abort);
+  let downloadState;
   try {
     const state = fs.existsSync(configFile) ? readDownloadSnapshot(configFile) : { tasks: legacyTasks, series: legacySeries || [] };
     const { files, skipped } = completedFiles(state.tasks, root, seriesId);
     console.log(`剧目 ${seriesId} · ${files.length} 个成品 · 已跳过 ${skipped} 个无法确认的文件`);
     if (values['dry-run'] || !files.length) return;
+    if (fs.existsSync(configFile)) downloadState = openDownloadState(configFile);
+    const records = new Map(state.tasks.map(task => [task.id, task]));
     const stats = { updated: 0, skipped, failed: 0, partial: 0, unavailable: 0, episodeErrors: 0, catalogErrors: 0, seriesErrors: 0 };
     await refreshLibrary({ files: files.map(file => ({ ...file, root })), series: state.series, settings, dataDir,
-      outputDir, signal: controller.signal, stats });
+      outputDir, signal: controller.signal, stats,
+      saveMetadata(id, status) {
+        if (downloadState) downloadState.tasks.update([{ ...records.get(id), metadata: { status } }]);
+      },
+    });
     console.log(`写入 ${stats.updated} 集 · 跳过 ${stats.skipped} 集 · 写入失败 ${stats.failed} 集 · 来源受限 ${stats.unavailable} 集 · 部分采集 ${stats.partial} 集 · 读取错误 ${stats.episodeErrors} 集 · 目录请求失败 ${stats.catalogErrors} 部 · 剧目资料请求失败 ${stats.seriesErrors} 项`);
     if (stats.failed || stats.partial || stats.episodeErrors || stats.catalogErrors || stats.seriesErrors) process.exitCode = 1;
   } finally {
+    downloadState?.close();
     process.off('SIGINT', abort);
     process.off('SIGTERM', abort);
     app.releaseSingleInstanceLock();

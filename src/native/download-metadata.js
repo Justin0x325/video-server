@@ -12,7 +12,9 @@ const pendingSeries = new Map();
 const VERSION = 2;
 const VIDEO_DETAIL_SOURCE = 'video_detail';
 const complete = result => ['available', 'unavailable'].includes(result?.status);
-const currentDanmaku = (value, version) => version === VERSION && complete(value) && !value.truncated;
+const settledDanmaku = value => complete(value) && !value.truncated
+  || value?.status === 'partial' && ['page_limit', 'item_limit'].includes(value.stop_reason);
+const currentDanmaku = (value, version) => version === VERSION && settledDanmaku(value);
 const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
 const keepSuccessful = (previous, latest) => previous?.status === 'available' && latest.status !== 'available' ? previous : latest;
 
@@ -154,7 +156,12 @@ async function readSidecar(file) {
   try {
     const stat = await fs.lstat(file, { bigint: true });
     if (!stat.isFile()) throw new Error('元数据目标不是普通文件');
-    return { stat, data: JSON.parse(await fs.readFile(file, 'utf8')) };
+    const text = await fs.readFile(file, 'utf8');
+    try { return { stat, data: JSON.parse(text) }; }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { stat, data: null };
+    }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     return { stat: null, data: null };
@@ -251,7 +258,7 @@ async function exportEpisode(file, options) {
   const fetchComments = supported && fetchers.comments;
   const useComments = !refresh && complete(previous?.comments) && (!fetchComments || previous.comments.source === 'official');
   if (previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null) &&
-      (!probeMedia || mediaCurrent) && danmakuCurrent && usePublic && useComments) return;
+      (!probeMedia || mediaCurrent) && danmakuCurrent && usePublic && useComments) return { complete: true };
   let details;
   const readDetails = () => details ??= fetchers.publicDetails(seriesId, episodeId, {
     episodeIndex, reviewsLimit: 1000,
@@ -280,16 +287,21 @@ async function exportEpisode(file, options) {
     })).catch(() => null)
       .then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
   const [resolvedPublic, resolvedComments, resolvedDanmaku, resolvedMedia] = await Promise.all([publicData, comments, danmaku, media]);
-  await writeSidecar(file, snapshot, {
+  const document = {
     kind: 'episode', schema_version: VERSION, series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
     title: episode.ep_title || episode.title || '', video: path.basename(savePath), quality: quality || null,
     source_provider: sourceProvider || null, media: resolvedMedia || (refresh && previous?.media?.file_fingerprint === fingerprint ? previous.media : null),
     public: keepSuccessful(previous?.public, resolvedPublic),
     comments: refresh ? keepSuccessful(previous?.comments, resolvedComments) : resolvedComments, danmaku: resolvedDanmaku,
     fetched_at: new Date().toISOString(),
-  }, check);
-  return { public: resolvedPublic.status, comments: resolvedComments.status, danmaku: resolvedDanmaku.status,
-    media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' };
+  };
+  await writeSidecar(file, snapshot, document, check);
+  return {
+    complete: complete(document.public) && complete(document.comments) && settledDanmaku(document.danmaku)
+      && (!probeMedia || Boolean(document.media)),
+    report: { public: resolvedPublic.status, comments: resolvedComments.status, danmaku: resolvedDanmaku.status,
+      media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' },
+  };
 }
 
 async function exportDownloadMetadata(options) {
@@ -317,7 +329,10 @@ async function exportDownloadMetadata(options) {
   ]);
   const failure = results.find(result => result.status === 'rejected');
   if (failure) throw failure.reason;
-  return { series: results[0].value, episode: results[1].value };
+  const [{ value: series }, { value: episodeResult }] = results;
+  return { series, episode: episodeResult.report,
+    complete: episodeResult.complete && Object.values(series).every(status => ['available', 'unavailable'].includes(status)),
+  };
 }
 
 module.exports = { exportDownloadMetadata };

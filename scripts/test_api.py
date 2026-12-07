@@ -24,6 +24,7 @@ STATUSES = {
     "paused": "已暂停", "resumed": "已恢复", "cancelled": "已取消", "checking": "核对中",
     "ready": "已核对", "applying": "正在补全", "applied": "已提交补全",
 }
+METADATA_STATUSES = {"pending": "待采", "retry": "待重试", "completed": "已完成", "failed": "失败"}
 PHASES = {"catalog": "扫描目录", "submit": "核对并入队", "check": "核对更新", "settled": "已完成入队"}
 BATCH_TYPES = {"series": "整剧下载批次", "category": "分类下载批次"}
 SERIES_STATUSES = {"pending": "待处理", "submitted": "已处理", "failed": "核对失败"}
@@ -188,7 +189,7 @@ def format_progress(job, include_title=True):
     counts = job["counts"]
     status = job["status"]
     lines = [
-        f"已完成 {counts['completed']} · 下载中 {counts['downloading']} · 排队 {counts['queued']} · "
+        f"视频已下载 {counts['completed']} · 下载中 {counts['downloading']} · 排队 {counts['queued']} · "
         f"自动重试 {counts['retrying']} · 失败 {counts['failed']} · 暂停 {counts['held']}",
     ]
     if include_title:
@@ -196,6 +197,8 @@ def format_progress(job, include_title=True):
     phase = PHASES.get(job.get("phase"))
     if phase:
         lines.append(phase)
+    if metadata := job.get("metadataCounts"):
+        lines.append(f"元数据已完成 {metadata['completed']} · 待采 {metadata['pending']} · 失败 {metadata['failed']}")
     admission = job.get("admission") or {}
     if admission.get("downloaded") is not None:
         lines.append(
@@ -437,7 +440,8 @@ class Console:
                 if summary != last:
                     print(summary, flush=True)
                     last = summary
-                if job["status"] != "running":
+                metadata_pending = job.get("metadataCounts", {}).get("pending", 0)
+                if job["status"] != "running" and (not metadata_pending or job["status"] in ("paused", "cancelled")):
                     return
                 time.sleep(3)
         except KeyboardInterrupt:
@@ -448,23 +452,29 @@ class Console:
         displayed = 0
         while True:
             job = self.job(job_id, offset=offset, limit=100 if failed_only else 20)
+            failed_count = job["counts"]["failed"] + job.get("metadataCounts", {}).get("failed", 0)
             if offset == 0:
                 print(format_progress(job))
-                if failed_only and not job["counts"]["failed"]:
+                if failed_only and not failed_count:
                     print("当前没有失败分集。")
                     return
             for episode in job["episodes"]:
                 status = episode["status"]
-                if failed_only and (status not in ("failed", "stopped") or episode.get("retryAt")):
+                metadata_status = episode.get("metadataStatus")
+                if failed_only and metadata_status != "failed" and (status not in ("failed", "stopped") or episode.get("retryAt")):
                     continue
                 detail = "自动重试" if episode.get("retryAt") else STATUSES.get(status, status)
+                if metadata_status:
+                    detail = f"视频已下载 · 元数据{METADATA_STATUSES.get(metadata_status, metadata_status)}"
                 title = f"{episode['title']} · " if episode.get("title") else ""
                 print(f"{title}第 {episode.get('index', '未知')} 集 · {detail}")
                 if episode.get("error"):
                     print(f"  {episode['error']}")
+                if episode.get("metadataError"):
+                    print(f"  {episode['metadataError']}")
                 displayed += 1
             offset = job.get("nextOffset")
-            if offset is None or (failed_only and displayed >= job["counts"]["failed"]):
+            if offset is None or (failed_only and displayed >= failed_count):
                 if not displayed:
                     print("未找到分集明细。")
                 return
@@ -477,7 +487,7 @@ class Console:
             print(format_progress(self.job(job_id)))
         if confirm("重试此批次需要处理的失败项"):
             result = self.api.post(f"download-jobs/{quote(job_id, safe='')}/retry")
-            print(f"重新入队 {result['count']} 集 · 重新核对 {result['seriesCount']} 部")
+            print(f"重新入队 {result['count']} 集 · 重试元数据 {result.get('metadataCount', 0)} 集 · 重新核对 {result['seriesCount']} 部")
             if result.get("catalog"):
                 print("已恢复失败的目录扫描。")
 

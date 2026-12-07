@@ -73,6 +73,22 @@ test('a new attempt excludes historical memberships and retains current sharing 
   assert.deepEqual([...state.completedTaskIds('A')], [task.id]);
 });
 
+test('a batch reusing media while metadata is pending follows a repair on the same attempt', t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const item = { seriesId: '111' };
+  const entry = { item, offset: 1, status: 'submitted' };
+  for (const id of ['download', 'reuse']) state.createBatch({ id, run: id, trackEpisodes: true }, [{ item }]);
+  const task = { id: 'ep', status: 'completed', desktopBatchId: 'download', desktopBatchRun: 'download',
+    desktopBatchAdmission: 'download', downloadAttempt: 'first', metadata: { status: 'pending' } };
+  state.tasks.update([task]);
+  state.commitItem('reuse', entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  const repairing = { ...task, status: 'pending' };
+  state.tasks.update([repairing]);
+  assert.deepEqual(state.taskConsumers(repairing).sort(), ['download', 'reuse']);
+  assert.deepEqual([...state.completedTaskIds('reuse')], [task.id]);
+});
+
 test('retry preserves the confirmed scope and reports changes to confirmed episodes once', async t => {
   const state = openDownloadState(':memory:');
   t.after(() => state.close());
@@ -457,4 +473,19 @@ test('deleting a running batch preserves shared tasks and lets the next batch pr
   assert.equal(state.episodeCounts(removed).shared, 0);
   assert.deepEqual(state.taskIds(other.id), [task.id]);
   assert.deepEqual(state.tasks.read(), [task]);
+});
+test('only unprocessed metadata is selected for restart while video paths remain available', () => {
+  const database = openDownloadState(':memory:');
+  try {
+    database.tasks.update([
+      { id: 'old-video', status: 'completed', savePath: '/output/old.mp4' },
+      { id: 'metadata-pending', status: 'completed', savePath: '/output/pending.mp4', metadata: { status: 'pending' } },
+      { id: 'metadata-retry', status: 'completed', savePath: '/output/retry.mp4', metadata: { status: 'retry', retryAt: 1234 } },
+      { id: 'metadata-done', status: 'completed', metadata: { status: 'completed' } },
+      { id: 'metadata-failed', status: 'completed', metadata: { status: 'failed' } },
+      { id: 'video-first', status: 'pending', metadata: { status: 'pending' } },
+    ]);
+    assert.deepEqual(database.pendingMetadataTaskIds().sort(), ['metadata-pending', 'metadata-retry', 'old-video']);
+    assert.equal(database.tasks.read().find(task => task.id === 'metadata-retry').savePath, '/output/retry.mp4');
+  } finally { database.close(); }
 });
