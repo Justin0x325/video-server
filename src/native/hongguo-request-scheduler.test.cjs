@@ -70,13 +70,17 @@ test('shared quota gives both queues a turn and consumes one slot per HTTP redir
 test('429 survives SQLite reopen, covers different playback routes and admits only one probe', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
   const directory = mkdtempSync(join(tmpdir(), 'hg-rate-test-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, 'state.sqlite');
   let state = openDownloadState(file);
   let sent = 0;
   let result = harness(t, state, async config => {
     sent++;
     return httpResult(config, 429, { 'retry-after': '60' });
+  });
+  t.after(() => {
+    result.scheduler.close();
+    state?.close();
+    rmSync(directory, { recursive: true, force: true });
   });
 
   const request = (url, label) => managedRequestOperation({ operation: 'playback' }, async () => {
@@ -88,6 +92,7 @@ test('429 survives SQLite reopen, covers different playback routes and admits on
   assert.equal(result.records[1].event, 'cooldown_started');
   result.scheduler.close();
   state.close();
+  state = null;
 
   state = openDownloadState(file);
   let finishProbe;
@@ -97,7 +102,6 @@ test('429 survives SQLite reopen, covers different playback routes and admits on
     if (config.url === oldApp) await probe;
     return httpResult(config);
   });
-  t.after(() => { result.scheduler.close(); state.close(); });
   await assert.rejects(request(oldApp, 'app'), { code: RATE_LIMITED, retryAt: 70000 });
   assert.equal(sent, 1);
   await result.client.get(comments);
@@ -139,4 +143,65 @@ test('a cancelled waiter never reaches the adapter or takes a quota slot', async
   await wanted;
   assert.deepEqual(sent, [app, web]);
   assert.equal(records.length, 2);
+});
+
+test('App playback refreshes signed headers after a minute in the queue', async t => {
+  const now = 1800000000000;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+  t.mock.method(require('./playback-device'), 'getPlaybackDevice', async () => ({
+    device_id: '1234567890123456', iid: '1234567890123457', cdid: 'fixture',
+  }));
+  const { fetchAppPlayUrl } = require('./app-source');
+  const state = openDownloadState(':memory:');
+  const scheduler = createRequestScheduler({ state, perMinute: 1, weights: [3, 1], log() {} });
+  const adapter = axios.defaults.adapter;
+  const interceptor = installRequestScheduler(axios, scheduler);
+  t.after(() => { axios.interceptors.request.eject(interceptor); axios.defaults.adapter = adapter; scheduler.close(); state.close(); });
+  const observed = [];
+  axios.defaults.adapter = async config => {
+    const signatureTime = Number(config.headers.get('x-khronos'));
+    if (signatureTime) observed.push([signatureTime, Date.now() / 1000]);
+    const model = { video_id: 'synthetic', video_duration: 90, video_list: { variant: {
+      codec_type: 'h264', vwidth: 1080, vheight: 1920, main_url: 'https://qznovelvod.com/synthetic.mp4',
+      encrypt_info: { encrypt: false },
+    } } };
+    return httpResult(config, 200, {}, JSON.stringify({ code: 0, data: { 12345678: { video_model: model } } }));
+  };
+  await axios.get(web);
+  const playback = managedRequestOperation({ operation: 'playback' }, () => fetchAppPlayUrl('12345678', { quality: '1080p' }));
+  await turn();
+  assert.equal(scheduler.snapshot().waiting, 1);
+  t.mock.timers.tick(60000);
+  assert.equal((await playback).source, 'app');
+  assert.deepEqual(observed, [[now / 1000 + 60, now / 1000 + 60]]);
+});
+
+test('shared catalog waiters receive the same cooldown after the initiating caller disconnects', async t => {
+  const { browseList } = require('./catalog');
+  const state = openDownloadState(':memory:');
+  const scheduler = createRequestScheduler({ state, perMinute: 30, weights: [3, 1], log() {} });
+  const adapter = axios.defaults.adapter;
+  const interceptor = installRequestScheduler(axios, scheduler);
+  t.after(() => { axios.interceptors.request.eject(interceptor); axios.defaults.adapter = adapter; scheduler.close(); state.close(); });
+  let finish, actualSignal, requests = 0;
+  axios.defaults.adapter = config => new Promise(resolve => {
+    requests++;
+    actualSignal = config.signal;
+    finish = () => resolve(httpResult(config, 429, { 'retry-after': '60' }));
+  });
+  const controller = new AbortController();
+  const browse = signal => managedRequestOperation({ operation: 'catalog', signal }, () => browseList({ category: 'real-drama' }));
+  const cancelled = assert.rejects(browse(controller.signal), { code: 'ERR_CANCELED' });
+  const waiting = [browse(), browse()];
+  const cooldowns = Promise.allSettled(waiting);
+  await turn();
+  controller.abort();
+  await cancelled;
+  assert.equal(requests, 1);
+  assert.equal(actualSignal.aborted, false);
+  finish();
+  const [first, second] = await cooldowns;
+  assert.equal(first.reason.code, RATE_LIMITED);
+  assert.equal(first.reason.retryAt, second.reason.retryAt);
+  assert.equal(first.reason, second.reason);
 });

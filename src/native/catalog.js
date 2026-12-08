@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { requestTimeout } = require('./request-signal');
+const { requestTimeout, joinSharedRequest, RATE_LIMITED } = require('./request-signal');
 let net;
 try { ({ net } = require('electron')); } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
 const { webMediaRequestOptions } = require('./web-media-guard');
@@ -224,34 +224,30 @@ async function browseList(options = {}, proxyLogin) {
   const pg = Math.max(1, Number.parseInt(page, 10) || 1);
   const url = `${SITE}/${ranking ? 'rank' : 'category'}/${category}${genre ? `/${genre}` : ''}${pg > 1 ? `?page=${pg}` : ''}`;
   if (!forceRefresh && cache.get(url)?.expires > Date.now()) return cache.get(url).data;
-  if (pending.has(url)) return pending.get(url);
-
   // Each URL owns its request: a slow comic page cannot queue behind real drama (or vice versa).
-  const task = (async () => {
+  return joinSharedRequest(pending, url, async signal => {
     const controller = new AbortController();
     let timer;
     try {
       const timeout = new Promise((_, reject) => {
         timer = requestTimeout(() => { controller.abort(); reject(new Error('目录加载超时，请重试')); }, TIMEOUT_MS);
       });
-      const data = await Promise.race([fetchCatalogPage(url, controller.signal, proxyLogin, options.allowTrustedDns === true,
+      const data = await Promise.race([fetchCatalogPage(url, AbortSignal.any([signal, controller.signal]), proxyLogin, options.allowTrustedDns === true,
         html => (ranking ? parseRanking : parseCatalog)(html, category, pg, url)), timeout]);
       cache.set(url, { expires: Date.now() + CACHE_MS, data });
       // Bound memory while retaining the latest category/filter pages.
       if (cache.size > 32) cache.delete(cache.keys().next().value);
       return data;
     } catch (error) {
+      if (error.code === RATE_LIMITED || signal.aborted) throw error;
       const message = controller.signal.aborted || error.code === 'ECONNABORTED' ? '目录加载超时，请重试'
         : /ECONNRESET|ERR_CONNECTION_RESET/.test(`${error.code} ${error.message}`)
           ? '红果连接被中断，请重试或切换来源（ECONNRESET）' : error.message;
       return { success: false, error: message, sourceUrl: url };
     } finally {
       timer?.();
-      pending.delete(url);
     }
-  })();
-  pending.set(url, task);
-  return task;
+  });
 }
 
 module.exports = { browseList, readRouterData, publicMetadata };

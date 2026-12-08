@@ -6,7 +6,7 @@
  * 比在隐藏窗口里嗅探 DOM 更快，也不会因为一次页面加载失败就等到超时。
  * 接口未公开，字段或可用性可能变化：调用方应保留页面嗅探作为兜底。
  */
-const { requestTime } = require('./request-signal');
+const { requestTime, requestContext, throwIfAborted, joinSharedRequest, RATE_LIMITED } = require('./request-signal');
 const axios = require('axios');
 
 const SITE_ORIGIN = 'https://hongguoduanju.com';
@@ -154,7 +154,7 @@ function classifyRequestError(error) {
   return new HongguoSearchError(`搜索网络异常：${error?.message || '连接失败'}`, 'upstream', { cause: error });
 }
 
-async function defaultRequest(keyword, page, { timeout }) {
+async function defaultRequest(keyword, page, { timeout, signal }) {
   let response;
   try {
     response = await axios.get(SEARCH_ENDPOINT, {
@@ -166,11 +166,13 @@ async function defaultRequest(keyword, page, { timeout }) {
         'Referer': `${SITE_ORIGIN}/`,
       },
       timeout,
+      signal,
       responseType: 'json',
       maxContentLength: MAX_RESPONSE_BYTES,
       maxRedirects: 5,
     });
   } catch (error) {
+    if (error?.code === RATE_LIMITED || signal?.aborted) throw error;
     throw classifyRequestError(error);
   }
   const data = response?.data;
@@ -203,29 +205,33 @@ async function searchHongguo(keyword, options = {}) {
   const timeout = Math.max(1000, Number(options.timeout) || DEFAULT_TIMEOUT_MS);
   const retries = Math.max(0, Math.min(3, options.retries ?? DEFAULT_RETRIES));
   const deadline = Math.max(0, Number(options.deadline) || 0);
-  const remaining = () => deadline > 0 ? deadline - requestTime() : Infinity;
+  const timeBudget = deadline ? deadline - requestTime() : Infinity;
   const useCache = options.cache !== false;
   const key = `${kw}\u0000${page}`;
   const cached = useCache ? cache.get(key) : null;
   if (cached && cached.expires > Date.now()) return cached.value;
   const sharePending = useCache && request === defaultRequest;
-  if (sharePending && pending.has(key)) return pending.get(key);
-
-  const run = (async () => {
+  const run = async signal => {
+    const localDeadline = requestTime() + timeBudget;
+    const remaining = () => localDeadline - requestTime();
     let lastError = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
+      throwIfAborted(signal);
       if (remaining() < 1000) {
         lastError = new HongguoSearchError('搜索超时，请稍后重试', 'timeout');
         break;
       }
       try {
         const attemptTimeout = Math.min(timeout, Math.max(1000, remaining()));
-        const payload = await request(kw, page, { timeout: attemptTimeout });
+        const payload = await request(kw, page, { timeout: attemptTimeout, signal });
+        throwIfAborted(signal);
         const parsed = parseSearchResponse(payload);
         const value = { ...parsed, keyword: kw };
         if (useCache) remember(key, value);
         return value;
       } catch (error) {
+        throwIfAborted(signal);
+        if (error?.code === RATE_LIMITED) throw error;
         lastError = error instanceof HongguoSearchError
           ? error
           : new HongguoSearchError(`搜索失败：${error?.message || '未知错误'}`, 'upstream', { cause: error });
@@ -234,11 +240,8 @@ async function searchHongguo(keyword, options = {}) {
       }
     }
     throw lastError;
-  })();
-  if (!sharePending) return run;
-  pending.set(key, run);
-  try { return await run; }
-  finally { if (pending.get(key) === run) pending.delete(key); }
+  };
+  return sharePending ? joinSharedRequest(pending, key, run) : run(requestContext()?.signal);
 }
 
 function clearSearchCache() {

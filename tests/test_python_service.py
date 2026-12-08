@@ -4,7 +4,8 @@ from argparse import Namespace
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from socket import create_connection
+from threading import Event, Thread
 from unittest.mock import patch
 
 from python_service import Worker, create_server
@@ -58,6 +59,23 @@ class FakeWorker(BaseHTTPRequestHandler):
 
 
 class ServiceTest(unittest.TestCase):
+    def test_lookup_disconnect_closes_the_pending_worker_socket(self):
+        arrived, left = Event(), Event()
+
+        class PendingWorker(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.connection.settimeout(3)
+                arrived.set()
+                if self.connection.recv(1) == b"":
+                    left.set()
+
+        with running(ThreadingHTTPServer(("127.0.0.1", 0), PendingWorker)) as port:
+            with running(create_server(("127.0.0.1", 0), "front-test", Worker(port, "worker-test"))) as frontend:
+                with create_connection(("127.0.0.1", frontend), timeout=3) as client:
+                    client.sendall(b"GET /v1/search?q=fixture HTTP/1.0\r\nAuthorization: Bearer front-test\r\n\r\n")
+                    self.assertTrue(arrived.wait(2))
+                self.assertTrue(left.wait(2))
+
     def test_routes_use_internal_auth_and_stream_completed_video(self):
         with running(ThreadingHTTPServer(("127.0.0.1", 0), FakeWorker)) as port:
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(port, "worker-test"))) as frontend:

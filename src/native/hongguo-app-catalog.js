@@ -139,8 +139,10 @@ async function browseList(options = {}) {
           category_dim_role: [], category_dim_epoch: [], gender: [], online_time: [], creation_status: [] },
         session_id: cursor.sessionId, req_type: pg === 1 ? 'default' : 'only_content', client_req_type: 3 };
     }
-    const signed = signedMetadataRequest(ranking ? RANK_API : CATEGORY_API, values, body);
-    const payload = await requestJson(signed.url, { method: ranking ? 'GET' : 'POST', headers: signed.headers, data: signed.body }, deadline, controller.signal);
+    const refreshSignature = () => signedMetadataRequest(ranking ? RANK_API : CATEGORY_API, values, body);
+    const signed = refreshSignature();
+    const payload = await requestJson(signed.url, { method: ranking ? 'GET' : 'POST', headers: signed.headers, data: signed.body,
+      refreshSignature }, deadline, controller.signal);
     const parsed = parsePage(payload, category, genre, pg, cursor, state, sourceUrl);
     if (sessions.get(key) === state && !controller.signal.aborted) {
       state.genres = parsed.response.genres;

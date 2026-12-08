@@ -2,12 +2,65 @@
 // Request-local cancellation: never abort a caller's or another consumer's signal.
 const { AsyncLocalStorage } = require('node:async_hooks');
 const contexts = new AsyncLocalStorage();
+const RATE_LIMITED = 'UPSTREAM_RATE_LIMITED';
 
 function withRequestContext(fields, operation) {
     return contexts.run({ ...fields, waited: 0, waiting: 0, pausedAt: 0, timers: new Set() }, operation);
 }
 
 function requestContext() { return contexts.getStore(); }
+
+function rememberUpstreamDeferral(error) {
+    const context = requestContext();
+    if (error?.code === RATE_LIMITED && context && (!context.deferred || error.retryAt > context.deferred.retryAt)) context.deferred = error;
+}
+
+async function managedRequestOperation(fields, operation) {
+    return withRequestContext(fields, async () => {
+        try {
+            throwIfAborted(fields.signal);
+            const result = await operation();
+            throwIfAborted(fields.signal);
+            const deferred = requestContext().deferred;
+            if (deferred && (fields.operation === 'metadata' || result?.success === false || result?.url === null)) throw deferred;
+            return result;
+        } catch (error) {
+            throwIfAborted(fields.signal);
+            if (error?.code === 'ERR_CANCELED') throw error;
+            throw requestContext().deferred || error;
+        }
+    });
+}
+
+function sharedRequestOperation(signal, operation) {
+    const { batchId, taskId, route, operation: kind } = requestContext() || {};
+    return managedRequestOperation({ batchId, taskId, route, operation: kind, signal }, operation);
+}
+
+async function joinSharedRequest(pending, key, load) {
+    const signal = requestContext()?.signal;
+    throwIfAborted(signal);
+    let entry = pending.get(key);
+    if (!entry) {
+        const controller = new AbortController();
+        entry = { controller, consumers: 0 };
+        entry.promise = Promise.resolve().then(() => sharedRequestOperation(controller.signal, () => load(controller.signal)))
+            .finally(() => { if (pending.get(key) === entry) pending.delete(key); });
+        pending.set(key, entry);
+    }
+    entry.consumers++;
+    try { return await withAbort(entry.promise, signal); }
+    catch (error) {
+        rememberUpstreamDeferral(error);
+        throw error;
+    } finally {
+        entry.consumers--;
+        if (entry.consumers === 0 && pending.get(key) === entry) {
+            pending.delete(key);
+            entry.controller.abort();
+        }
+    }
+}
 
 function clockTime(context) {
     return context ? (context.waiting ? context.pausedAt : Date.now()) - context.waited : Date.now();
@@ -111,4 +164,5 @@ function createAbortController() {
 }
 
 module.exports = { abortError, throwIfAborted, boundedSignal, networkFailure, withAbort, createAbortController,
-    withRequestContext, requestContext, requestTime, pauseRequestClock, requestTimeout, requestTimeoutSignal };
+    withRequestContext, requestContext, requestTime, pauseRequestClock, requestTimeout, requestTimeoutSignal,
+    managedRequestOperation, sharedRequestOperation, joinSharedRequest, rememberUpstreamDeferral, RATE_LIMITED };

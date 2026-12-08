@@ -2,11 +2,11 @@
 'use strict';
 
 const { AxiosError, AxiosHeaders, getAdapter } = require('axios');
-const { abortError, pauseRequestClock, requestContext, withRequestContext } = require('./request-signal');
+const { abortError, throwIfAborted, pauseRequestClock, requestContext,
+  managedRequestOperation, rememberUpstreamDeferral, RATE_LIMITED } = require('./request-signal');
 
 const MAX_TIMER_MS = 2147483647;
 const BACKOFF_MS = [30000, 60000, 120000, 300000];
-const RATE_LIMITED = 'UPSTREAM_RATE_LIMITED';
 const CDN_HOST = /(?:^|\.)(?:qznovelvod|fqnovelvod|douyinvod)\.com$/;
 
 function requestSettings(env = process.env) {
@@ -52,8 +52,7 @@ function cooldownError(group, until) {
 }
 
 function defer(error) {
-  const context = requestContext();
-  if (context && (!context.deferred || error.retryAt > context.deferred.retryAt)) context.deferred = error;
+  rememberUpstreamDeferral(error);
   throw error;
 }
 
@@ -202,7 +201,10 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
     const labels = { group: kind.group, route: kind.route, method: String(options.method || 'GET').toUpperCase(),
       ...(context?.batchId && { batchId: context.batchId }), ...(context?.taskId && { taskId: context.taskId }) };
     let response, failure;
-    try { response = await operation(); }
+    try {
+      throwIfAborted(options.signal);
+      response = await operation();
+    }
     catch (error) { failure = error; response = error.response; }
     const status = response?.status;
     const logResult = fields => write('request', { ...labels, durationMs: Math.max(0, now() - start), status: status ?? null, ...fields });
@@ -220,7 +222,7 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
         response.data?.destroy?.();
         defer(cooldownError(kind.group, block(kind.group, response, probing)));
       }
-      if (probing) {
+      if (probing && (status || !options.signal?.aborted)) {
         if (status >= 200 && status < 400) {
           if (cooldowns.get(kind.group) === probing) {
             persist(kind.group, null);
@@ -252,6 +254,9 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 function installRequestScheduler(axios, scheduler) {
   return axios.interceptors.request.use(config => {
     const active = requestContext();
+    if (active?.signal && active.signal !== config.signal) {
+      config.signal = config.signal ? AbortSignal.any([config.signal, active.signal]) : active.signal;
+    }
     const context = config.hgRoute ? { ...active, route: config.hgRoute } : active;
     let initial;
     try { initial = new URL(axios.getUri(config)); } catch (_) { return config; }
@@ -265,8 +270,22 @@ function installRequestScheduler(axios, scheduler) {
       let hop = options;
       for (let count = 0;; count++) {
         const scope = requestClass(target, context, kind);
-        const response = await scheduler.send(scope, hop, () => adapter({ ...hop, maxRedirects: 0,
-          validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) }));
+        const response = await scheduler.send(scope, hop, () => {
+          let request = hop;
+          if (scheduler.enabled && !count && options.hgRefreshRequest) {
+            const refreshed = options.hgRefreshRequest();
+            const refreshedUrl = new URL(refreshed.url);
+            if (refreshedUrl.origin !== target.origin || refreshedUrl.pathname !== target.pathname
+                || refreshedUrl.username || refreshedUrl.password)
+              throw new AxiosError('重新签名后的请求地址无效', 'SECURITY_BLOCKED');
+            const headers = new AxiosHeaders(hop.headers);
+            headers.set(refreshed.headers);
+            headers.delete('Content-Length');
+            request = { ...hop, url: refreshedUrl.href, headers, data: refreshed.body };
+          }
+          return adapter({ ...request, maxRedirects: 0,
+            validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) });
+        });
         if (!maxRedirects || !REDIRECTS.has(response.status) || !response.headers.location) {
           if (validate && !validate(response.status)) {
             response.data?.destroy?.();
@@ -302,20 +321,6 @@ function installRequestScheduler(axios, scheduler) {
       }
     };
     return config;
-  });
-}
-
-async function managedRequestOperation(fields, operation) {
-  return withRequestContext(fields, async () => {
-    try {
-      const result = await operation();
-      const deferred = requestContext().deferred;
-      if (deferred && (fields.operation === 'metadata' || result?.success === false || result?.url === null)) throw deferred;
-      return result;
-    } catch (error) {
-      if (error?.code === 'ERR_CANCELED') throw error;
-      throw requestContext().deferred || error;
-    }
   });
 }
 

@@ -6,7 +6,8 @@ const { URL } = require('node:url');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { isPublicMediaUrl, webMediaRequestOptions } = require('./web-media-guard');
 const { currentDownloadProxyId } = require('./download-proxy-pool');
-const { abortError, throwIfAborted, boundedSignal, requestTime, requestTimeout, requestContext } = require('./request-signal');
+const { abortError, throwIfAborted, boundedSignal, requestTime, requestTimeout, requestContext,
+  sharedRequestOperation, rememberUpstreamDeferral } = require('./request-signal');
 const playbackSourceOrder = require('./source-order');
 const linuxSdkPlayback = require('./linux-sdk-playback');
 
@@ -667,14 +668,16 @@ async function fetchEpisodeList(seriesId, options = {}) {
   if (String(options.content_type || options.contentType || '') === '1003') {
     return require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: requestTime() + 15000 });
   }
+  const remaining = Number(options.deadline) ? Number(options.deadline) - requestTime() : undefined;
   return cachedRequest(`episodes:${seriesId}`, 60000,
-    async () => {
+    requestSignal => sharedRequestOperation(requestSignal, async () => {
       try {
         return rememberEpisodeIndices(await fetchEpisodeListFresh(seriesId, {
-          deadline: Number(options.deadline) || 0,
+          deadline: remaining === undefined ? 0 : requestTime() + remaining,
           content_type: options.content_type || options.contentType,
         }));
       } catch (error) {
+        throwIfAborted(requestSignal);
         if (!/^\d{1,30}$/.test(String(seriesId))) throw error;
         try {
           return rememberEpisodeIndices(await require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: requestTime() + 5000 }));
@@ -682,8 +685,11 @@ async function fetchEpisodeList(seriesId, options = {}) {
           throw error;
         }
       }
-    },
-    { force: options.force === true });
+    }),
+    { force: options.force === true, signal: requestContext()?.signal }).catch(error => {
+      rememberUpstreamDeferral(error);
+      throw error;
+    });
 }
 
 function describeWebLoadError(error) {

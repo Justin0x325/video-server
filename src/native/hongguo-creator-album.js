@@ -78,12 +78,14 @@ async function fetchCreatorAlbum(albumId, {
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (budget <= requestTime()) break;
-    const signed = request(ALBUM_API, {}, body);
+    const refreshSignature = () => request(ALBUM_API, {}, body);
+    const signed = refreshSignature();
     try {
       const payload = await send(signed.url, {
         method: 'POST',
         headers: signed.headers,
         data: signed.body,
+        refreshSignature,
         preserveLargeIntegerFields: ['album_id', 'album_id_str', 'series_id', 'series_id_str'],
       }, budget, signal);
       return parseCreatorAlbum(payload, albumId);

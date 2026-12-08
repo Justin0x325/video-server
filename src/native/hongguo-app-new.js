@@ -78,10 +78,10 @@ function collectRows(rows) {
   return [...seen.values()];
 }
 
-async function defaultRequest(signed, deadline) {
+async function defaultRequest(signed, deadline, refreshSignature) {
   const remaining = Math.max(1, deadline - requestTime());
   try {
-    return await requestJson(signed.url, { method: 'POST', headers: signed.headers, data: signed.body },
+    return await requestJson(signed.url, { method: 'POST', headers: signed.headers, data: signed.body, refreshSignature },
       deadline, requestTimeoutSignal(remaining));
   } catch (error) {
     if (error.code === 'ETIMEDOUT' || error.name === 'AbortError' || error.name === 'TimeoutError') {
@@ -120,8 +120,9 @@ async function fetchGenre(config, { pages, deadline, request }) {
   let offset = 0, sessionId = '';
   for (let page = 1; page <= pages; page++) {
     if (requestTime() >= deadline) break;
-    const signed = signedMetadataRequest(CATEGORY_API, {}, pageBody(config, offset, sessionId));
-    const payload = await request(signed, deadline);
+    const body = pageBody(config, offset, sessionId);
+    const refreshSignature = () => signedMetadataRequest(CATEGORY_API, {}, body);
+    const payload = await request(refreshSignature(), deadline, refreshSignature);
     if (!payload || typeof payload !== 'object') throw appError('App 上新返回空响应', 'APP_EMPTY');
     if (Number(payload.code ?? 0) !== 0) throw appError('App 上新服务暂不可用', 'APP_BUSINESS');
     const data = payload.data;

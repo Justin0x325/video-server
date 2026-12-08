@@ -3,6 +3,9 @@ import hmac
 import json
 import os
 import re
+from select import select
+from socket import MSG_PEEK
+from time import monotonic
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -12,10 +15,34 @@ from urllib.parse import urlsplit
 
 READ_ROUTES = {"/v1/health", "/v1/search", "/v1/series", "/v1/categories", "/v1/category-page", "/v1/download-jobs"}
 SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/category-download-jobs"}
+LOOKUP_ROUTES = {"/v1/search", "/v1/series", "/v1/categories", "/v1/category-page"}
 JOB_ACTIONS = {"retry", "continue", "pause", "resume", "cancel", "check-update", "apply-update"}
 JOB_ROUTE = re.compile(r"/v1/download-jobs/(?:[a-f0-9-]{36}|[a-f0-9]{64})(?:/([a-z-]+|files/[a-z0-9_-]{1,80}))?")
 RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "Cache-Control", "Location")
 MAX_BODY = 4096
+WORKER_TIMEOUT = 45
+
+
+class ClientDisconnected(Exception):
+    pass
+
+
+def wait_for_lookup(worker_socket, client_socket):
+    deadline = monotonic() + WORKER_TIMEOUT
+    while True:
+        sockets = [worker_socket, client_socket] if client_socket is not None else [worker_socket]
+        ready, _, _ = select(sockets, [], [], max(0, deadline - monotonic()))
+        if not ready:
+            raise TimeoutError("Worker response timed out")
+        if client_socket in ready:
+            try:
+                if not client_socket.recv(1, MSG_PEEK):
+                    raise ClientDisconnected
+            except ConnectionError as error:
+                raise ClientDisconnected from error
+            client_socket = None
+        if worker_socket in ready:
+            return
 
 
 @dataclass(frozen=True)
@@ -24,10 +51,12 @@ class Worker:
     token: str
 
     @contextmanager
-    def request(self, method, route, body=None, headers=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=45)
+    def request(self, method, route, body=None, headers=None, client_socket=None):
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=WORKER_TIMEOUT)
         try:
             connection.request(method, route, body, {**(headers or {}), "Authorization": f"Bearer {self.token}"})
+            if client_socket is not None:
+                wait_for_lookup(connection.sock, client_socket)
             with connection.getresponse() as response:
                 yield response
         finally:
@@ -105,7 +134,8 @@ def create_server(bind, token, worker):
                 else:
                     body = self.read_body() if self.command == "POST" else None
                     headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key") if name in self.headers}
-                    request = worker.request(self.command, self.path, body, headers)
+                    client_socket = self.connection if self.command == "GET" and url.path in LOOKUP_ROUTES else None
+                    request = worker.request(self.command, self.path, body, headers, client_socket)
                 with request as response:
                     if response.status == 401:
                         raise ServiceError(502, "下载进程鉴权失败")
@@ -118,6 +148,8 @@ def create_server(bind, token, worker):
                     self.end_headers()
                     while chunk := response.read1(64 * 1024):
                         self.wfile.write(chunk)
+            except ClientDisconnected:
+                self.close_connection = True
             except ServiceError as error:
                 self.send_json(error.status, str(error))
             except (ValueError, UnicodeError):

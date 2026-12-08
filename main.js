@@ -1185,7 +1185,7 @@ async function searchNewReleasesForSearch(keyword, options = {}) {
     return { results: [], partial: false, checked: false, error: 'App 上新补搜暂时不可用，请稍后重试' };
   }
   const budget = Number(deadline) || 0;
-  if (!budget || budget - Date.now() < 900) return { results: [], checked: false, error: '' };
+  if (!budget || budget - requestTime() < 900) return { results: [], checked: false, error: '' };
   try {
     const module = require('./src/native/hongguo-app-new');
     const detailed = await module.searchNewReleasesDetailed(keyword, {
@@ -2607,9 +2607,9 @@ function serviceDownloadBackend(state) {
         null, { kind: 'service', source, seriesId }, id);
       return { id, source, seriesId, reused: false };
     },
-    async search(keyword, { source, page, channel, cursor }) {
+    async search(keyword, { source, page, channel, cursor }, signal) {
       try {
-        const result = await managedRequestOperation({ operation: 'search' }, () => page === 1 ? searchSeriesAtSource(keyword,
+        const result = await managedRequestOperation({ operation: 'search', signal }, () => page === 1 ? searchSeriesAtSource(keyword,
           { source, ...(channel === 'app' && { appSearch: true }) })
           : searchAtSource(keyword, { source, page, channel, cursor, deadline: requestTime() + 12000 }));
         return { source, page, success: result.success, partial: result.partial === true, hasMore: result.hasMore === true,
@@ -2621,10 +2621,10 @@ function serviceDownloadBackend(state) {
           })), ...(result.error && { error: safeErrorText(result.error) }) };
       } catch (error) { return { source, page, results: [], ...upstreamError(error) }; }
     },
-    async getSeries({ source, seriesId }) {
+    async getSeries({ source, seriesId }, signal) {
       try {
         if (source !== 'hongguo' && getCurrentSettings().builtin_sources?.[source] === false) throw new Error('此来源已关闭');
-        const detail = await managedRequestOperation({ operation: 'episodes' }, () => hongguo.fetchEpisodeList(seriesId));
+        const detail = await managedRequestOperation({ operation: 'episodes', signal }, () => hongguo.fetchEpisodeList(seriesId));
         const { total, available, locked } = selectionBatch.readEpisodeDirectory(detail, seriesId);
         return { success: true, source, seriesId, title: detail.series_title, total, listed: detail.episodes.length,
           downloadable: available.length, locked, episodes: detail.episodes.map(episode => ({
@@ -2632,20 +2632,20 @@ function serviceDownloadBackend(state) {
           })).sort((a, b) => a.index - b.index) };
       } catch (error) { return { source, seriesId, ...upstreamError(error) }; }
     },
-    async listCategories(source) {
+    async listCategories(source, signal) {
       if (source === 'hongguo') return { success: true, source, categories: BROWSE_CATEGORIES.filter(item => item.slug !== 'comic') };
       try {
-        const result = await browseListForOptions({ source, page: 1 });
+        const result = await managedRequestOperation({ operation: 'catalog', signal }, () => browseListForOptions({ source, page: 1 }));
         if (!result.success) throw new Error(result.error);
         const categories = source === 'hema' ? [{ slug: '0', label: '全部' }, ...result.genres] : result.genres;
         return { success: true, source, categories };
       } catch (error) { return { source, ...upstreamError(error) }; }
     },
-    async getCategoryPage(request, page) {
+    async getCategoryPage(request, page, signal) {
       if (request.source === 'hongguo' && !serviceHongguoCategory(request.category, request.genre))
         return { success: false, invalid: true, error: '红果分类或题材无效' };
       try {
-        const { entries, hasMore, total, totalPages, genres } = await managedRequestOperation({ operation: 'catalog' },
+        const { entries, hasMore, total, totalPages, genres } = await managedRequestOperation({ operation: 'catalog', signal },
           () => readServiceCategoryPage(request, page));
         return { success: true, ...request, page, hasMore, nextPage: hasMore ? page + 1 : null, total, totalPages,
           genres: request.source === 'hongguo' ? genres : [],

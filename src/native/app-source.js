@@ -13,7 +13,7 @@ const playbackDevice = require('./playback-device');
 const sourcePolicy = require('./source-policy');
 const { signPlayer } = require('./playback-signature');
 const { signPlaybackV5 } = require('./playback-v5');
-const { abortError, throwIfAborted, boundedSignal, networkFailure, requestTime, pauseRequestClock } = require('./request-signal');
+const { abortError, throwIfAborted, boundedSignal, networkFailure, requestTime, pauseRequestClock, RATE_LIMITED } = require('./request-signal');
 const sm3 = require('./sm3');
 const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-quality');
 const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex')));
@@ -445,6 +445,8 @@ async function requestJson(url, options, deadline, signal) {
         ? options.preserveLargeIntegerFields : null;
     const requestOptions = { ...options };
     delete requestOptions.preserveLargeIntegerFields;
+    const refreshSignature = requestOptions.refreshSignature;
+    delete requestOptions.refreshSignature;
     for (let redirects = 0; redirects < 4; redirects++) {
         throwIfAborted(signal);
         url = checkedUrl(url, ['fqnovel.com', 'snssdk.com']);
@@ -454,6 +456,7 @@ async function requestJson(url, options, deadline, signal) {
         try {
             response = await axios({
                 ...requestOptions, url, timeout, signal, maxRedirects: 0,
+                ...(refreshSignature && !redirects && { hgRefreshRequest: refreshSignature }),
                 responseType: 'text', transformResponse: [(data) => data],
                 maxContentLength: 2 * 1024 * 1024, maxBodyLength: 1024 * 1024,
                 validateStatus: () => true,
@@ -461,6 +464,7 @@ async function requestJson(url, options, deadline, signal) {
         } catch (error) {
             if (signal?.aborted) throw abortError(signal);
             if (error?.code === 'ERR_CANCELED') throw abortError();
+            if (error?.code === RATE_LIMITED || error?.code === 'SECURITY_BLOCKED') throw error;
             const detail = networkFailure(error?.code);
             const code = detail || ['ECONNABORTED', 'ETIMEDOUT'].includes(error?.code) ? error.code : 'ERR_NETWORK';
             throw Object.assign(new Error(['ECONNABORTED', 'ETIMEDOUT'].includes(code)
@@ -472,7 +476,7 @@ async function requestJson(url, options, deadline, signal) {
         if ([301, 302, 303, 307, 308].includes(response.status)) {
             // Signatures/session headers bind the final URL and must not follow a redirect.
             const bound = Object.keys(requestOptions.headers || {}).some(name => /^(?:x-argus|x-ladon|x-gorgon|x-medusa|cookie|authorization)$/i.test(name));
-            if (requestOptions.method === 'POST' || bound || !response.headers.location) throw Object.assign(new Error('App 接口发生不支持的跳转'), { code: 'SECURITY_BLOCKED' });
+            if (requestOptions.method === 'POST' || bound || refreshSignature || !response.headers.location) throw Object.assign(new Error('App 接口发生不支持的跳转'), { code: 'SECURITY_BLOCKED' });
             url = checkedUrl(new URL(response.headers.location, url).href, ['fqnovel.com', 'snssdk.com']);
             continue;
         }
@@ -605,10 +609,11 @@ async function fetchAppPlayUrlFresh(vid, options) {
         });
         for (const routeCandidate of routes) {
             throwIfAborted(signal);
-            const route = routeCandidate.create();
             for (let attempt = 0; attempt < 2; attempt++) {
                 try {
-                    response = await requestJson(route.url, { method: route.method, headers: route.headers, data: route.body }, deadline, signal);
+                    const route = routeCandidate.create();
+                    response = await requestJson(route.url, { method: route.method, headers: route.headers, data: route.body,
+                        refreshSignature: routeCandidate.create }, deadline, signal);
                     lastError = undefined;
                     break;
                 } catch (error) {
@@ -852,11 +857,13 @@ async function fetchAppEpisodeList(seriesId, options = {}) {
     if (deadline <= requestTime()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
     const identity = await playbackDevice.registerPlaybackDevice(requestJson, { signal: options.signal });
     throwIfAborted(options.signal);
-    const req = videoDetailRequest(identity, sid);
+    const refreshSignature = () => videoDetailRequest(identity, sid);
+    const req = refreshSignature();
     const response = await requestJson(req.url, {
         method: 'POST',
         headers: req.headers,
         data: req.body,
+        refreshSignature,
         maxContentLength: 8 * 1024 * 1024,
         preserveLargeIntegerFields: ['series_id', 'vid'],
     }, deadline, options.signal);

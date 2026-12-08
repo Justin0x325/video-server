@@ -7,6 +7,7 @@ const { timingSafeEqual } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { selectionSource } = require('./selection-model.mjs');
+const { withAbort } = require('./request-signal');
 
 const MAX_CATALOG_PAGE = Math.floor(Number.MAX_SAFE_INTEGER / 30);
 
@@ -143,8 +144,25 @@ async function sendFile(res, root, task) {
   }
 }
 
-async function startDownloadService({ token, port, root }, backend) {
+async function startDownloadService({ token, port, root, interactiveTimeout = 35000 }, backend) {
   const expected = Buffer.from('Bearer ' + token);
+  async function lookup(res, operation) {
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    const timer = setTimeout(() => controller.abort(new DOMException('Upstream lookup timed out', 'TimeoutError')), interactiveTimeout);
+    res.once('close', disconnect);
+    try {
+      const result = await withAbort(operation(controller.signal), controller.signal);
+      if (!res.destroyed) return json(res, result.success ? 200 : result.invalid ? 400 : 502, result);
+    } catch (error) {
+      if (res.destroyed) return;
+      if (controller.signal.reason?.name !== 'TimeoutError') throw error;
+      return json(res, 503, { success: false, code: 'UPSTREAM_REQUEST_TIMEOUT', error: '上游查询等待超时，请稍后重试' });
+    } finally {
+      clearTimeout(timer);
+      res.off('close', disconnect);
+    }
+  }
   const server = http.createServer({ requestTimeout: 30000 }, async (req, res) => {
     const received = Buffer.from(req.headers.authorization || '');
     if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
@@ -159,23 +177,21 @@ async function startDownloadService({ token, port, root }, backend) {
       if (req.method === 'GET' && url.pathname === '/v1/search') {
         const keyword = (url.searchParams.get('q') || '').trim();
         if (!keyword || Array.from(keyword).length > 120) throw new RequestError(400, '搜索词须为 1 至 120 字');
-        const result = await backend.search(keyword, searchOptions(url.searchParams));
-        return json(res, result.success ? 200 : 502, result);
+        const options = searchOptions(url.searchParams);
+        return await lookup(res, signal => backend.search(keyword, options, signal));
       }
       if (req.method === 'GET' && url.pathname === '/v1/series') {
-        const result = await backend.getSeries(seriesRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('seriesId')));
-        return json(res, result.success ? 200 : 502, result);
+        const request = seriesRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('seriesId'));
+        return await lookup(res, signal => backend.getSeries(request, signal));
       }
       if (req.method === 'GET' && url.pathname === '/v1/categories') {
         const source = sourceOf(url.searchParams.get('source') ?? undefined);
-        const result = await backend.listCategories(source);
-        return json(res, result.success ? 200 : 502, result);
+        return await lookup(res, signal => backend.listCategories(source, signal));
       }
       if (req.method === 'GET' && url.pathname === '/v1/category-page') {
         const category = categoryRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('category'), url.searchParams.get('genre') ?? '');
         const page = queryInteger(url.searchParams, 'page', 1, { max: MAX_CATALOG_PAGE });
-        const result = await backend.getCategoryPage(category, page);
-        return json(res, result.success ? 200 : result.invalid ? 400 : 502, result);
+        return await lookup(res, signal => backend.getCategoryPage(category, page, signal));
       }
       if (req.method === 'GET' && url.pathname === '/v1/download-jobs') {
         const before = queryInteger(url.searchParams, 'before', undefined);

@@ -24,10 +24,10 @@ function appCover(value) {
   return /\.heic(?:\?|$)/i.test(url) ? '' : url;
 }
 
-async function defaultRequest(signed, deadline) {
+async function defaultRequest(signed, deadline, refreshSignature) {
   const remaining = Math.max(1, deadline - requestTime());
   try {
-    return await requestJson(signed.url, { method: 'GET', headers: signed.headers }, deadline, requestTimeoutSignal(remaining));
+    return await requestJson(signed.url, { method: 'GET', headers: signed.headers, refreshSignature }, deadline, requestTimeoutSignal(remaining));
   } catch (error) {
     const code = error.code === 'ETIMEDOUT' || error.name === 'AbortError' || error.name === 'TimeoutError' ? 'APP_TIMEOUT'
       : /未返回有效数据|空响应/i.test(error.message) ? 'APP_EMPTY'
@@ -107,8 +107,8 @@ async function searchApp(keyword, { page = 1, cursor = null, deadline = 0, reque
   if (budget <= requestTime()) throw appError('App 搜索超时', 'APP_TIMEOUT');
   const identity = await getPlaybackDevice(requestJson);
   if (budget <= requestTime()) throw appError('App 搜索超时', 'APP_TIMEOUT');
-  const signed = signedSearchRequest({ keyword: kw, page: pg, cursor, identity });
-  const payload = await request(signed, budget);
+  const refreshSignature = () => signedSearchRequest({ keyword: kw, page: pg, cursor, identity });
+  const payload = await request(refreshSignature(), budget, refreshSignature);
   return parseSearchPayload(payload, { page: pg });
 }
 

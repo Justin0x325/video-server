@@ -6,7 +6,8 @@
 // Changes: fixed anonymous phone profile; process-only identity; no cookies or tokens.
 const crypto = require('node:crypto');
 const { gzipSync } = require('node:zlib');
-const { abortError, throwIfAborted, boundedSignal, networkFailure, withAbort, createAbortController, requestTime } = require('./request-signal');
+const { abortError, throwIfAborted, boundedSignal, networkFailure, withAbort, createAbortController,
+    requestTime, requestContext, pauseRequestClock, sharedRequestOperation, rememberUpstreamDeferral, RATE_LIMITED } = require('./request-signal');
 
 const REGISTER_URL = 'https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1';
 const KDF_SALT = Buffer.from('4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58', 'hex');
@@ -82,6 +83,7 @@ async function registerPlaybackDevice(requestJson, { signal } = {}) {
     } catch (error) {
         if (request.signal.aborted) error = abortError(request.signal);
         if (error?.code === 'ERR_CANCELED') throw abortError();
+        if (error?.code === RATE_LIMITED) throw error;
         const status = Number(error?.status);
         const detail = networkFailure(error?.code);
         const registrationFailure = Number.isInteger(status) && status >= 300 && status <= 599 ? `HTTP_${status}`
@@ -100,7 +102,7 @@ async function registerPlaybackDevice(requestJson, { signal } = {}) {
     }
 }
 
-function getPlaybackDevice(requestJson, { signal } = {}) {
+function getPlaybackDevice(requestJson, { signal = requestContext()?.signal } = {}) {
     if (signal?.aborted) return Promise.reject(abortError(signal));
     if (retryAfter && Date.now() >= retryAfter) {
         registration = undefined;
@@ -113,22 +115,28 @@ function getPlaybackDevice(requestJson, { signal } = {}) {
         const state = { controller, waiters: 0, settled: false };
         registrationState = state;
         registration = Promise.resolve()
-            .then(() => registerPlaybackDevice(requestJson, { signal: controller.signal }))
+            .then(() => sharedRequestOperation(controller.signal,
+                () => registerPlaybackDevice(requestJson, { signal: controller.signal })))
             .then(value => {
                 state.settled = true;
                 return value;
             }, error => {
                 state.settled = true;
                 if (registrationState === state) registrationState = null;
-                if (error.code === 'ERR_CANCELED') registration = undefined;
+                if (error.code === 'ERR_CANCELED' || error.code === RATE_LIMITED) registration = undefined;
                 else retryAfter = Date.now() + 10000;
                 throw error;
             });
     }
     const state = registrationState;
+    const wait = pending => {
+        if (!requestContext() || !state || state.settled) return pending;
+        const resume = pauseRequestClock();
+        return pending.catch(error => { rememberUpstreamDeferral(error); throw error; }).finally(resume);
+    };
     if (!signal) {
         if (state && !state.settled) state.waiters++;
-        return registration;
+        return wait(registration);
     }
     if (!state || state.settled) return withAbort(registration, signal);
     state.waiters++;
@@ -141,7 +149,7 @@ function getPlaybackDevice(requestJson, { signal } = {}) {
     };
     const onAbort = () => releaseWaiter(true);
     signal.addEventListener('abort', onAbort, { once: true });
-    return withAbort(registration, signal).finally(() => {
+    return wait(withAbort(registration, signal)).finally(() => {
         signal.removeEventListener('abort', onAbort);
         releaseWaiter(false);
     });

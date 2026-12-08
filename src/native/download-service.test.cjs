@@ -6,6 +6,41 @@ const { test } = require('node:test');
 const { startDownloadService } = require('./download-service');
 const { openDownloadState } = require('./download-state');
 
+test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
+  const axios = require('axios');
+  const { createRequestScheduler, installRequestScheduler, managedRequestOperation } = require('./hongguo-request-scheduler');
+  const state = openDownloadState(':memory:');
+  const scheduler = createRequestScheduler({ state, perMinute: 1, weights: [3, 1], log() {} });
+  let sends = 0;
+  const client = axios.create({ adapter: async config => {
+    sends++;
+    return { status: 200, headers: {}, data: {}, config };
+  } });
+  installRequestScheduler(client, scheduler);
+  const upstream = 'https://hongguoduanju.com/api/search/result';
+  await client.get(upstream);
+  const token = 'lookup-timeout-test';
+  const server = await startDownloadService({ token, port: 0, root: os.tmpdir(), interactiveTimeout: 50 }, {
+    search: (_keyword, _options, signal) => managedRequestOperation({ operation: 'search', signal }, async () => {
+      await client.get(upstream);
+      return { success: true };
+    }),
+  });
+  t.after(async () => {
+    scheduler.close(); state.close();
+    const stopped = new Promise(resolve => server.close(resolve));
+    server.closeAllConnections();
+    await stopped;
+  });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/search?q=fixture`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'UPSTREAM_REQUEST_TIMEOUT');
+  assert.equal(scheduler.snapshot().waiting, 0);
+  assert.equal(sends, 1);
+});
+
 test('history and batch detail keep an old completion when the same episode is downloaded again', async t => {
   const state = openDownloadState(':memory:');
   t.after(() => state.close());
