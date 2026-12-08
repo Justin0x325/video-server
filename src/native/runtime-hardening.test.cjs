@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
@@ -27,7 +28,7 @@ test('local media children receive no proxy credentials', () => {
   assert.deepEqual(env, { PATH: '/bin', KEEP: 'value' });
 });
 
-test('download task view computes shared-path conflicts once and preserves status ordering', () => {
+test('download task history preserves completed status without checking local files', () => {
   const tasks = [
     { id: 'completed', status: 'completed', savePath: '/same.mp4', hongguoInfo: { vid: 'one' } },
     { id: 'running', status: 'downloading', savePath: '/run.mp4', hongguoInfo: { series_id: '10', vid_index: 2 } },
@@ -37,19 +38,30 @@ test('download task view computes shared-path conflicts once and preserves statu
   const view = downloadTaskView(tasks, {
     catalog: downloadSeriesCatalog([{ series_id: '10', updatedAt: 1, total: 67,
       episodes: [{ vid_index: 2, locked: true }, { vid_index: 5, locked: true }] }], tasks),
-    hasCompleteFile: (task, conflicts) => {
-      checks++;
-      return !conflicts.get(task.savePath)?.has(task);
-    },
+    hasCompleteFile: () => { checks++; return false; },
   });
   assert.equal(view[0].id, 'running');
   assert.equal(view[0].seriesTotal, 67);
   assert.equal(view[0].seriesLocked, 2);
   assert.equal(view[0].episodeLocked, true);
   assert.equal(view.find(task => task.id === 'completed').seriesTotal, undefined);
-  assert.equal(view.find(task => task.id === 'completed').status, 'failed');
-  assert.equal(view.find(task => task.id === 'conflict').status, 'failed');
-  assert.equal(checks, 2);
+  assert.equal(view.find(task => task.id === 'completed').status, 'completed');
+  assert.equal(view.find(task => task.id === 'conflict').status, 'completed');
+  assert.equal(checks, 0);
+});
+
+test('an output scope rejects historical paths outside the output before probing those files', () => {
+  const root = path.resolve('output');
+  const previous = path.resolve('old-output', 'video.mp4');
+  const checked = [];
+  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
+  const code = source.slice(source.indexOf('function pathInside('), source.indexOf('function readDirectoryIdentity('));
+  const inside = vm.runInNewContext(code + '\npathInside;', { path, fs: {
+    existsSync(file) { checked.push(file); return false; },
+  } });
+  assert.equal(inside(root, previous), false);
+  assert.deepEqual(checked, [root]);
+  assert.equal(inside(root, path.join(root, 'video.mp4')), true);
 });
 
 test('worker retries only current, failed and unlocked episodes from the confirmed update', async () => {

@@ -474,7 +474,7 @@ test('deleting a running batch preserves shared tasks and lets the next batch pr
   assert.deepEqual(state.taskIds(other.id), [task.id]);
   assert.deepEqual(state.tasks.read(), [task]);
 });
-test('only unprocessed metadata is selected for restart while video paths remain available', () => {
+test('startup selects only explicitly pending metadata and ignores completed video history', () => {
   const database = openDownloadState(':memory:');
   try {
     database.tasks.update([
@@ -484,9 +484,10 @@ test('only unprocessed metadata is selected for restart while video paths remain
         metadata: { status: 'retry', stage: 'details', retryAt: 1234 } },
       { id: 'metadata-done', status: 'completed', metadata: { status: 'completed' } },
       { id: 'metadata-failed', status: 'completed', metadata: { status: 'failed' } },
+      { id: 'metadata-skipped', status: 'completed', metadata: { status: 'skipped', reason: 'video_missing' } },
       { id: 'video-first', status: 'pending', metadata: { status: 'pending' } },
     ]);
-    assert.deepEqual(database.pendingMetadataTaskIds().sort(), ['metadata-pending', 'metadata-retry', 'old-video']);
+    assert.deepEqual(database.pendingMetadataTaskIds().sort(), ['metadata-pending', 'metadata-retry']);
     const retry = database.tasks.read().find(task => task.id === 'metadata-retry');
     assert.equal(retry.savePath, '/output/retry.mp4');
     assert.deepEqual(retry.metadata, { status: 'retry', stage: 'details', retryAt: 1234 });

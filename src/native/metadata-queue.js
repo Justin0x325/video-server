@@ -15,13 +15,13 @@ function createMetadataQueue({ signal, run, save, report, recover, now = Date.no
 
   async function process(entry) {
     const { task, context } = entry;
-    let failure;
-    try { await run(task, context); }
+    let outcome, failure;
+    try { outcome = await run(task, context); }
     catch (error) { failure = error; }
     running.delete(entry.file);
     if (!current(entry)) return;
     if (!failure) {
-      save(task, { status: 'completed' }, context);
+      save(task, outcome?.status === 'skipped' ? outcome : { status: 'completed' }, context);
       return;
     }
     if (recover?.(task, failure, context)) return;
@@ -67,10 +67,10 @@ function createMetadataQueue({ signal, run, save, report, recover, now = Date.no
       if (signal.aborted || task.status !== 'completed' || !file) return false;
       const sameVideo = entry => entry?.task === task && entry.identity === task.fileIdentity;
       if (sameVideo(running.get(file)) || sameVideo(pending.get(file))) return false;
-      if (['completed', 'failed'].includes(task.metadata?.status)) {
-        if (!audit) return false;
-        save(task, { status: 'pending' });
-      }
+      const status = task.metadata?.status;
+      const terminal = ['completed', 'failed', 'skipped'].includes(status);
+      if (terminal && !audit) return false;
+      if (terminal || !status) save(task, { status: 'pending' });
       pending.set(file, { task, file, identity: task.fileIdentity, context });
       if (running.size < 2) pump();
       return true;
@@ -101,7 +101,7 @@ function createMetadataDeliveryQueue({ signal, run, save, report, needsDetails }
   return {
     enqueue(task, options) {
       // Audit completed deliveries from the base stage so missing sidecars can be rebuilt.
-      const needsAudit = options?.audit && task.metadata?.status === 'completed';
+      const needsAudit = options?.audit && ['completed', 'skipped'].includes(task.metadata?.status);
       const queue = task.metadata?.stage === 'details' && !needsAudit ? details : base;
       return queue.enqueue(task, options);
     },

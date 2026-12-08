@@ -45,7 +45,6 @@ test('download path lookup joins classified and ordinary layouts without borrowi
     uniqueEpisodeFilename: (_settings, title, value) => title + '_第' + String(value.vid_index).padStart(3, '0') + '集.mp4',
     isRegularFile: () => true, readDirectoryIdentity: directory => ({ directory }),
     readFileIdentity: () => ({}), fileIdentityMatches: () => true, validateDirectoryIdentity: () => {},
-    fileIdentityStillSameObject: () => false,
     verifyDownloadQuality: async () => '720p',
   });
   const functions = [
@@ -85,7 +84,7 @@ test('download path lookup joins classified and ordinary layouts without borrowi
   foundFiles.add(rankFile);
   assert.equal((await vmContext.reusableLocalEpisode(rankedCandidates, sid, rankedEpisode, '720p', rankFile)).savePath, rankFile);
   downloadTasks.push({ savePath: rankFile, fileIdentity: {}, hongguoInfo: { ...rankedEpisode, series_id: sid } });
-  await assert.rejects(vmContext.reusableLocalEpisode(rankedCandidates, sid, rankedEpisode, '720p', rankFile), /与下载记录不一致/);
+  assert.equal((await vmContext.reusableLocalEpisode(rankedCandidates, sid, rankedEpisode, '720p', rankFile)).savePath, rankFile);
 });
 
 test('desktop imports v1 manifests with BOM and preserves quality without inheriting their directories', async t => {

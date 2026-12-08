@@ -154,6 +154,8 @@ def wait_for_rankings(api, jobs):
                 f"，剧目核对失败 {job['items']['failed']}"
                 f" · 元数据完成 {metadata['completed']}，待采 {metadata['pending']}，失败 {metadata['failed']}"
             )
+            if metadata.get("skipped"):
+                summary += f"，跳过 {metadata['skipped']}"
             if scan["stopReason"]:
                 summary += f" · {scan['stopReason']}"
             if job.get("error"):
@@ -162,7 +164,7 @@ def wait_for_rankings(api, jobs):
                 LOG.info("%s · %s", label, summary)
                 summaries[route] = summary
             if status in ("paused", "cancelled") or (status != "running" and not metadata["pending"]):
-                finished[route] = status, scan["stopReason"], metadata["failed"] + metadata["unknown"]
+                finished[route] = status, scan["stopReason"], metadata["failed"]
                 del remaining[route]
         if remaining:
             time.sleep(5)

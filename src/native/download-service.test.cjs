@@ -139,6 +139,18 @@ test('history and batch detail keep an old completion when the same episode is d
   assert.equal(complete.deliveryStatus, 'completed');
   assert.equal(complete.metadataCounts.completed, 1);
   assert.equal(complete.episodes[0].metadataStage, undefined);
+  redownload.metadata = { status: 'skipped', reason: 'video_missing' };
+  const skipped = (await get(`/${replacement}`)).body;
+  assert.equal(skipped.status, 'completed');
+  assert.equal(skipped.deliveryStatus, 'completed');
+  assert.equal(skipped.metadataCounts.skipped, 1);
+  assert.equal(skipped.metadataCounts.failed, 0);
+  assert.equal(skipped.episodes[0].metadataSkipReason, 'video_missing');
+  delete redownload.metadata;
+  const legacy = (await get(`/${replacement}`)).body;
+  assert.equal(legacy.metadataCounts.unknown, 1);
+  assert.equal(legacy.metadataCounts.pending, 0);
+  assert.equal(legacy.deliveryStatus, 'completed');
 });
 
 test('download service authenticates callers and preserves the entire Hongguo ID', async () => {

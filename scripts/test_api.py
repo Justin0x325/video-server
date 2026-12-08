@@ -24,7 +24,8 @@ STATUSES = {
     "paused": "已暂停", "resumed": "已恢复", "cancelled": "已取消", "checking": "核对中",
     "ready": "已核对", "applying": "正在补全", "applied": "已提交补全",
 }
-METADATA_STATUSES = {"pending": "待采", "retry": "待重试", "completed": "已完成", "failed": "失败"}
+METADATA_STATUSES = {"pending": "待采", "retry": "待重试", "completed": "已完成", "failed": "失败",
+                     "unknown": "无采集记录", "skipped": "已跳过"}
 PHASES = {"catalog": "扫描目录", "submit": "核对并入队", "check": "核对更新", "settled": "已完成入队"}
 BATCH_TYPES = {"series": "整剧下载批次", "category": "分类下载批次"}
 SERIES_STATUSES = {"pending": "待处理", "submitted": "已处理", "failed": "核对失败"}
@@ -199,6 +200,8 @@ def format_progress(job, include_title=True):
         lines.append(phase)
     if metadata := job.get("metadataCounts"):
         lines.append(f"元数据已完成 {metadata['completed']} · 待采 {metadata['pending']} · 失败 {metadata['failed']}")
+        if metadata.get("skipped"):
+            lines[-1] += f" · 跳过 {metadata['skipped']}"
     admission = job.get("admission") or {}
     if admission.get("downloaded") is not None:
         lines.append(
@@ -468,6 +471,8 @@ class Console:
                     detail = f"视频已下载 · 元数据{METADATA_STATUSES.get(metadata_status, metadata_status)}"
                     if episode.get("metadataStage") == "details":
                         detail = f"视频与基础资料已就绪 · 评论弹幕{METADATA_STATUSES.get(metadata_status, metadata_status)}"
+                    if episode.get("metadataSkipReason") == "video_missing":
+                        detail = "视频已从原路径移除 · 元数据已跳过"
                 title = f"{episode['title']} · " if episode.get("title") else ""
                 print(f"{title}第 {episode.get('index', '未知')} 集 · {detail}")
                 if episode.get("error"):

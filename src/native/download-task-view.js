@@ -53,11 +53,9 @@ function pathConflicts(tasks) {
 }
 
 function downloadTaskView(tasks, {
-  hasCompleteFile,
   xifanTitleConflict = () => false,
   catalog = new Map(),
 }) {
-  const conflicts = pathConflicts(tasks);
   const sorted = tasks.slice().sort((a, b) => {
     const wa = STATUS_ORDER[a.status] ?? 99;
     const wb = STATUS_ORDER[b.status] ?? 99;
@@ -80,9 +78,6 @@ function downloadTaskView(tasks, {
     if (isCatalogEpisodeLocked(task, catalog)) serializableTask.episodeLocked = true;
     if (String(info?.series_id).startsWith('xifan:') && xifanTitleConflict(info)) {
       serializableTask.title = `《${info.series_title}》第${String(info.vid_index).padStart(3, '0')}集`;
-    }
-    if (task.status === 'completed' && !hasCompleteFile(task, conflicts)) {
-      return { ...serializableTask, status: 'failed', progress: 0, qualityNotice: '', error: '本地文件已丢失或路径冲突，请重新下载' };
     }
     return { ...serializableTask, qualityNotice: ['downloading', 'completed'].includes(task.status) ? task.qualityNotice || '' : '' };
   });

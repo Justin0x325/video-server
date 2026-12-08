@@ -4,7 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
 const PENDING_METADATA = `json_extract(payload, '$.status') = 'completed'
-  AND COALESCE(json_extract(payload, '$.metadata.status'), 'pending') IN ('pending', 'retry')`;
+  AND json_extract(payload, '$.metadata.status') IN ('pending', 'retry')`;
 
 function openDownloadState(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -18,7 +18,8 @@ function openDownloadState(file) {
         scope TEXT PRIMARY KEY, until INTEGER NOT NULL, attempts INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS download_tasks (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS download_tasks_pending_metadata ON download_tasks (id) WHERE ${PENDING_METADATA};
+      CREATE INDEX IF NOT EXISTS download_tasks_explicit_pending_metadata ON download_tasks (id) WHERE ${PENDING_METADATA};
+      DROP INDEX IF EXISTS download_tasks_pending_metadata;
       CREATE TABLE IF NOT EXISTS download_series (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS download_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS download_batch_items (
