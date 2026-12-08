@@ -198,7 +198,8 @@ def format_progress(job, include_title=True):
     phase = PHASES.get(job.get("phase"))
     if phase:
         lines.append(phase)
-    if metadata := job.get("metadataCounts"):
+    metadata = job.get("metadataCounts")
+    if metadata:
         lines.append(f"元数据已完成 {metadata['completed']} · 待采 {metadata['pending']} · 失败 {metadata['failed']}")
         if metadata.get("skipped"):
             lines[-1] += f" · 跳过 {metadata['skipped']}"
