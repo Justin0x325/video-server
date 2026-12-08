@@ -60,6 +60,16 @@ test('base sidecars publish before episode discussions and only discussions are 
   assert.deepEqual(enriched.media, base.media);
   assert.equal(enriched.comments.status, 'available');
   assert.equal(enriched.danmaku.items[0].text, '弹幕');
+
+  const seriesFile = path.join(folder, 'series.metadata.json');
+  await fs.unlink(seriesFile);
+  calls.length = 0;
+  const resumed = await exportDownloadMetadata({ ...options, stage: 'details' });
+  assert.equal(resumed.needsBase, true);
+  assert.equal(resumed.complete, false);
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'base' })).complete, true);
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).complete, true);
+  assert.deepEqual(calls, ['series']);
 });
 
 test('ID filenames keep existing episode metadata and refill the missing sidecar', async t => {
@@ -92,6 +102,13 @@ test('ID filenames keep existing episode metadata and refill the missing sidecar
   await fs.writeFile(episodeFile, '{broken');
   assert.equal((await exportDownloadMetadata(options)).complete, true);
   assert.equal(JSON.parse(await fs.readFile(episodeFile, 'utf8')).episode_id, vid);
+  await fs.writeFile(seriesFile, '{broken');
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).needsBase, true);
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'base' })).complete, true);
+  const foreign = JSON.stringify({ kind: 'series', series_id: '7654322', source: 'hongguo', public: { status: 'available' } });
+  await fs.writeFile(seriesFile, foreign);
+  await assert.rejects(exportDownloadMetadata({ ...options, stage: 'details' }), /剧目元数据目录冲突/);
+  assert.equal(await fs.readFile(seriesFile, 'utf8'), foreign);
 });
 
 test('exports a shared series document and per-episode metadata, and retries only missing data', async t => {

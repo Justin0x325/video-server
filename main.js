@@ -745,7 +745,7 @@ async function collectDownloadMetadata(task, conflicts, stage) {
     },
   });
   if (result?.needsBase)
-    throw Object.assign(new Error('分集基础元数据需要重新生成'), { code: METADATA_BASE_MISSING });
+    throw Object.assign(new Error('基础元数据需要重新生成'), { code: METADATA_BASE_MISSING });
   const details = Object.entries({ series: result?.series, episode: result?.episode }).flatMap(([part, value]) =>
     Object.entries(value || {}).map(([field, status]) => `${part}.${field}=${status}`)).join(' ');
   if (!result?.complete) throw new Error(`元数据尚未采集完成${details ? `（${details}）` : ''}`);

@@ -173,6 +173,15 @@ async function readSidecar(file) {
   }
 }
 
+async function readSeriesSidecar(file, seriesId, source) {
+  const snapshot = await readSidecar(file);
+  const previous = snapshot.data;
+  if (previous && (previous.kind !== 'series' || previous.series_id !== seriesId || previous.source !== source)) {
+    throw new Error('剧目元数据目录冲突');
+  }
+  return snapshot;
+}
+
 // Preserve externally replaced files. Publish complete JSON with an atomic rename.
 async function writeSidecar(file, snapshot, data, check) {
   const temp = path.join(path.dirname(file), '.hg-metadata-' + randomUUID() + '.tmp');
@@ -196,11 +205,8 @@ async function writeSidecar(file, snapshot, data, check) {
 
 async function exportSeries(file, options) {
   const { series, seriesId, source, check, fetchers, fetchSeries, refresh, catalogRefreshed } = options;
-  const snapshot = await readSidecar(file);
+  const snapshot = await readSeriesSidecar(file, seriesId, source);
   const previous = snapshot.data;
-  if (previous && (previous.kind !== 'series' || previous.series_id !== seriesId || previous.source !== source)) {
-    throw new Error('剧目元数据目录冲突');
-  }
   const catalogSupported = ['xifan', 'hema'].includes(source);
   const registeredCatalog = Array.isArray(series?.tags) && typeof series?.completion_status === 'string';
   const catalog = catalogSupported && !registeredCatalog && previous?.catalog_status !== 'available' && fetchSeries
@@ -348,11 +354,15 @@ async function exportDownloadMetadata(options) {
   input.check();
   const idNamed = isIdNamedEpisode(savePath, seriesId, episode.vid, episode.vid_index);
   const episodeFile = savePath.replace(/\.mp4$/i, idNamed ? '_metadata.json' : '.metadata.json');
+  const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   if (input.stage === 'details') {
     const result = await exportEpisode(episodeFile, input);
+    if (result.complete) {
+      const { data } = await readSeriesSidecar(seriesFile, seriesId, source);
+      if (!complete(data?.public)) return { episode: result.report, complete: false, needsBase: true };
+    }
     return { episode: result.report, complete: result.complete, needsBase: result.needsBase };
   }
-  const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   const seriesJobs = options.seriesJobs || pendingSeries;
   if (!seriesJobs.has(seriesFile)) {
     let writing = exportSeries(seriesFile, input);
