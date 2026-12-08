@@ -151,6 +151,23 @@ test('history and batch detail keep an old completion when the same episode is d
   assert.equal(legacy.metadataCounts.unknown, 1);
   assert.equal(legacy.metadataCounts.pending, 0);
   assert.equal(legacy.deliveryStatus, 'completed');
+
+  redownload.metadata = { status: 'completed' };
+  state.tasks.update([redownload]);
+  redownload.metadata = { status: 'pending', stage: 'details' };
+  state.tasks.update([redownload]);
+  const audit = 'd'.repeat(64);
+  state.createBatch({ id: audit, run: audit, phase: 'settled', trackEpisodes: true,
+    origin: { kind: 'service', seriesId } }, [{ item }]);
+  state.commitItem(audit, entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  const oldDelivery = (await get(`/${replacement}`)).body;
+  const newDelivery = (await get(`/${audit}`)).body;
+  assert.equal(oldDelivery.deliveryStatus, 'completed');
+  assert.equal(oldDelivery.episodes[0].metadataStatus, 'completed');
+  assert.equal(newDelivery.deliveryStatus, 'downloaded');
+  assert.equal(newDelivery.episodes[0].metadataStatus, 'pending');
+  assert.equal(newDelivery.episodes[0].fileId, oldDelivery.episodes[0].fileId);
+  assert.equal((await get('')).body.jobs.find(job => job.id === replacement).deliveryStatus, 'completed');
 });
 
 test('download service authenticates callers and preserves the entire Hongguo ID', async () => {

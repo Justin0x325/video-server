@@ -2545,8 +2545,14 @@ function serviceDownloadBackend(state) {
   const tasksFor = (job, { byId, own } = indexDurableBatchTasks()) => durableBatchTasks(state, job, byId, own);
   const taskHistory = (job, tasks) => {
     const completed = state.completedTaskIds(job.id);
-    return tasks.map(task => task.status !== 'completed' && hasHistoricalCompletion(state, job.id, completed, task)
-      ? { id: task.id, hongguoInfo: task.hongguoInfo, status: 'completed', historicalCompletion: true } : task);
+    const delivered = state.completedTaskMetadata(job.id);
+    return tasks.map(task => {
+      const metadata = delivered.get(task.id);
+      if (task.status !== 'completed' && hasHistoricalCompletion(state, job.id, completed, task)) {
+        return { id: task.id, hongguoInfo: task.hongguoInfo, status: 'completed', historicalCompletion: true, metadata };
+      }
+      return metadata && task.status === 'completed' ? { ...task, metadata } : task;
+    });
   };
   const held = task => !task.historicalCompletion && batchTaskHeld(task) && (task.resumeAfterRestart || task.retryAt || isTaskInFlight(task));
   const summarizeJob = (job, tasks, series) => {
@@ -2560,7 +2566,7 @@ function serviceDownloadBackend(state) {
       else if (task.status === 'failed' || task.status === 'stopped') counts.failed++;
       if (task.status === 'completed') {
         const metadata = task.metadata?.status;
-        if (task.historicalCompletion || !metadata) metadataCounts.unknown++;
+        if (!metadata) metadataCounts.unknown++;
         else if (metadata === 'completed' || metadata === 'failed' || metadata === 'skipped') metadataCounts[metadata]++;
         else metadataCounts.pending++;
       }
@@ -2781,7 +2787,7 @@ function serviceDownloadBackend(state) {
         ...(category && { seriesId: task.hongguoInfo?.series_id, title: task.hongguoInfo?.series_title }),
         index: task.hongguoInfo?.vid_index, status: held(task) ? (job.cancelledAt ? 'cancelled' : 'paused') : task.status,
         ...(task.status === 'completed' && !task.historicalCompletion && { fileId: task.id, actualQuality: task.actualQuality || null }),
-        ...(task.status === 'completed' && !task.historicalCompletion && {
+        ...(task.status === 'completed' && (!task.historicalCompletion || task.metadata) && {
           metadataStatus: task.metadata?.status || 'unknown',
           deliveryStatus: ['pending', 'retry', 'failed'].includes(task.metadata?.status) ? 'downloaded' : 'completed',
           ...(['pending', 'retry', 'failed'].includes(task.metadata?.status) && { metadataStage: task.metadata?.stage || 'base' }),
@@ -2813,7 +2819,9 @@ function serviceDownloadBackend(state) {
       const result = await retryDownloadBatch(id);
       const job = lookup(id);
       if (result.success && !busy(job) && !job.paused) {
-        const retryMetadata = tasksFor(job).filter(task => task.status === 'completed' && task.metadata?.status === 'failed');
+        const delivered = state.completedTaskMetadata(job.id);
+        const retryMetadata = tasksFor(job).filter(task => task.status === 'completed'
+          && task.metadata?.status === 'failed' && !delivered.has(task.id));
         const metadataCount = retryMetadata.filter(task => queueDownloadMetadata(task, undefined, true)).length;
         if (metadataCount) result.metadataCount = metadataCount;
       }

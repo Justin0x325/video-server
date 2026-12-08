@@ -89,6 +89,49 @@ test('a batch reusing media while metadata is pending follows a repair on the sa
   assert.deepEqual([...state.completedTaskIds('reuse')], [task.id]);
 });
 
+test('migrates delivered metadata and keeps it with the original batch across new audits and restart', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-metadata-history-'));
+  const file = path.join(directory, DOWNLOAD_STATE_FILE);
+  let state = openDownloadState(file);
+  t.after(() => { state?.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const item = { seriesId: '111' };
+  const entry = { item, offset: 1, status: 'submitted' };
+  for (const id of ['original', 'new', 'failed']) state.createBatch({ id, run: id, trackEpisodes: true }, [{ item }]);
+  const task = { id: 'ep', status: 'completed', desktopBatchId: 'original', desktopBatchRun: 'original',
+    downloadAttempt: 'video', metadata: { status: 'completed' } };
+  state.tasks.update([task]);
+  state.commitItem('original', entry, [task.id], 1, [{ taskId: task.id, kind: 'download' }]);
+  state.close();
+  state = null;
+  const legacy = new DatabaseSync(file);
+  try { legacy.exec('ALTER TABLE download_batch_task_completions DROP COLUMN metadata'); }
+  finally { legacy.close(); }
+
+  state = openDownloadState(file);
+  assert.deepEqual(state.completedTaskMetadata('original').get(task.id), { status: 'completed' });
+  state.tasks.update([{ ...task, metadata: { status: 'pending', stage: 'base' } }]);
+  state.commitItem('new', entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  state.close();
+  state = null;
+  state = openDownloadState(file);
+  assert.deepEqual(state.completedTaskMetadata('original').get(task.id), { status: 'completed' });
+  assert.equal(state.completedTaskMetadata('new').size, 0);
+
+  const skipped = { status: 'skipped', reason: 'video_missing' };
+  state.tasks.update([{ ...task, metadata: skipped }]);
+  assert.deepEqual(state.completedTaskMetadata('original').get(task.id), { status: 'completed' });
+  assert.deepEqual(state.completedTaskMetadata('new').get(task.id), skipped);
+
+  state.saveBatch({ ...state.getBatch('new'), run: 'repair', preview: { id: 'confirmed' } });
+  state.tasks.update([{ ...task, metadata: { status: 'pending' } }]);
+  state.commitItem('new', { ...entry, confirmed: { id: 'confirmed' } }, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  state.commitItem('failed', entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  state.tasks.update([{ ...task, metadata: { status: 'failed', error: 'fixture' } }]);
+  assert.deepEqual(state.completedTaskMetadata('original').get(task.id), { status: 'completed' });
+  assert.equal(state.completedTaskMetadata('new').size, 0);
+  assert.equal(state.completedTaskMetadata('failed').size, 0);
+});
+
 test('retry preserves the confirmed scope and reports changes to confirmed episodes once', async t => {
   const state = openDownloadState(':memory:');
   t.after(() => state.close());

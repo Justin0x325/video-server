@@ -6,6 +6,11 @@ const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
 const PENDING_METADATA = `json_extract(payload, '$.status') = 'completed'
   AND json_extract(payload, '$.metadata.status') IN ('pending', 'retry')`;
 
+function completedMetadata(task) {
+  return task.status === 'completed' && ['completed', 'skipped'].includes(task.metadata?.status)
+    ? JSON.stringify(task.metadata) : null;
+}
+
 function openDownloadState(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -34,7 +39,7 @@ function openDownloadState(file) {
       );
       CREATE INDEX IF NOT EXISTS download_batch_task_owners ON download_batch_tasks (task, batch);
       CREATE TABLE IF NOT EXISTS download_batch_task_completions (
-        batch TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY (batch, task)
+        batch TEXT NOT NULL, task TEXT NOT NULL, metadata TEXT, PRIMARY KEY (batch, task)
       );
       CREATE TABLE IF NOT EXISTS download_task_consumers (
         task TEXT NOT NULL, attempt TEXT NOT NULL, batch TEXT NOT NULL, PRIMARY KEY (task, attempt, batch)
@@ -61,6 +66,15 @@ function openDownloadState(file) {
           WHERE candidate.batch=item.batch AND candidate.series=item.series
             AND json_extract(batch.payload, '$.preview.status') IN ('applying', 'applied')
         ) WHERE item.status IN ('pending', 'failed');
+        COMMIT;`);
+    }
+    if (!db.prepare('PRAGMA table_info(download_batch_task_completions)').all().some(column => column.name === 'metadata')) {
+      db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE download_batch_task_completions ADD COLUMN metadata TEXT;
+        UPDATE download_batch_task_completions AS delivery SET metadata = json_extract(task.payload, '$.metadata')
+          FROM download_tasks AS task WHERE delivery.task = task.id
+          AND json_extract(task.payload, '$.status') = 'completed'
+          AND json_extract(task.payload, '$.metadata.status') IN ('completed', 'skipped');
         COMMIT;`);
     }
   } catch (error) {
@@ -115,10 +129,16 @@ function openDownloadState(file) {
   const taskBatches = db.prepare('SELECT batch FROM download_batch_tasks WHERE task=?');
   const readTask = db.prepare('SELECT payload FROM download_tasks WHERE id=?');
   const readCompletedTask = db.prepare("SELECT payload FROM download_tasks WHERE id=? AND json_extract(payload, '$.status')='completed'");
-  const addTaskCompletion = db.prepare(`INSERT OR IGNORE INTO download_batch_task_completions
-    SELECT ?, ? WHERE EXISTS (SELECT 1 FROM download_batches WHERE id=?)`);
+  const addTaskCompletion = db.prepare(`INSERT INTO download_batch_task_completions (batch, task, metadata)
+    SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM download_batches WHERE id=?)
+    ON CONFLICT(batch, task) DO UPDATE SET metadata=excluded.metadata
+      WHERE download_batch_task_completions.metadata IS NULL AND excluded.metadata IS NOT NULL`);
+  const setLinkedMetadata = db.prepare(`UPDATE download_batch_task_completions SET metadata=?
+    WHERE task=? AND metadata IS NULL AND batch IN (SELECT batch FROM download_batch_tasks WHERE task=?)`);
+  const clearTaskMetadata = db.prepare('UPDATE download_batch_task_completions SET metadata=NULL WHERE batch=? AND task=?');
   const completedTasks = db.prepare(`SELECT task FROM download_batch_task_completions WHERE batch=?
     UNION SELECT task FROM download_batch_admissions WHERE batch=? AND kind IN ('existing', 'downloaded', 'repaired')`);
+  const readCompletedMetadata = db.prepare('SELECT task, metadata FROM download_batch_task_completions WHERE batch=? AND metadata IS NOT NULL');
   const addConsumer = db.prepare('INSERT OR IGNORE INTO download_task_consumers VALUES (?, ?, ?)');
   const readConsumers = db.prepare('SELECT batch FROM download_task_consumers WHERE task=? AND attempt=?');
   const clearOldConsumers = db.prepare('DELETE FROM download_task_consumers WHERE task=? AND attempt<>?');
@@ -155,7 +175,9 @@ function openDownloadState(file) {
     return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
   }
   function rememberTaskCompletion(task) {
-    for (const batch of taskConsumers(task)) addTaskCompletion.run(batch, task.id, batch);
+    const metadata = completedMetadata(task);
+    for (const batch of taskConsumers(task)) addTaskCompletion.run(batch, task.id, metadata, batch);
+    if (metadata) setLinkedMetadata.run(metadata, task.id, task.id);
   }
   const tasks = records('download_tasks', 'id', false, {
     beforeWrite(task) {
@@ -288,19 +310,23 @@ function openDownloadState(file) {
         linkTasks(id, taskIds);
         const current = readBatch.get(id);
         const batch = JSON.parse(current.payload);
+        const confirmedUpdate = !!entry.confirmed?.id && entry.confirmed.id === batch.preview?.id;
         if (batch.trackEpisodes) {
           for (const { taskId, kind } of admissions) {
             addAdmission.run(id, batch.run, taskId, kind);
-            if (kind === 'existing' || kind === 'shared') {
+            if (confirmedUpdate) clearTaskMetadata.run(id, taskId);
+            if (kind === 'existing' || kind === 'shared' || confirmedUpdate) {
               const record = readTask.get(taskId);
               const task = record && JSON.parse(record.payload);
-              if (task?.downloadAttempt && (kind === 'shared' || ['pending', 'retry'].includes(task.metadata?.status)))
+              if (task?.downloadAttempt && (kind === 'shared'
+                  || kind === 'existing' && ['pending', 'retry'].includes(task.metadata?.status)))
                 addConsumer.run(taskId, task.downloadAttempt, id);
-              if (kind === 'existing' || task?.status === 'completed') addTaskCompletion.run(id, taskId, id);
+              if (kind === 'existing' || task?.status === 'completed')
+                addTaskCompletion.run(id, taskId, task ? completedMetadata(task) : null, id);
             }
           }
         }
-        if (skipped.length && entry.confirmed?.id === batch.preview?.id) {
+        if (skipped.length && confirmedUpdate) {
           batch.preview.skipped = (batch.preview.skipped || 0) + skipped.length;
           const examples = skipped.slice(0, 20).map(([vid, index]) => ({ seriesId: entry.item.seriesId, vid, index }));
           batch.preview.skippedEpisodes = [...(batch.preview.skippedEpisodes || []), ...examples].slice(0, 20);
@@ -358,6 +384,9 @@ function openDownloadState(file) {
     taskIds(id) { return taskMembership.all(id).map(row => row.task); },
     taskBatches(id) { return taskBatches.all(id).map(row => row.batch); },
     completedTaskIds(id) { return new Set(completedTasks.all(id, id).map(row => row.task)); },
+    completedTaskMetadata(id) {
+      return new Map(readCompletedMetadata.all(id).map(row => [row.task, JSON.parse(row.metadata)]));
+    },
     taskConsumers,
   };
 }
