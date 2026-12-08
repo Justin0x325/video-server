@@ -8,7 +8,7 @@ const axios = require('axios');
 const { openDownloadState } = require('./download-state');
 const { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED }
   = require('./hongguo-request-scheduler');
-const { boundedSignal } = require('./request-signal');
+const { boundedSignal, joinSharedRequest, requestTime } = require('./request-signal');
 
 const app = 'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1';
 const oldApp = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
@@ -204,4 +204,37 @@ test('shared catalog waiters receive the same cooldown after the initiating call
   assert.equal(first.reason.code, RATE_LIMITED);
   assert.equal(first.reason.retryAt, second.reason.retryAt);
   assert.equal(first.reason, second.reason);
+});
+
+test('shared queue time pauses both callers but time spent on the wire counts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const state = openDownloadState(':memory:');
+  let finish, requests = 0;
+  const { client, scheduler } = harness(t, state, async config => {
+    if (config.url === app) return httpResult(config);
+    requests++;
+    return new Promise(resolve => { finish = () => resolve(httpResult(config)); });
+  });
+  t.after(() => { scheduler.close(); state.close(); });
+  await client.get(app);
+
+  const pending = new Map();
+  const lookup = () => managedRequestOperation({ operation: 'search' }, async () => {
+    const before = requestTime();
+    await joinSharedRequest(pending, 'same-title', () => client.get(web));
+    return requestTime() - before;
+  });
+
+  const first = lookup();
+  await turn();
+  t.mock.timers.tick(500);
+  const second = lookup();
+  await turn();
+  assert.equal(requests, 0);
+  t.mock.timers.tick(1500);
+  await turn();
+  assert.equal(requests, 1);
+  t.mock.timers.tick(300);
+  finish();
+  assert.deepEqual(await Promise.all([first, second]), [300, 300]);
 });

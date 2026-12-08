@@ -32,28 +32,47 @@ async function managedRequestOperation(fields, operation) {
     });
 }
 
-function sharedRequestOperation(signal, operation) {
+function sharedRequestOperation(signal, operation, onWait) {
     const { batchId, taskId, route, operation: kind } = requestContext() || {};
-    return managedRequestOperation({ batchId, taskId, route, operation: kind, signal }, operation);
+    return managedRequestOperation({ batchId, taskId, route, operation: kind, signal, onWait }, operation);
 }
 
 async function joinSharedRequest(pending, key, load) {
-    const signal = requestContext()?.signal;
+    const caller = requestContext();
+    const signal = caller?.signal;
     throwIfAborted(signal);
     let entry = pending.get(key);
     if (!entry) {
         const controller = new AbortController();
-        entry = { controller, consumers: 0 };
-        entry.promise = Promise.resolve().then(() => sharedRequestOperation(controller.signal, () => load(controller.signal)))
+        entry = { controller, consumers: 0, waiting: false, clockListeners: new Set() };
+        const onWait = waiting => {
+            entry.waiting = waiting;
+            for (const listener of entry.clockListeners) listener(waiting);
+        };
+        entry.promise = Promise.resolve().then(() => sharedRequestOperation(controller.signal, () => load(controller.signal), onWait))
             .finally(() => { if (pending.get(key) === entry) pending.delete(key); });
         pending.set(key, entry);
     }
     entry.consumers++;
+    let resume;
+    const mirrorWait = waiting => {
+        if (waiting) resume = pauseRequestClock(caller);
+        else {
+            resume?.();
+            resume = undefined;
+        }
+    };
+    if (caller) {
+        entry.clockListeners.add(mirrorWait);
+        if (entry.waiting) mirrorWait(true);
+    }
     try { return await withAbort(entry.promise, signal); }
     catch (error) {
         rememberUpstreamDeferral(error);
         throw error;
     } finally {
+        entry.clockListeners.delete(mirrorWait);
+        mirrorWait(false);
         entry.consumers--;
         if (entry.consumers === 0 && pending.get(key) === entry) {
             pending.delete(key);
@@ -68,17 +87,18 @@ function clockTime(context) {
 
 function requestTime() { return clockTime(requestContext()); }
 
-function pauseRequestClock() {
-    const context = requestContext();
+function pauseRequestClock(context = requestContext()) {
     if (!context) return () => {};
     if (context.waiting++ === 0) {
         context.pausedAt = Date.now();
         for (const timer of context.timers) timer.pause();
+        context.onWait?.(true);
     }
     return () => {
         if (--context.waiting === 0) {
             context.waited += Date.now() - context.pausedAt;
             for (const timer of context.timers) timer.resume();
+            context.onWait?.(false);
         }
     };
 }

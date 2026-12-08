@@ -6,6 +6,40 @@ const { test } = require('node:test');
 const { startDownloadService } = require('./download-service');
 const { openDownloadState } = require('./download-state');
 
+test('a cancelled or timed-out App search does not cool down another caller', async () => {
+  const { managedRequestOperation, requestContext, requestTime, throwIfAborted } = require('./request-signal');
+  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
+  const definitions = source.slice(source.indexOf('let appSearchCooldownUntil'), source.indexOf('let newReleaseCooldownUntil'));
+  const search = source.slice(source.indexOf('async function searchAtSourcePage('), source.indexOf('async function searchSeriesAtSource('));
+  let appCalls = 0;
+  let interrupted;
+  const lookup = vm.runInNewContext(`${definitions}\n${search}\nsearchAtSourcePage;`, {
+    requestContext, requestTime, throwIfAborted, normalizeSearchTitle: String,
+    getCurrentSettings: () => ({ search_app_enabled: true }),
+    require: () => ({ async searchApp() {
+      appCalls++;
+      if (interrupted) {
+        interrupted.controller.abort(interrupted.reason);
+        throwIfAborted(requestContext().signal);
+      }
+      return { results: [{ series_title: 'fixture' }] };
+    } }),
+    searchHongguo: async () => ({ results: [{ series_title: 'fixture' }] }),
+  });
+
+  for (const reason of [undefined, new DOMException('fixture timeout', 'TimeoutError')]) {
+    const controller = new AbortController();
+    interrupted = { controller, reason };
+    const code = reason ? 'ETIMEDOUT' : 'ERR_CANCELED';
+    await assert.rejects(managedRequestOperation({ operation: 'search', signal: controller.signal },
+      () => lookup('fixture', { source: 'hongguo', page: 2, channel: 'app' })), { code });
+    interrupted = undefined;
+    const independent = await lookup('fixture', { source: 'hongguo', page: 1, fuzzy: false });
+    assert.equal(independent.via, 'app');
+  }
+  assert.equal(appCalls, 4);
+});
+
 test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
   const axios = require('axios');
   const { createRequestScheduler, installRequestScheduler, managedRequestOperation } = require('./hongguo-request-scheduler');

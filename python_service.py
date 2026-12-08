@@ -3,13 +3,13 @@ import hmac
 import json
 import os
 import re
-from select import select
-from socket import MSG_PEEK
-from time import monotonic
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from selectors import DefaultSelector, EVENT_READ
+from socket import MSG_PEEK
+from time import monotonic
 from urllib.parse import urlsplit
 
 
@@ -29,20 +29,23 @@ class ClientDisconnected(Exception):
 
 def wait_for_lookup(worker_socket, client_socket):
     deadline = monotonic() + WORKER_TIMEOUT
-    while True:
-        sockets = [worker_socket, client_socket] if client_socket is not None else [worker_socket]
-        ready, _, _ = select(sockets, [], [], max(0, deadline - monotonic()))
-        if not ready:
-            raise TimeoutError("Worker response timed out")
-        if client_socket in ready:
-            try:
-                if not client_socket.recv(1, MSG_PEEK):
-                    raise ClientDisconnected
-            except ConnectionError as error:
-                raise ClientDisconnected from error
-            client_socket = None
-        if worker_socket in ready:
-            return
+    with DefaultSelector() as selector:
+        selector.register(worker_socket, EVENT_READ)
+        if client_socket is not None:
+            selector.register(client_socket, EVENT_READ)
+        while True:
+            ready = {key.fileobj for key, _ in selector.select(max(0, deadline - monotonic()))}
+            if not ready:
+                raise TimeoutError("Worker response timed out")
+            if client_socket in ready:
+                try:
+                    if not client_socket.recv(1, MSG_PEEK):
+                        raise ClientDisconnected
+                except ConnectionError as error:
+                    raise ClientDisconnected from error
+                selector.unregister(client_socket)
+            if worker_socket in ready:
+                return
 
 
 @dataclass(frozen=True)

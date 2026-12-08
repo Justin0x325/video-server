@@ -35,7 +35,7 @@ const { randomUUID, createHash } = require('node:crypto');
 
 const hongguo = require('./src/native/hongguo');
 
-const { boundedSignal, throwIfAborted, requestTime } = require('./src/native/request-signal');
+const { boundedSignal, throwIfAborted, requestContext, requestTime } = require('./src/native/request-signal');
 const { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS }
   = require('./src/native/hongguo-request-scheduler');
 let upstreamScheduler;
@@ -1166,6 +1166,11 @@ let appSearchCooldownUntil = 0;
 
 const APP_SEARCH_COOLDOWN_MS = 2 * 60 * 1000;
 
+function throwIfSearchCancelled(error) {
+  throwIfAborted(requestContext()?.signal);
+  if (error?.code === 'ERR_CANCELED') throw error;
+}
+
 let newReleaseCooldownUntil = 0;
 
 const NEW_RELEASE_COOLDOWN_MS = 30 * 1000;
@@ -1191,6 +1196,7 @@ async function searchNewReleasesForSearch(keyword, options = {}) {
     const detailed = await module.searchNewReleasesDetailed(keyword, {
       deadline: Math.min(budget, requestTime() + 8000),
     });
+    throwIfSearchCancelled();
     if (detailed?.partial && !detailed?.results?.length) newReleaseCooldownUntil = Date.now() + NEW_RELEASE_COOLDOWN_MS;
     else newReleaseCooldownUntil = 0;
     return {
@@ -1200,6 +1206,7 @@ async function searchNewReleasesForSearch(keyword, options = {}) {
       error: detailed?.partial ? 'App 上新目录只读取到部分分类' : '',
     };
   } catch (error) {
+    throwIfSearchCancelled(error);
     newReleaseCooldownUntil = Date.now() + NEW_RELEASE_COOLDOWN_MS;
     console.warn('[Search] App 上新补搜失败:', error?.message || error);
     return { results: [], checked: true, error: error?.message || 'App 上新补搜失败' };
@@ -1260,9 +1267,11 @@ async function searchAtSourcePage(keyword, options = {}) {
     if (options?.channel === 'app') {
       try {
         const result = await require('./src/native/hongguo-app-search').searchApp(keyword, { page, cursor: options.cursor || null, deadline });
+        throwIfSearchCancelled();
         appSearchCooldownUntil = 0;
         return { ...result, via: 'app', meta: { total: result.results.length, page, hasMore: result.hasMore, relaxed: false } };
       } catch (error) {
+        throwIfSearchCancelled(error);
         appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
         throw error;
       }
@@ -1280,6 +1289,7 @@ async function searchAtSourcePage(keyword, options = {}) {
     try {
       const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
       const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
+      throwIfSearchCancelled();
       if (app.results.length && hasTitleMatch(app.results)) {
         appSearchCooldownUntil = 0;
         return { ...app, via: 'app', pageTitle: '', meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
@@ -1287,6 +1297,7 @@ async function searchAtSourcePage(keyword, options = {}) {
       appSearchCooldownUntil = 0;
       appFallbackError = app.results.length ? 'App 搜索没有标题匹配' : 'App 搜索没有返回结果';
     } catch (error) {
+      throwIfSearchCancelled(error);
       appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
       appFallbackError = error.message || 'App 搜索不可用';
       console.warn('[Search] 红果 App 搜索失败，回退官网:', appFallbackError);
@@ -1314,6 +1325,7 @@ async function searchAtSourcePage(keyword, options = {}) {
           attempted.push(relaxed);
           if (hasTitleMatch(results)) break;
         } catch (error) {
+          throwIfSearchCancelled(error);
           fuzzyErrors.push(error.message || '补搜失败');
           console.warn('[Search] 红果模糊补搜失败:', error.message);
         }
@@ -1327,6 +1339,7 @@ async function searchAtSourcePage(keyword, options = {}) {
         appFallbackError = '搜索时间预算已用完';
       } else try {
         const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
+        throwIfSearchCancelled();
         appSearchCooldownUntil = 0;
         const merged = new Map(results.map(item => [String(item.series_id), item]));
         for (const item of app.results) {
@@ -1338,6 +1351,7 @@ async function searchAtSourcePage(keyword, options = {}) {
         results = [...merged.values()];
         if (!appSupplement) appFallbackError = 'App 搜索没有标题匹配';
       } catch (error) {
+        throwIfSearchCancelled(error);
         appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
         appFallbackError = error?.message || 'App 搜索不可用';
         console.warn('[Search] 官网无标题匹配后的 App 补充搜索失败:', appFallbackError);
@@ -1391,6 +1405,7 @@ async function searchAtSourcePage(keyword, options = {}) {
     }
     return { success: true, results, pageTitle: '', via: 'api', channel: 'web', meta: webMeta, hasMore: !!response.hasMore, cursor: { page: response.page, nextPage: response.nextPage || null }, appError: appFallbackError };
   } catch (error) {
+    throwIfSearchCancelled(error);
     const message = error?.message || String(error || '搜索失败');
     console.warn('[Search] 红果接口失败:', message);
     if (!appEnabled && options?.appSearch !== false && Date.now() >= appSearchCooldownUntil
@@ -1398,6 +1413,7 @@ async function searchAtSourcePage(keyword, options = {}) {
       try {
         const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
         const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
+        throwIfSearchCancelled();
         appSearchCooldownUntil = 0;
         if (app.results.length) {
           return { ...app, via: 'app', pageTitle: '', partial: true,
@@ -1406,6 +1422,7 @@ async function searchAtSourcePage(keyword, options = {}) {
         }
         appFallbackError = 'App 搜索没有返回结果';
       } catch (appError) {
+        throwIfSearchCancelled(appError);
         appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
         appFallbackError = appError?.message || 'App 搜索不可用';
         console.warn('[Search] 官网失败后的 App 搜索也未完成:', appFallbackError);

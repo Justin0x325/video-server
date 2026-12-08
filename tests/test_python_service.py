@@ -1,14 +1,15 @@
 import json
+import sys
 import unittest
 from argparse import Namespace
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import create_connection
+from socket import create_connection, socket, socketpair
 from threading import Event, Thread
 from unittest.mock import patch
 
-from python_service import Worker, create_server
+from python_service import Worker, create_server, wait_for_lookup
 from scripts import test_api
 
 
@@ -59,6 +60,20 @@ class FakeWorker(BaseHTTPRequestHandler):
 
 
 class ServiceTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "高编号文件描述符测试需要 Linux")
+    def test_lookup_accepts_a_worker_socket_above_select_limit(self):
+        from fcntl import F_DUPFD, fcntl
+        from resource import RLIMIT_NOFILE, getrlimit
+
+        if 0 <= getrlimit(RLIMIT_NOFILE)[0] <= 1024:
+            self.skipTest("当前进程不能打开高编号文件描述符")
+        reader, writer = socketpair()
+        with reader, writer:
+            with socket(fileno=fcntl(reader.fileno(), F_DUPFD, 1024)) as worker:
+                writer.sendall(b"fixture")
+                wait_for_lookup(worker, None)
+                self.assertEqual(worker.recv(7), b"fixture")
+
     def test_lookup_disconnect_closes_the_pending_worker_socket(self):
         arrived, left = Event(), Event()
 
