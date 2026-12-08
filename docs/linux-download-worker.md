@@ -2,6 +2,8 @@
 
 Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责取源、下载、校验和写入 SQLite，调用方通过任务 ID 查询进度和获取成品。
 
+红果单集默认依次尝试 OpenHongGuo、App 接口和官网公开片源。旧 `playback_source_order` 中的桌面 `sdk` 项会在加载时自动跳过，并保留其他路线的相对顺序。
+
 ## 一键启动
 
 服务器没有 Git 时，可以直接下载源码包。

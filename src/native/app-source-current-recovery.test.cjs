@@ -26,7 +26,6 @@ function fixture(tabAnswer, v5Answer = '') {
         async getPlaybackDevice() { if (!cached) registrations.push(identity); cached = true; return identity; },
         resetPlaybackDevice() { resets++; cached = false; },
       };
-      if (name === './sdk-playback') return { resolveSdkPlayback: async () => null };
       if (name === 'axios') return async config => {
         calls.push(config);
         const url = new URL(config.url);
@@ -66,7 +65,7 @@ test('empty V5 responses recover through the current episode video_tab with the 
 test('empty current routes keep the failure bounded and never accept the preview page', async () => {
   const f = fixture({ status: 200, headers: {}, data: '' });
   await assert.rejects(f.fetch(), { code: 'EMPTY_RESPONSE' });
-  assert.equal(f.calls.length, 15);
+  assert.equal(f.calls.length, 14);
   assert.equal(f.registrations(), 1);
   assert.ok(f.calls.some(call => new URL(call.url).pathname === '/novel/player/video_model/v1/'));
   assert.ok(f.calls.some(call => new URL(call.url).pathname === '/reading/bookapi/video_tab/multi_video_model/v1/'));
@@ -84,7 +83,7 @@ test('an empty route is reprobed with the same identity instead of registering a
   assert.equal((await f.fetch()).url, media);
   assert.equal(f.registrations(), 1);
   assert.equal(f.resets(), 0);
-  assert.equal(f.calls.length, 5);
+  assert.equal(f.calls.length, 4);
 });
 
 test('business code 110001 rotates the anonymous identity and retries', async () => {

@@ -6,9 +6,9 @@ const vm = require('node:vm');
 const { gunzipSync } = require('node:zlib');
 const { deferred, turn } = require('./hongguo-cancellation-fixture.cjs');
 
-function fixture(reply, registrationError, sdkReply) {
+function fixture(reply, registrationError) {
     let now = 1800000000000;
-    const calls = [], registrations = [], sdkCalls = [], timers = [], module = { exports: {} };
+    const calls = [], registrations = [], timers = [], module = { exports: {} };
     function later(fn, ms) { const timer = { fn, at: now + ms, cleared: false }; timers.push(timer); return timer; }
     const clear = timer => { if (timer) timer.cleared = true; };
     vm.runInNewContext(fs.readFileSync(require.resolve('./app-source'), 'utf8'), {
@@ -31,16 +31,10 @@ function fixture(reply, registrationError, sdkReply) {
                 calls.push({ ...config, at: now });
                 return reply ? reply(config, calls.length) : success(config);
             };
-            if (name === './sdk-playback') return {
-                resolveSdkPlayback: (vid, options) => {
-                    sdkCalls.push({ vid, at: now });
-                    return sdkReply ? sdkReply(vid, options) : null;
-                },
-            };
             return require(name.startsWith('.') ? path.join(__dirname, name) : name);
         },
     });
-    return { calls, registrations, sdkCalls, fetch: (vid = '11', options) => module.exports.fetchAppPlayUrl(vid, options),
+    return { calls, registrations, fetch: (vid = '11', options) => module.exports.fetchAppPlayUrl(vid, options),
         async advance(ms) {
             now += ms;
             for (let idle = 0, rounds = 0; rounds < 50; rounds++) {
@@ -68,165 +62,19 @@ function success(config) {
     return { status: 200, headers: {}, data: JSON.stringify({ code: 0, data: { [vid]: entry, '12': entry } }) };
 }
 
-function sdkSuccess(name) {
-    return {
-        model: {
-            video_id: `sdk-${name}`, video_duration: 60,
-            video_list: { hd: { codec_type: 'h264', vwidth: 1080, vheight: 1920,
-                main_url: `https://qznovelvod.com/${name}.mp4`, encrypt_info: { encrypt: false } } },
-        },
-        userAgent: 'sdk-fixture',
-    };
-}
-
-test('Parallel SDK-first downloads resolve without consuming playback pacing', async () => {
-    const held = [deferred(), deferred()], vids = [];
-    const f = fixture(undefined, undefined, vid => {
-        vids.push(vid);
-        return held[vids.length - 1].promise;
-    });
-    const first = f.fetch('11', { preferSdk: true, parallelSdk: true });
-    const second = f.fetch('12', { preferSdk: true, parallelSdk: true });
-    await turn();
-    assert.deepEqual(vids, ['11', '12']);
-    assert.equal(f.calls.length, 0, 'SDK-first downloads must skip empty official routes');
-    assert.equal(f.registrations.length, 0, 'SDK-first downloads must not spend the anonymous App identity');
-    held[0].resolve(sdkSuccess('first'));
-    held[1].resolve(sdkSuccess('second'));
-    assert.deepEqual([(await first).url, (await first).sourceProvider], ['https://qznovelvod.com/first.mp4', 'sdk']);
-    assert.deepEqual([(await second).url, (await second).sourceProvider], ['https://qznovelvod.com/second.mp4', 'sdk']);
-});
-
-test('Online SDK-first playback waits for a FIFO slot and one-second pacing', async () => {
-    const held = [deferred(), deferred()], vids = [];
-    const f = fixture(undefined, undefined, vid => {
-        vids.push(vid);
-        return held[vids.length - 1].promise;
-    });
-    const first = f.fetch('11', { preferSdk: true });
-    const second = f.fetch('12', { preferSdk: true });
-    await turn();
-    assert.deepEqual(f.sdkCalls.map(call => call.vid), ['11']);
-    assert.equal(f.calls.length, 0, 'online SDK-first must not run in parallel');
-    held[0].resolve(sdkSuccess('first'));
-    assert.equal((await first).url, 'https://qznovelvod.com/first.mp4');
-    await f.advance(999); await turn();
-    assert.deepEqual(f.sdkCalls.map(call => call.vid), ['11']);
-    await f.advance(1); await turn();
-    assert.deepEqual(f.sdkCalls.map(call => call.vid), ['11', '12']);
-    assert.equal(f.sdkCalls[1].at - f.sdkCalls[0].at, 1000);
-    held[1].resolve(sdkSuccess('second'));
-    assert.equal((await second).url, 'https://qznovelvod.com/second.mp4');
-});
-
 test('content type 1001 is sent and parsed through the 1001 model bucket', async () => {
     let payload;
     const f = fixture(config => {
         if (config.method === 'GET') return { status: 200, headers: {}, data: '' };
         payload = gunzipSync(config.data).toString('utf8');
-        const model = sdkSuccess('creator').model;
+        const model = JSON.parse(success(config).data).data['11'].video_model;
         return { status: 200, headers: {}, data: JSON.stringify({ code: 0, data: { 1001: { 11: { video_model: model } } } }) };
     });
     const pending = f.fetch('11', { contentType: '1001' });
     await turn(); await f.advance(250);
     const result = await pending;
-    assert.equal(result.url, 'https://qznovelvod.com/creator.mp4');
-    assert.match(payload, /"mixed_video_id_map":\{"1001":\["11"\]\}/);
-});
-
-test('V8 official route is attempted before SDK fallback for downloads', async () => {
-    const f = fixture(() => ({ status: 200, headers: {}, data: '{"code":12345}' }), undefined,
-        async () => sdkSuccess('recovered'));
-    const result = await f.fetch('11');
-    assert.equal(result.url, 'https://qznovelvod.com/recovered.mp4');
-    assert.equal(result.source, 'app');
-    assert.equal(result.sourceProvider, 'sdk');
-    assert.equal(f.calls.length, 1);
-    assert.deepEqual(f.sdkCalls.map(call => call.vid), ['11']);
-});
-
-test('App-only provider never falls through to SDK, and SDK-only never probes V8', async () => {
-    const appOnly = fixture(() => ({ status: 200, headers: {}, data: '{"code":12345}' }), undefined,
-        async () => sdkSuccess('unexpected'));
-    await assert.rejects(appOnly.fetch('11', { allowSdk: false }), { code: 'BUSINESS_REJECTED' });
-    assert.equal(appOnly.sdkCalls.length, 0);
-
-    const sdkOnly = fixture(undefined, undefined, async () => sdkSuccess('sdk-only'));
-    const result = await sdkOnly.fetch('11', { allowV8: false, allowSdk: true });
-    assert.equal(result.sourceProvider, 'sdk');
-    assert.equal(sdkOnly.calls.length, 0);
-    assert.equal(sdkOnly.registrations.length, 0);
-});
-
-test('an empty preferred V8 route opens the circuit and moves directly to SDK', async () => {
-    const empty = { status: 200, headers: {}, data: '' };
-    const f = fixture(() => empty, undefined, async () => sdkSuccess('circuit'));
-    const result = await f.fetch('11');
-    assert.equal(result.url, 'https://qznovelvod.com/circuit.mp4');
-    assert.equal(result.sourceProvider, 'sdk');
-    assert.equal(f.calls.length, 1, 'only the preferred V8 route is probed');
-    assert.equal(f.registrations.length, 1, 'an empty V8 family must not rotate identity');
-    assert.deepEqual(f.sdkCalls.map(call => call.vid), ['11']);
-});
-
-test('queued consumers share the V8 failure probe and enter SDK in parallel', async () => {
-    const empty = { status: 200, headers: {}, data: '' };
-    const held = [deferred(), deferred()], vids = [];
-    const f = fixture(() => empty, undefined, vid => {
-        vids.push(vid);
-        return held[vids.length - 1].promise;
-    });
-    const first = f.fetch('11');
-    const second = f.fetch('12');
-    for (let i = 0; i < 5; i++) await turn();
-    assert.deepEqual(vids, ['11', '12'], 'both consumers must skip the full V8 route set');
-    assert.equal(f.calls.length, 1, 'concurrent consumers share one V8 probe');
-    assert.equal(f.registrations.length, 1);
-    held[0].resolve(sdkSuccess('first'));
-    held[1].resolve(sdkSuccess('second'));
-    assert.equal((await first).sourceProvider, 'sdk');
-    assert.equal((await second).sourceProvider, 'sdk');
-});
-
-test('V8 circuit expires after sixty seconds and probes the preferred route again', async () => {
-    const empty = { status: 200, headers: {}, data: '' };
-    const f = fixture(() => empty, undefined, async () => sdkSuccess('circuit'));
-    await f.fetch('11');
-    assert.equal(f.calls.length, 1);
-    await f.advance(59999);
-    await f.fetch('12');
-    assert.equal(f.calls.length, 1, 'the circuit must remain closed-for-V8 before expiry');
-    await f.advance(1);
-    await f.fetch('13');
-    assert.equal(f.calls.length, 2, 'the preferred V8 route is probed after expiry');
-});
-
-test('SDK unavailable under preferSdk still falls back to the official route', async () => {
-    const f = fixture(undefined, undefined, async (_vid, options) => {
-        options.onError({ code: 'SDK_UNAVAILABLE', message: '当前平台未启用后续集 SDK' });
-        return null;
-    });
-    const result = await f.fetch('11', { preferSdk: true });
     assert.equal(result.url, 'https://qznovelvod.com/fixture.mp4');
-    assert.equal(result.source, 'app');
-    assert.equal(result.sourceProvider, 'official');
-    assert.equal(result.sdkFailure.code, 'SDK_UNAVAILABLE');
-    assert.equal(f.calls.length, 1);
-    assert.equal(f.registrations.length, 1);
-});
-
-test('SDK failure detail remains attached when App playback also fails', async () => {
-    const f = fixture(() => ({ status: 200, headers: {}, data: '{"code":12345}' }), undefined,
-        async (_vid, options) => {
-            options.onError({ code: 'SDK_UNAVAILABLE', message: '当前平台未启用后续集 SDK' });
-            return null;
-        });
-    await assert.rejects(f.fetch('11'), error => {
-        assert.equal(error.code, 'BUSINESS_REJECTED');
-        assert.equal(error.sdkFailure.code, 'SDK_UNAVAILABLE');
-        assert.match(error.sdkFailure.message, /当前平台/);
-        return true;
-    });
+    assert.match(payload, /"mixed_video_id_map":\{"1001":\["11"\]\}/);
 });
 
 test('concurrent playback and prefetch register and request serially with a one-second gap', async () => {
@@ -263,7 +111,7 @@ test('cancelling the source cooldown does not send a request or extend the next 
     assert.equal(f.calls[1].at - f.calls[0].at, 1000);
 });
 
-test('empty current routes stop after one probe plus one bounded fallback pass', async () => {
+test('empty current routes make one bounded pass', async () => {
     const f = fixture(() => ({ status: 200, headers: {}, data: '' }));
     const result = f.fetch().then(value => ({ value }), error => ({ error }));
     await turn();
@@ -271,10 +119,9 @@ test('empty current routes stop after one probe plus one bounded fallback pass',
     const settled = await Promise.race([result, new Promise(resolve => setTimeout(() => resolve({ timeout: true }), 100))]);
     assert.equal(settled.timeout, undefined, JSON.stringify({ calls: f.calls.length, liveTimers: f.liveTimers().length }));
     assert.equal(settled.error.code, 'EMPTY_RESPONSE');
-    assert.equal(f.registrations.length, 2, 'the SDK-unavailable fallback gets no repeated route rounds');
-    assert.equal(f.calls.length, 15);
+    assert.equal(f.registrations.length, 1);
+    assert.equal(f.calls.length, 14);
     assert.deepEqual(f.calls.map(config => new URL(config.url).pathname), [
-        '/novel/player/multi_video_model/preload/v1',
         '/novel/player/multi_video_model/preload/v1',
         '/novel/player/multi_video_model/preload/v1',
         '/reading/bookapi/video_tab/multi_video_model/v1/',

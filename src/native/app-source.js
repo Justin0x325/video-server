@@ -10,7 +10,6 @@ const crypto = require('node:crypto');
 const { gzipSync } = require('node:zlib');
 const { setTimeout: delay } = require('node:timers/promises');
 const playbackDevice = require('./playback-device');
-const sdkPlayback = require('./sdk-playback');
 const sourcePolicy = require('./source-policy');
 const { signPlayer } = require('./playback-signature');
 const { signPlaybackV5 } = require('./playback-v5');
@@ -27,9 +26,6 @@ let playbackEmptyRounds = 0;
 let playbackIdentityResetAt = 0;
 let preferredPlaybackRoute = '';
 let preferredPlaybackPolicyRevision = 0;
-let playbackV8CooldownUntil = 0;
-let playbackV8Probe = null;
-const V8_EMPTY_COOLDOWN_MS = 60 * 1000;
 const VIDEO_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/';
 const VIDEO_DETAIL_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
 const VIDEO_TAB_API = 'https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/';
@@ -53,36 +49,6 @@ const DEVICE = {
 const PLAYBACK_DEVICE = { ...DEVICE, version_code: '74332', version_name: '7.4.3.32',
     manifest_version_code: '74332', update_version_code: '74332', pv_player: '74332' };
 const PLAYBACK_UA = VIDEO_UA.replace(DEVICE.version_code, PLAYBACK_DEVICE.version_code);
-
-function beginPlaybackV8Probe() {
-    if (Date.now() < playbackV8CooldownUntil) return { skip: true };
-    if (playbackV8Probe) return { waiting: playbackV8Probe };
-    let resolve;
-    const promise = new Promise(done => { resolve = done; });
-    playbackV8Probe = promise;
-    return {
-        leader: true,
-        settle(state) {
-            if (playbackV8Probe === promise) playbackV8Probe = null;
-            resolve(state);
-        },
-    };
-}
-
-function waitForPlaybackV8Probe(promise, signal) {
-    if (!signal) return promise;
-    throwIfAborted(signal);
-    return new Promise((resolve, reject) => {
-        const abort = () => {
-            cleanup();
-            reject(abortError(signal));
-        };
-        const cleanup = () => signal.removeEventListener('abort', abort);
-        signal.addEventListener('abort', abort, { once: true });
-        promise.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
-        if (signal.aborted) abort();
-    });
-}
 
 function str(value, fallback = '') { return String(value == null ? fallback : value).trim(); }
 function cleanUrl(value) { return str(value).replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&'); }
@@ -532,41 +498,7 @@ async function fetchAppPlayUrl(vid, options = {}) {
     vid = String(vid || '');
     if (!/^\d{1,30}$/.test(vid)) throw new Error('分集编号无效');
     options = { ...options, contentType: ['1001', '1004'].includes(String(options.contentType)) ? String(options.contentType) : '1004' };
-    const allowV8 = options.allowV8 !== false;
-    const allowSdk = options.allowSdk !== false;
-    let sdkFailure = null;
-    const trySdk = async () => allowSdk
-      ? resolveSdkAppPlayUrl(vid, options, error => { sdkFailure = error; })
-      : null;
-    if (!allowV8) {
-        const preferred = await trySdk();
-        if (preferred) return preferred;
-        throw sdkFailure || Object.assign(new Error('SDK 取源不可用'), { code: 'SDK_UNAVAILABLE' });
-    }
-    const parallelSdk = allowSdk && options.preferSdk && options.parallelSdk === true;
-    if (parallelSdk) {
-        const preferred = await trySdk();
-        if (preferred) return preferred;
-    }
     const previousRejection = playbackRejection;
-    // When SDK is orchestrated outside app-source (allowSdk=false), skip V8-to-SDK circuit-break probing
-    // and run the dynamic route list directly in one pass without double-probing route #1.
-    const v8Probe = (options.preferSdk || !allowSdk) ? null : beginPlaybackV8Probe();
-    let v8ProbeSettled = false;
-    const settleV8Probe = state => {
-        if (v8ProbeSettled || !v8Probe?.settle) return;
-        v8ProbeSettled = true;
-        v8Probe.settle(state);
-    };
-    let skipV8 = v8Probe?.skip === true;
-    if (v8Probe?.waiting) {
-        skipV8 = await waitForPlaybackV8Probe(v8Probe.waiting, options.signal) === 'skip';
-    }
-    if (skipV8) {
-        const preferred = await trySdk();
-        if (preferred) return preferred;
-    }
-    const v8Options = allowSdk ? options : { ...options, v8Fallback: true };
     // Playback, prefetch and downloads share one paced turn, including registration.
     const pending = playbackQueue.then(async () => {
         throwIfAborted(options.signal);
@@ -579,28 +511,12 @@ async function fetchAppPlayUrl(vid, options = {}) {
         throwIfAborted(options.signal);
         let identityRotated = false;
         try {
-            // Downloads may run SDK-first in parallel; online playback takes a paced queue slot first.
-            if (options.preferSdk && !parallelSdk) {
-                const preferred = await trySdk();
-                if (preferred) return preferred;
-            }
             for (;;) {
-                try {
-                    const result = await fetchAppPlayUrlFresh(vid, v8Options);
-                    if (sdkFailure) result.sdkFailure = sdkFailure;
-                    return result;
-                }
+                try { return await fetchAppPlayUrlFresh(vid, options); }
                 catch (error) {
                     throwIfAborted(options.signal);
-                    const empty = error.code === 'EMPTY_RESPONSE';
                     const rejected = error.code === 'BUSINESS_REJECTED' && Number(error.businessCode) === 110001;
-                    if (error.v8CircuitBreak) {
-                        settleV8Probe('skip');
-                        throw error;
-                    }
-                    if (empty && !allowSdk) throw error;
-                    if (identityRotated || (!empty && !rejected)) throw error;
-                    if (empty && Date.now() - playbackIdentityResetAt < 30000) throw error;
+                    if (identityRotated || !rejected) throw error;
                     playbackDevice.resetPlaybackDevice?.();
                     playbackIdentityResetAt = Date.now();
                     playbackEmptyRounds = 0;
@@ -622,18 +538,6 @@ async function fetchAppPlayUrl(vid, options = {}) {
                     playbackEmptyRounds = 0;
                 }
             }
-            if (!options.preferSdk && allowSdk) {
-                const preferred = await trySdk();
-                if (preferred) return preferred;
-            }
-            const sdkCannotRun = !sdkFailure
-                || ['SDK_UNAVAILABLE', 'SDK_INIT_FAILED', 'SDK_SPAWN_FAILED'].includes(sdkFailure.code);
-            if (error.v8CircuitBreak && !options.v8Fallback && sdkCannotRun && allowV8) {
-                const result = await fetchAppPlayUrlFresh(vid, { ...options, v8Fallback: true });
-                if (sdkFailure) result.sdkFailure = sdkFailure;
-                return result;
-            }
-            if (sdkFailure) error.sdkFailure = sdkFailure;
             // An explicit refusal also stops work queued before it was received.
             if ([403, 429].includes(error.status) || error.code === 'BUSINESS_REJECTED' && Number(error.businessCode) !== 110001
                 || (error.code === 'DEVICE_REGISTRATION_FAILED'
@@ -641,7 +545,7 @@ async function fetchAppPlayUrl(vid, options = {}) {
             throw error;
         }
         finally { playbackReadyAt = Math.max(playbackReadyAt, Date.now() + 1000); }
-    }).finally(() => settleV8Probe('ok'));
+    });
     playbackQueue = pending.catch(() => {});
     if (!options.signal) return pending;
     let cancel;
@@ -709,11 +613,6 @@ async function fetchAppPlayUrlFresh(vid, options) {
                     throwIfAborted(signal);
                     lastError = error;
                     if (error.code !== 'EMPTY_RESPONSE') throw error;
-                    if (!options.v8Fallback) {
-                        playbackV8CooldownUntil = Date.now() + V8_EMPTY_COOLDOWN_MS;
-                        error.v8CircuitBreak = true;
-                        throw error;
-                    }
                     if (attempt || deadline - Date.now() < 1000) break;
                     try { await delay(250, undefined, { signal }); }
                     catch (waitError) { throwIfAborted(signal); throw waitError; }
@@ -744,7 +643,6 @@ async function fetchAppPlayUrlFresh(vid, options) {
                 code: 'EMPTY_RESPONSE', status: 200, emptyResponse: true,
             });
         }
-        playbackV8CooldownUntil = 0;
         playbackEmptyRounds = 0;
         const inline = model.video_list && typeof model.video_list === 'object' && Object.keys(model.video_list).length > 0;
         const readFallback = async ({ codec = '', forceCodec = '' } = {}) => {
@@ -815,26 +713,6 @@ async function fetchAppPlayUrlFresh(vid, options) {
     }
 }
 
-async function resolveSdkAppPlayUrl(vid, options, onFailure) {
-    const sdkResult = await sdkPlayback.resolveSdkPlayback(vid, {
-        signal: options.signal, contentType: options.contentType, onError: onFailure,
-        priority: options.sdkPriority === true,
-        batchVids: options.sdkBatchVids,
-        fresh: options.sdkFresh === true,
-    });
-    throwIfAborted(options.signal);
-    if (!sdkResult) return null;
-    try {
-        const parsed = parseAppPlayModel(sdkResult.model, vid, { ...options, sourceProvider: 'sdk' }, false);
-        parsed.userAgent = sdkResult.userAgent;
-        for (const variant of parsed.variants || []) variant.userAgent = sdkResult.userAgent;
-        return parsed;
-    } catch (error) {
-        onFailure?.({ code: error.code || 'SDK_INVALID_RESPONSE', message: error.message });
-        return null;
-    }
-}
-
 function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata = inline, minimumPixels = 0) {
     const requestedQuality = normalizeDownloadQuality(options.quality);
     const allowLowerQuality = options.allowLowerQuality === true && requestedQuality !== 'auto';
@@ -902,7 +780,7 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
                     if (seen.has(identity)) continue;
                     seen.add(identity);
                     variants.push({ url, contentKey, codec: selected.codec === 'bytevc1' ? 'hevc' : selected.codec,
-                        source: 'app', sourceProvider: options.sourceProvider || 'official', vid,
+                        source: 'app', sourceProvider: 'official', vid,
                         userAgent: inline ? PLAYBACK_UA : VIDEO_UA, quality: allowLowerQuality ? (selected.width && selected.height ? `${Math.min(selected.width, selected.height)}p` : '') : requestedQuality === 'auto' ? selected.quality : requestedQuality,
                         ...(requestedQuality === 'auto' ? {} : { width: selected.width, height: selected.height }) });
                     if (selected.codec === 'bytevc2') Object.assign(variants[variants.length - 1], {

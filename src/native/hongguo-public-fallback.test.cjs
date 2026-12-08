@@ -4,6 +4,42 @@ const { loadNative } = require('./hongguo-cancellation-fixture.cjs');
 
 const media = 'https://v3-hgweb.qznovelvod.com/path/video.mp4?token=synthetic';
 
+test('a legacy source order tries OpenHongGuo, App and public Web in order', async () => {
+  for (const [expected, expectedCalls] of [
+    ['openhongguo', ['openhongguo']],
+    ['official', ['openhongguo', 'app']],
+    ['web', ['openhongguo', 'app', 'oldApp', 'web']],
+  ]) {
+    const calls = [];
+    const unavailable = () => { throw Object.assign(new Error('fixture has no model'), { code: 'MISSING_MODEL' }); };
+    const axios = async () => {
+      calls.push('web');
+      return { status: 200, data: { base_resp: { StatusCode: 0 }, main_url: media } };
+    };
+    axios.post = async () => {
+      calls.push('oldApp');
+      return { status: 200, data: Buffer.from('{}') };
+    };
+    const native = loadNative({
+      axios, sourceOrder: ['openhongguo', 'sdk', 'app', 'web'],
+      openhongguoFetch: async () => {
+        calls.push('openhongguo');
+        if (expected === 'openhongguo') return { url: media, sourceProvider: expected };
+        return unavailable();
+      },
+      appFetch: async () => {
+        calls.push('app');
+        if (expected === 'official') return { url: media, sourceProvider: expected };
+        return unavailable();
+      },
+    });
+    const result = await native.fetchPlayUrlSingle('11', '22');
+    assert.equal(result.url, media);
+    assert.equal(result.sourceProvider || result.source, expected);
+    assert.deepEqual(calls, expectedCalls);
+  }
+});
+
 function fixture(payload, status = 200) {
   const calls = [];
   const native = loadNative({ axios: async config => {

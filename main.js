@@ -130,7 +130,7 @@ function getDefaultSettings() {
     download_quality: 'auto',
     download_metadata: false,
     custom_sources: [],
-    playback_source_order: ['openhongguo', 'sdk', 'app', 'web'],
+    playback_source_order: [...playbackSourceOrder.SOURCE_IDS],
     fast_conversion: false,
     // 实验：红果 App 搜索优先；失败/空结果自动回退官网 API。
     search_app_enabled: false,
@@ -845,7 +845,7 @@ async function executeHongguoDownload(task) {
   const preferV8 = numeric;
   try {
     task.status = 'downloading'; task.cancelled = false; task.progress = 0; delete task.retryAt;
-    delete task.qualityNotice; delete task.actualQuality; delete task.sourceProvider; delete task.sdkFailure;
+    delete task.qualityNotice; delete task.actualQuality; delete task.sourceProvider;
     const settings = getCurrentSettings();
     // Old and retried tasks retain their original policy, independent of new defaults.
     const quality = normalizeDownloadQuality(task.downloadQuality);
@@ -949,15 +949,8 @@ async function executeHongguoDownload(task) {
     if (preferV8) {
       task.qualityNotice = '正在获取完整片源';
     }
-    const contentType = String(hongguoInfo?.content_type || '1004');
-    const sdkBatchVids = [String(vid), ...downloadQueue
-      .filter(queued => queued && queued.status === 'pending' && queued.type === 'hongguo'
-        && String(queued.hongguoInfo?.content_type || '1004') === contentType
-        && /^\d{1,30}$/.test(String(queued.hongguoInfo?.vid || '')) && String(queued.hongguoInfo.vid) !== String(vid))
-      .map(queued => String(queued.hongguoInfo.vid))].slice(0, 8);
     await withMediaRecovery(vid, hongguoInfo?.series_id, { playInfo: checkedPlayInfo, quality, allowLowerQuality,
-      content_type: hongguoInfo?.content_type, sdkPriority: false,
-      sdkBatchVids, force: true, cancelToken: source.token,
+      content_type: hongguoInfo?.content_type, force: true, cancelToken: source.token,
       onSourceReady: () => {
         if (numeric) clearHongguoSourceBackoff();
         if (task.qualityNotice === '正在获取完整片源') {
@@ -966,7 +959,6 @@ async function executeHongguoDownload(task) {
       } }, async playInfo => {
       source.token.throwIfRequested();
       task.sourceProvider = playInfo.sourceProvider || playInfo.source || 'app';
-      if (playInfo.sdkFailure) task.sdkFailure = playInfo.sdkFailure;
       const bytevc2Executable = playInfo.codec === 'bytevc2' ? requireBytevc2Executable() : null;
       notifyQuality(Math.min(Number(playInfo.width), Number(playInfo.height)));
       task.progress = 0; task.receivedBytes = 0; task.totalBytes = 0;
@@ -1699,9 +1691,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
           lookup = boundedSignal(controller.signal, 30000);
           info = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
             { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
-              sdkPriority: options.sdkPriority === true,
               content_type: options.content_type,
-              sdkBatchVids: !round ? options.sdkBatchVids : undefined, sdkFresh: round > 0,
               force: options.force || round > 0, signal: lookup.signal }), lookup.signal);
           throwIfAborted(lookup.signal);
         }

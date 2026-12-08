@@ -970,13 +970,10 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
     const skipWeb = (failedWebMedia.get(String(vid)) || 0) > Date.now();
     const allowLowerQuality = options.allowLowerQuality === true && quality !== 'auto';
     const contentType = ['1001', '1004'].includes(String(options.content_type || options.contentType)) ? String(options.content_type || options.contentType) : '1004';
-    const sdkBatchVids = Array.isArray(options.sdkBatchVids) ? options.sdkBatchVids : undefined;
-    const sdkFresh = options.sdkFresh === true;
     const sourceOrder = playbackSourceOrder.getSourceOrder();
     const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}:order-${sourceOrder.join('-')}:proxy-${currentDownloadProxyId() ?? 'default'}`;
     const result = await cachedRequest(cacheKey, 30000, signal => fetchPlayUrlFresh(
       vid, sid, skipWeb, signal, quality, allowLowerQuality, contentType,
-      options.sdkPriority === true, sdkBatchVids, sdkFresh,
     ), options);
     throwIfAborted(options.signal);
     // Last-resort web recovery must not replace App priority during the penalty window.
@@ -992,12 +989,6 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
 }
 
 function sourceFailure(source, error) {
-  const failure = classifySourceFailure(source, error);
-  if (!error?.sdkFailure || failure.code === 'ERR_CANCELED') return failure;
-  return { ...failure, sdkFailure: true, message: `${failure.message}；${error.sdkFailure.message}` };
-}
-
-function classifySourceFailure(source, error) {
   const message = String(error?.message || '');
   const code = String(error?.code || '');
   if (code === 'ERR_CANCELED') return { source, code, message: '已取消 App 片源请求' };
@@ -1043,13 +1034,10 @@ function classifySourceFailure(source, error) {
 }
 
 function unavailableSources(sources, quality = 'auto') {
-  const names = { web: '网页', app: 'App', sdk: 'SDK', openhongguo: 'openhongguo', api: '旧接口' };
+  const names = { web: '网页', app: 'App', openhongguo: 'openhongguo', api: '旧接口' };
   const publicLimited = sources.some(item => item.code === 'PUBLIC_ACCESS_LIMITED');
-  const sdkFailure = sources.find(item => item.sdkFailure);
-  const message = sdkFailure
-    ? `本集取源失败${quality === 'auto' ? '' : `（所选清晰度 ${quality}，未降级）`}：${sdkFailure.message}${publicLimited ? '；官网公开片源也不提供本集' : ''}。请稍后重试或在官方 App 确认可播情况。`
-    : publicLimited
-      ? `官网公开片源不提供本集，当前 App 取源也未返回完整地址。请稍后重试；若该集只对官方 App 开放，请在官方 App 观看。`
+  const message = publicLimited
+    ? '官网公开片源不提供本集，当前 App 取源也未返回完整地址。请稍后重试；若该集只对官方 App 开放，请在官方 App 观看。'
     : `本集取源失败${quality === 'auto' ? '' : `（所选清晰度 ${quality}，未降级）`}：${sources.map(item => `${names[item.source]}：${item.message}`).join('；')}。请重试或在官方 App 确认可播情况。`;
   const error = new Error(message);
   error.code = 'SOURCE_UNAVAILABLE';
@@ -1058,7 +1046,7 @@ function unavailableSources(sources, quality = 'auto') {
 }
 
 async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'auto', allowLowerQuality = false,
-  contentType = '1004', sdkPriority = false, sdkBatchVids = undefined, sdkFresh = false) {
+  contentType = '1004') {
   throwIfAborted(signal);
   const sources = [];
   const requestedOrder = playbackSourceOrder.getSourceOrder();
@@ -1072,8 +1060,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   const fetchApp = async (attemptSignal) => {
     try {
       return await require('./app-source').fetchAppPlayUrl(String(vid), {
-        quality, allowLowerQuality, allowV8: true, allowSdk: false,
-        sdkPriority, contentType, signal: attemptSignal,
+        quality, allowLowerQuality, contentType, signal: attemptSignal,
       });
     } catch (error) {
       throwIfAborted(signal);
@@ -1102,8 +1089,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   };
 
   // Per-provider timeout budgets prevent stalled early providers from exhausting the 30s outer deadline.
-  // SDK retains 20s to accommodate Windows PyInstaller/Unicorn cold-start on first episode.
-  const providerBudgets = { openhongguo: 9000, sdk: 20000, app: 12000, web: 8000 };
+  const providerBudgets = { openhongguo: 9000, app: 12000, web: 8000 };
 
   for (const provider of order) {
     throwIfAborted(signal);
@@ -1113,20 +1099,6 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
       if (provider === 'app') {
         const result = await fetchApp(attemptSignal);
         if (result?.url) return result;
-      } else if (provider === 'sdk') {
-        try {
-          const result = await require('./app-source').fetchAppPlayUrl(String(vid), {
-            quality, allowLowerQuality, allowV8: false, allowSdk: true,
-            preferSdk: true, parallelSdk: true, sdkPriority: sdkPriority === true,
-            contentType, sdkBatchVids, sdkFresh, signal: attemptSignal,
-          });
-          throwIfAborted(signal);
-          return result;
-        } catch (error) {
-          throwIfAborted(signal);
-          if (error.code === 'ERR_CANCELED' && !attemptSignal.aborted) throw error;
-          sources.push(sourceFailure('sdk', attemptSignal.aborted ? abortError(attemptSignal) : error));
-        }
       } else if (provider === 'web') {
         if (quality !== 'auto' && !allowLowerQuality) {
           sources.push({ source: 'web', code: 'QUALITY_UNAVAILABLE', message: `未选择允许降级到官网公开片源（${quality}）` });
