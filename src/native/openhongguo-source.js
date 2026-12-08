@@ -3,8 +3,9 @@
 
 const os = require('node:os');
 const path = require('node:path');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const axios = require('axios');
-const { throwIfAborted, withAbort } = require('./request-signal');
+const { throwIfAborted, withAbort, pauseRequestClock } = require('./request-signal');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { isPublicMediaUrl } = require('./web-media-guard');
 
@@ -59,7 +60,27 @@ function createLazyClient({
   };
 }
 
-const defaultClient = createLazyClient();
+let sdkQueue = Promise.resolve();
+let sdkCall;
+const defaultClient = createLazyClient({ createTransport() {
+  const transport = axiosTransport();
+  // Go WASM callbacks may run from another caller's async resource.
+  return request => sdkCall.run(transport, { ...request, signal: sdkCall.signal });
+} });
+
+function runSdkCall(operation, signal) {
+  const run = AsyncLocalStorage.snapshot();
+  const resume = pauseRequestClock();
+  const pending = sdkQueue.then(async () => {
+    resume();
+    throwIfAborted(signal);
+    sdkCall = { run, signal };
+    try { return await operation(); }
+    finally { sdkCall = undefined; }
+  });
+  sdkQueue = pending.catch(() => {});
+  return withAbort(pending, signal);
+}
 
 function axiosTransport({ request = axios, timeout = 15000 } = {}) {
   return async req => {
@@ -70,6 +91,7 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
     requestHeaders['Accept-Encoding'] = 'gzip';
     const response = await request({
       method: req.method || 'GET',
+      hgRoute: 'openhongguo',
       url: req.url,
       headers: requestHeaders,
       ...(req.body?.length ? { data: Buffer.from(req.body) } : {}),
@@ -191,15 +213,17 @@ function createOpenhongguoSource({
   now = Date.now,
   anonymousLimitCooldownMs = ANONYMOUS_LIMIT_COOLDOWN_MS,
 } = {}) {
+  const invoke = getClient === defaultClient ? runSdkCall
+    : (operation, signal) => withAbort(operation(), signal);
   let anonymousLimitedUntil = 0;
   let resettingDevice = null;
   const noteFailure = error => {
     if (error?.code === 'ANONYMOUS_LIMITED') anonymousLimitedUntil = now() + anonymousLimitCooldownMs;
     return error;
   };
-  const resetDeviceOnce = client => {
+  const resetDeviceOnce = (client, signal) => {
     if (!resettingDevice) {
-      resettingDevice = Promise.resolve().then(() => client.resetDevice()).finally(() => {
+      resettingDevice = invoke(() => client.resetDevice(), signal).finally(() => {
         resettingDevice = null;
       });
     }
@@ -216,15 +240,15 @@ function createOpenhongguoSource({
     const client = await withAbort(getClient(), options.signal);
     let result;
     try {
-      result = await withAbort(client.resolvePlayback(String(vid)), options.signal);
+      result = await invoke(() => client.resolvePlayback(String(vid)), options.signal);
     } catch (error) {
       throwIfAborted(options.signal);
       noteFailure(error);
       if (error?.code === 'DEVICE_REJECTED' && typeof client.resetDevice === 'function') {
-        await withAbort(resetDeviceOnce(client), options.signal).catch(() => {});
+        await withAbort(resetDeviceOnce(client, options.signal), options.signal).catch(() => {});
         throwIfAborted(options.signal);
         try {
-          result = await withAbort(client.resolvePlayback(String(vid)), options.signal);
+          result = await invoke(() => client.resolvePlayback(String(vid)), options.signal);
         } catch (retryError) {
           throw noteFailure(retryError);
         }
@@ -251,13 +275,13 @@ function createOpenhongguoSource({
     const client = await withAbort(getClient(), options.signal);
     let details;
     try {
-      details = await withAbort(client.getSeriesBatch([sid]), options.signal);
+      details = await invoke(() => client.getSeriesBatch([sid]), options.signal);
     } catch (error) {
       throwIfAborted(options.signal);
       if (error?.code === 'DEVICE_REJECTED' && typeof client.resetDevice === 'function') {
-        await withAbort(resetDeviceOnce(client), options.signal).catch(() => {});
+        await withAbort(resetDeviceOnce(client, options.signal), options.signal).catch(() => {});
         throwIfAborted(options.signal);
-        details = await withAbort(client.getSeriesBatch([sid]), options.signal);
+        details = await invoke(() => client.getSeriesBatch([sid]), options.signal);
       } else {
         throw error;
       }

@@ -6,6 +6,7 @@
  * 比在隐藏窗口里嗅探 DOM 更快，也不会因为一次页面加载失败就等到超时。
  * 接口未公开，字段或可用性可能变化：调用方应保留页面嗅探作为兜底。
  */
+const { requestTime } = require('./request-signal');
 const axios = require('axios');
 
 const SITE_ORIGIN = 'https://hongguoduanju.com';
@@ -202,7 +203,7 @@ async function searchHongguo(keyword, options = {}) {
   const timeout = Math.max(1000, Number(options.timeout) || DEFAULT_TIMEOUT_MS);
   const retries = Math.max(0, Math.min(3, options.retries ?? DEFAULT_RETRIES));
   const deadline = Math.max(0, Number(options.deadline) || 0);
-  const remaining = () => deadline > 0 ? deadline - Date.now() : Infinity;
+  const remaining = () => deadline > 0 ? deadline - requestTime() : Infinity;
   const useCache = options.cache !== false;
   const key = `${kw}\u0000${page}`;
   const cached = useCache ? cache.get(key) : null;

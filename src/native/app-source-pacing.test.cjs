@@ -15,6 +15,7 @@ function fixture(reply, registrationError) {
         module, Buffer, URL, AbortSignal, setTimeout: later, clearTimeout: clear,
         Date: class extends Date { static now() { return now; } },
         require(name) {
+            if (name === './request-signal') return { ...require('./request-signal'), requestTime: () => now };
             if (name === './playback-device') return { registerPlaybackDevice: async () => {
                 registrations.push(now);
                 const error = typeof registrationError === 'function' ? registrationError(registrations.length)

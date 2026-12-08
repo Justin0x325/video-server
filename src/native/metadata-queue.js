@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { RATE_LIMITED, MAX_TIMER_MS } = require('./hongguo-request-scheduler');
 const RETRY_DELAYS = [30_000, 120_000, 300_000];
 
 function createMetadataQueue({ signal, run, save, report, now = Date.now, retryDelays = RETRY_DELAYS }) {
@@ -19,6 +20,11 @@ function createMetadataQueue({ signal, run, save, report, now = Date.now, retryD
     if (!current(entry)) return;
     if (!failure) {
       save(task, { status: 'completed' });
+      return;
+    }
+    if (failure.code === RATE_LIMITED) {
+      save(task, { ...task.metadata, status: 'retry', error: failure.message, retryAt: failure.retryAt });
+      pending.set(entry.file, entry);
       return;
     }
     const attempts = (task.metadata?.attempts || 0) + 1;
@@ -48,7 +54,7 @@ function createMetadataQueue({ signal, run, save, report, now = Date.now, retryD
       if (running.size >= 2) return;
     }
     if (earliest < Infinity) {
-      timer = setTimeout(pump, Math.max(0, earliest - now()));
+      timer = setTimeout(pump, Math.min(MAX_TIMER_MS, Math.max(0, earliest - now())));
       timer.unref?.();
     }
   }

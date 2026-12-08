@@ -1,5 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Request-local cancellation: never abort a caller's or another consumer's signal.
+const { AsyncLocalStorage } = require('node:async_hooks');
+const contexts = new AsyncLocalStorage();
+
+function withRequestContext(fields, operation) {
+    return contexts.run({ ...fields, waited: 0, waiting: 0, pausedAt: 0, timers: new Set() }, operation);
+}
+
+function requestContext() { return contexts.getStore(); }
+
+function clockTime(context) {
+    return context ? (context.waiting ? context.pausedAt : Date.now()) - context.waited : Date.now();
+}
+
+function requestTime() { return clockTime(requestContext()); }
+
+function pauseRequestClock() {
+    const context = requestContext();
+    if (!context) return () => {};
+    if (context.waiting++ === 0) {
+        context.pausedAt = Date.now();
+        for (const timer of context.timers) timer.pause();
+    }
+    return () => {
+        if (--context.waiting === 0) {
+            context.waited += Date.now() - context.pausedAt;
+            for (const timer of context.timers) timer.resume();
+        }
+    };
+}
+
+function requestTimeout(callback, timeout) {
+    const context = requestContext();
+    const at = clockTime(context) + timeout;
+    let timer;
+    const entry = {
+        pause() { clearTimeout(timer); },
+        resume() {
+            timer = setTimeout(() => {
+                context?.timers.delete(entry);
+                callback();
+            }, Math.max(0, at - clockTime(context)));
+            timer.unref?.();
+        },
+    };
+    context?.timers.add(entry);
+    if (!context?.waiting) entry.resume();
+    return () => { context?.timers.delete(entry); entry.pause(); };
+}
+
+function requestTimeoutSignal(timeout) {
+    return boundedSignal(undefined, timeout).signal;
+}
+
 function abortError(signal) {
     const timeout = signal?.reason?.name === 'TimeoutError';
     return Object.assign(new Error(timeout ? 'App 片源请求超时' : '已取消 App 片源请求'), {
@@ -19,11 +72,10 @@ function boundedSignal(parent, timeout) {
     if (parent?.aborted) abort();
     else {
         parent?.addEventListener('abort', abort, { once: true });
-        timer = setTimeout(() => controller.abort(timeoutReason()), timeout);
-        timer.unref?.();
+        timer = requestTimeout(() => controller.abort(timeoutReason()), timeout);
     }
     return { signal: controller.signal, dispose() {
-        clearTimeout(timer);
+        timer?.();
         parent?.removeEventListener('abort', abort);
     } };
 }
@@ -58,4 +110,5 @@ function createAbortController() {
     return new AbortController();
 }
 
-module.exports = { abortError, throwIfAborted, boundedSignal, networkFailure, withAbort, createAbortController };
+module.exports = { abortError, throwIfAborted, boundedSignal, networkFailure, withAbort, createAbortController,
+    withRequestContext, requestContext, requestTime, pauseRequestClock, requestTimeout, requestTimeoutSignal };

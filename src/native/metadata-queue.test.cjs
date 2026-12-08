@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const { createMetadataQueue } = require('./metadata-queue');
+const { RATE_LIMITED } = require('./hongguo-request-scheduler');
 
 async function until(predicate) {
   for (let index = 0; index < 100; index++) {
@@ -28,6 +29,21 @@ test('metadata retries persist and completed tasks wait for an explicit audit', 
   await until(() => task.metadata.status === 'completed');
   assert.deepEqual(statuses, ['retry', 'completed', 'pending', 'completed']);
   controller.abort();
+});
+
+test('metadata waits for the upstream cooldown without incrementing attempts', async t => {
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const task = { status: 'completed', savePath: '/output/limited.mp4', metadata: { status: 'pending', attempts: 2 } };
+  const retryAt = Date.now() + 60_000;
+  const queue = createMetadataQueue({ signal: controller.signal,
+    async run() { throw Object.assign(new Error('upstream limited'), { code: RATE_LIMITED, retryAt }); },
+    save(item, metadata) { item.metadata = metadata; }, report() {},
+  });
+  queue.enqueue(task);
+  await until(() => task.metadata.status === 'retry');
+  assert.equal(task.metadata.attempts, 2);
+  assert.equal(task.metadata.retryAt, retryAt);
 });
 
 test('shutdown leaves the checkpoint intact and an old result cannot finish a new video', async () => {

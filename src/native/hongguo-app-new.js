@@ -1,5 +1,6 @@
 // App「近期上新」目录补搜：官网搜索索引与 App 不同步时，用 App 分类接口
 // （线上时间倒序）补齐当天刚上线、官网搜索还查不到的短剧。
+const { requestTime, requestTimeoutSignal } = require('./request-signal');
 const { signedMetadataRequest, parseSearchInteger, requestJson } = require('./app-source');
 const { cleanTitle } = require('./hongguo-app-search');
 const { catalogCover } = require('./hongguo-app-catalog');
@@ -78,10 +79,10 @@ function collectRows(rows) {
 }
 
 async function defaultRequest(signed, deadline) {
-  const remaining = Math.max(1, deadline - Date.now());
+  const remaining = Math.max(1, deadline - requestTime());
   try {
     return await requestJson(signed.url, { method: 'POST', headers: signed.headers, data: signed.body },
-      deadline, AbortSignal.timeout(remaining));
+      deadline, requestTimeoutSignal(remaining));
   } catch (error) {
     if (error.code === 'ETIMEDOUT' || error.name === 'AbortError' || error.name === 'TimeoutError') {
       throw appError('App 上新请求超时', 'APP_TIMEOUT');
@@ -118,7 +119,7 @@ async function fetchGenre(config, { pages, deadline, request }) {
   const rows = [];
   let offset = 0, sessionId = '';
   for (let page = 1; page <= pages; page++) {
-    if (Date.now() >= deadline) break;
+    if (requestTime() >= deadline) break;
     const signed = signedMetadataRequest(CATEGORY_API, {}, pageBody(config, offset, sessionId));
     const payload = await request(signed, deadline);
     if (!payload || typeof payload !== 'object') throw appError('App 上新返回空响应', 'APP_EMPTY');
@@ -134,7 +135,7 @@ async function fetchGenre(config, { pages, deadline, request }) {
     sessionId = String(data.session_id || '');
   }
   // 一页都没读到就撞上截止时间，不能当成“确实没有上新”缓存下来。
-  if (!rows.length && Date.now() >= deadline) throw appError('App 上新请求超时', 'APP_TIMEOUT');
+  if (!rows.length && requestTime() >= deadline) throw appError('App 上新请求超时', 'APP_TIMEOUT');
   return rows;
 }
 
@@ -152,8 +153,8 @@ async function listNewReleases(options = {}) {
   const cached = useCache ? cachedItems(count) : null;
   if (cached) return { items: cached, cached: true, partial: false };
   if (inflight && inflight.pages >= count) return inflight.task;
-  const budget = Number(deadline) > 0 ? deadline : Date.now() + REQUEST_TIMEOUT_MS;
-  if (budget <= Date.now()) throw appError('App 上新请求超时', 'APP_TIMEOUT');
+  const budget = Number(deadline) > 0 ? deadline : requestTime() + REQUEST_TIMEOUT_MS;
+  if (budget <= requestTime()) throw appError('App 上新请求超时', 'APP_TIMEOUT');
   const task = (async () => {
     const settled = await Promise.allSettled(GENRES.map(config => fetchGenre(config, { pages: count, deadline: budget, request })));
     const rows = [], failures = [];

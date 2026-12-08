@@ -30,6 +30,7 @@
  * 注释里保留了原因，不要凭直觉"简化"。
  */
 
+const { requestTimeout } = require('./request-signal');
 const axios = require('axios');
 const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
@@ -339,7 +340,7 @@ async function requestCommentPage({ vid, body, signal, transport = axios.post, n
 
   const controller = new AbortController();
   const cancel = () => controller.abort();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+  const timer = requestTimeout(() => controller.abort(), REQUEST_TIMEOUT);
   signal?.addEventListener('abort', cancel, { once: true });
   let response;
   try {
@@ -354,7 +355,7 @@ async function requestCommentPage({ vid, body, signal, transport = axios.post, n
     });
     throwIfCancelled(signal);
   } finally {
-    clearTimeout(timer);
+    timer();
     signal?.removeEventListener('abort', cancel);
   }
 

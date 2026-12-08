@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { requestTimeout } = require('./request-signal');
 let net;
 try { ({ net } = require('electron')); } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
 const { webMediaRequestOptions } = require('./web-media-guard');
@@ -231,7 +232,7 @@ async function browseList(options = {}, proxyLogin) {
     let timer;
     try {
       const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error('目录加载超时，请重试')); }, TIMEOUT_MS);
+        timer = requestTimeout(() => { controller.abort(); reject(new Error('目录加载超时，请重试')); }, TIMEOUT_MS);
       });
       const data = await Promise.race([fetchCatalogPage(url, controller.signal, proxyLogin, options.allowTrustedDns === true,
         html => (ranking ? parseRanking : parseCatalog)(html, category, pg, url)), timeout]);
@@ -245,7 +246,7 @@ async function browseList(options = {}, proxyLogin) {
           ? '红果连接被中断，请重试或切换来源（ECONNRESET）' : error.message;
       return { success: false, error: message, sourceUrl: url };
     } finally {
-      clearTimeout(timer);
+      timer?.();
       pending.delete(url);
     }
   })();

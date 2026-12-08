@@ -14,6 +14,9 @@ function openDownloadState(file) {
       PRAGMA synchronous = FULL;
       PRAGMA busy_timeout = 3000;
       CREATE TABLE IF NOT EXISTS initialized (id INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS upstream_cooldowns (
+        scope TEXT PRIMARY KEY, until INTEGER NOT NULL, attempts INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS download_tasks (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS download_tasks_pending_metadata ON download_tasks (id) WHERE ${PENDING_METADATA};
       CREATE TABLE IF NOT EXISTS download_series (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -194,7 +197,14 @@ function openDownloadState(file) {
     }
     return added;
   }
+  const setCooldown = db.prepare(`INSERT INTO upstream_cooldowns (scope, until, attempts) VALUES (?, ?, ?)
+    ON CONFLICT(scope) DO UPDATE SET until=excluded.until, attempts=excluded.attempts`);
+  const listCooldowns = db.prepare('SELECT scope, until, attempts FROM upstream_cooldowns');
+  const clearCooldown = db.prepare('DELETE FROM upstream_cooldowns WHERE scope=?');
   return {
+    listUpstreamCooldowns() { return listCooldowns.all(); },
+    saveUpstreamCooldown(scope, { until, attempts }) { setCooldown.run(scope, until, attempts); },
+    clearUpstreamCooldown(scope) { clearCooldown.run(scope); },
     close: () => db.close(),
     initialize(legacy = {}) {
       transaction(() => {

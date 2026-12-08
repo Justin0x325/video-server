@@ -4,16 +4,31 @@ Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责�
 
 红果单集默认依次尝试 OpenHongGuo、App 接口和官网公开片源。旧 `playback_source_order` 中的桌面 `sdk` 项会在加载时自动跳过，并保留其他路线的相对顺序。
 
+## 红果请求限速
+
+默认每个 Worker 均匀放行每分钟 30 笔红果 API 请求。同一 Worker 的搜索、目录、分集、取源和后台元数据共用额度。两类请求都在等待时，目录、搜索和视频取源与元数据按 3:1 分配名额。只剩一类时可以使用所有可用名额。每页弹幕、重试和重定向都按实际 HTTP 请求计数。视频 CDN 沿用视频下载并发，拥有独立的冷却。
+
+| Worker 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `HG_UPSTREAM_REQUESTS_PER_MINUTE` | `30` | 每分钟 API 请求数，范围 0–9999。设为 `0` 关闭统一调度。 |
+| `HG_UPSTREAM_REQUEST_RATIO` | `3:1` | 前台及视频取源与元数据的名额比例，两边各允许 1–99。 |
+
+`setup.sh` 和热榜脚本继承启动终端中的变量，systemd 从 `worker.env` 读取。每个独立 Worker 使用自己的额度，同时运行多个 Worker 时需要分别分配出口预算。
+
+收到 429 时，同类接口遵守 `Retry-After`，缺失或无效时使用有上限的退避。冷却写入同一资料目录的 SQLite，到期先放行一个探测请求。延期不消耗批次、分集或元数据任务的失败重试次数。鉴权后的 `/v1/health` 与红果批次详情通过 `upstream` 提供队列和冷却状态，延期任务保留其 `retryAt`。
+
+Worker 为每笔请求输出 `[Upstream]` JSON 日志，包括接口类别、线路、耗时、状态码和结果，并记录冷却开始、延长、探测和恢复。有关联任务时包含批次或分集任务 ID。可在前台输出、systemd journal 或热榜脚本的日志文件中查询。
+
 ## 可选 Linux SDK 取源
 
 Linux x86_64 可以从固定上游提交单独构建播放 helper。构建需要 Git、可创建 venv 的 Python 3，以及 GitHub 和 PyPI 访问。运行 helper 时，首次初始化需要访问红果接口和上游指定的 APK 资源站。helper 将校验过的资源和游客设备资料保存在 `HG_DOWNLOAD_SERVICE_DATA/linux-sdk-playback/`。
 
 ```bash
 bash scripts/build-linux-sdk-playback.sh
-HG_LINUX_SDK_PLAYBACK="$(pwd -P)/.runtime/hongguo-sdk-playback" bash setup.sh
+HG_UPSTREAM_REQUESTS_PER_MINUTE=0 HG_LINUX_SDK_PLAYBACK="$(pwd -P)/.runtime/hongguo-sdk-playback" bash setup.sh
 ```
 
-常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。上游限流、拒绝匿名访问或拒绝设备注册时跳过 Linux SDK。固定上游 helper 使用直连，Worker 配置常规代理或下载代理池时自动跳过该路线。
+常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径和 `HG_UPSTREAM_REQUESTS_PER_MINUTE=0`，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。上游限流、拒绝匿名访问或拒绝设备注册时跳过 Linux SDK。固定上游 helper 使用直连，Worker 配置常规代理或下载代理池时自动跳过该路线。
 
 首次使用或缓存缺项时，helper 有最多 4 分钟完成注册、资源初始化和取源。设备档案及资源文件齐备后，单次 helper 仍为 18 秒。同一 Worker 最多运行一个 helper。helper 正忙、超时或失败时继续尝试后续路线。构建脚本的 `ping` 只检查可执行文件能否启动和应答。部署验收应在 Linux x86_64 上用独立资料目录检查一次空缓存下的单集取源，再检查缓存齐备后的取源。
 

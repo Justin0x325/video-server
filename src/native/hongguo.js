@@ -6,7 +6,7 @@ const { URL } = require('node:url');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { isPublicMediaUrl, webMediaRequestOptions } = require('./web-media-guard');
 const { currentDownloadProxyId } = require('./download-proxy-pool');
-const { abortError, throwIfAborted, boundedSignal } = require('./request-signal');
+const { abortError, throwIfAborted, boundedSignal, requestTime, requestTimeout, requestContext } = require('./request-signal');
 const playbackSourceOrder = require('./source-order');
 const linuxSdkPlayback = require('./linux-sdk-playback');
 
@@ -95,7 +95,7 @@ async function apiCall(apiPath, body, retries = 3, timeout = 25000, deadline = 0
   for (let i = 0; i < retries; i++) {
     throwIfAborted(requestSignal);
     const q = { ...COMMON_QUERY, _rticket: Date.now().toString() };
-    const remaining = deadline ? deadline - Date.now() : timeout;
+    const remaining = deadline ? deadline - requestTime() : timeout;
     if (remaining <= 0) throw new Error('请求超时');
     const signal = {}; // 供错误信息回溯（HTTP 状态 / 字节数 / CDN logid）
     try {
@@ -148,7 +148,7 @@ async function apiCall(apiPath, body, retries = 3, timeout = 25000, deadline = 0
         throw err;
       }
       const wait = 2000 * (i + 1);
-      if (deadline && Date.now() + wait >= deadline) {
+      if (deadline && requestTime() + wait >= deadline) {
         if (err.detail === undefined) err.detail = signal;
         throw err;
       }
@@ -600,7 +600,7 @@ async function resolveSeriesId(shareUrl) {
   if (initialId) return initialId;
   if (!finalUrl) throw new Error('请输入有效的 HTTP 或 HTTPS 分享链接，或剧集 ID');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
+  const timer = requestTimeout(() => controller.abort(), 25000);
   let bodyText;
   try {
     for (let redirects = 0; ; redirects++) {
@@ -633,7 +633,7 @@ async function resolveSeriesId(shareUrl) {
       ? '分享链接加载超时，请重试'
       : `分享链接加载失败：${error.message || '请检查链接后重试'}`;
     throw new Error(reason);
-  } finally { clearTimeout(timer); }
+  } finally { timer(); }
 
   const urlId = seriesIdFromShareUrl(finalUrl);
   if (urlId) return urlId;
@@ -665,7 +665,7 @@ async function fetchEpisodeList(seriesId, options = {}) {
   if (String(seriesId).startsWith('hema:')) return require('./hema').fetchEpisodeList(seriesId);
   if (String(seriesId).startsWith('xifan:')) return require('./xifan').fetchEpisodeList(seriesId);
   if (String(options.content_type || options.contentType || '') === '1003') {
-    return require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: Date.now() + 15000 });
+    return require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: requestTime() + 15000 });
   }
   return cachedRequest(`episodes:${seriesId}`, 60000,
     async () => {
@@ -677,7 +677,7 @@ async function fetchEpisodeList(seriesId, options = {}) {
       } catch (error) {
         if (!/^\d{1,30}$/.test(String(seriesId))) throw error;
         try {
-          return rememberEpisodeIndices(await require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: Date.now() + 5000 }));
+          return rememberEpisodeIndices(await require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: requestTime() + 5000 }));
         } catch {
           throw error;
         }
@@ -699,7 +699,7 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0) {
   // detail route for the same series is healthy. Race both; parse whichever is valid.
   const id = String(seriesId);
   const race = async (timeout, trustedOfficialDns) => {
-    const budget = deadline ? Math.min(timeout, deadline - Date.now()) : timeout;
+    const budget = deadline ? Math.min(timeout, deadline - requestTime()) : timeout;
     if (budget <= 0) throw new Error('加载超时或连接中断');
     const controller = new AbortController();
     const attempts = [
@@ -728,14 +728,14 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0) {
   const hedge = (async () => {
     // Give the first attempt a short head start. A hung CDN edge usually reveals
     // itself within this window; a healthy page has already returned by then.
-    const wait = deadline ? Math.min(600, Math.max(0, deadline - Date.now())) : 600;
+    const wait = deadline ? Math.min(600, Math.max(0, deadline - requestTime())) : 600;
     await new Promise(resolve => {
       hedgeTimer = setTimeout(resolve, wait);
       hedgeTimer.unref?.();
       hedgeCancel.signal.addEventListener('abort', () => { clearTimeout(hedgeTimer); resolve(); }, { once: true });
     });
     if (firstValue) return firstValue; // the first attempt won; do not add traffic
-    if (deadline && Date.now() >= deadline) throw new Error('加载超时或连接中断');
+    if (deadline && requestTime() >= deadline) throw new Error('加载超时或连接中断');
     // Keep trusted DNS for speed, but also retry the ordinary resolver so a blocked
     // DoH endpoint cannot take the whole episode list down.
     return Promise.any([race(3500, true), race(3500, false)]);
@@ -782,7 +782,7 @@ function describeListSourceError(error) {
 
 async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = {}) {
   let sdkError;
-  const remaining = deadline ? deadline - Date.now() : OPENHONGGUO_LIST_TIMEOUT_MS;
+  const remaining = deadline ? deadline - requestTime() : OPENHONGGUO_LIST_TIMEOUT_MS;
   if (deadline && remaining <= 0) {
     sdkError = Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' });
   } else {
@@ -805,7 +805,7 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = 
   let appError = null;
   const appSource = require('./app-source');
   if (typeof appSource?.fetchAppEpisodeList === 'function') {
-    const appRemaining = deadline ? deadline - Date.now() : APP_DETAIL_LIST_TIMEOUT_MS;
+    const appRemaining = deadline ? deadline - requestTime() : APP_DETAIL_LIST_TIMEOUT_MS;
     if (deadline && appRemaining <= 0) {
       appError = Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' });
     } else {
@@ -815,7 +815,7 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = 
       const appBudget = boundedSignal(undefined, appTimeout);
       try {
         return await appSource.fetchAppEpisodeList(seriesId, {
-          deadline: Date.now() + appTimeout,
+          deadline: requestTime() + appTimeout,
           content_type,
           signal: appBudget.signal,
         });
@@ -1103,6 +1103,8 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
 
   for (const provider of order) {
     throwIfAborted(signal);
+    const failuresBefore = sources.length;
+    const started = requestTime();
     const budget = boundedSignal(signal, providerBudgets[provider] || 15000);
     const attemptSignal = budget.signal;
     try {
@@ -1144,6 +1146,11 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
       }
     } finally {
       budget.dispose();
+      const context = requestContext();
+      if (context?.reportPlayback && sources.length !== failuresBefore) context.reportPlayback({
+        route: provider, taskId: context.taskId, batchId: context.batchId,
+        durationMs: requestTime() - started, outcome: 'failure', codes: sources.slice(failuresBefore).map(item => item.code),
+      });
     }
   }
   throw unavailableSources(sources, allowLowerQuality ? 'auto' : quality);

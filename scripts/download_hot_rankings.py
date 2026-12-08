@@ -52,7 +52,7 @@ def read_worker_startup(output, ready):
             ready.put((port, None))
         elif line.startswith(("[Startup] ", "[Download Service] ")):
             startup_error = line.strip()
-        elif line.startswith("[Rank Download] "):
+        elif line.startswith(("[Rank Download] ", "[Upstream] ")):
             LOG.debug("%s", line.strip())
     if port is None:
         ready.put((None, startup_error))

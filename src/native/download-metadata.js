@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { requestTimeoutSignal } = require('./request-signal');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -283,7 +284,7 @@ async function exportEpisode(file, options) {
     .then(info => info && { ...info, file_fingerprint: fingerprint }) : previous?.media || null;
   const danmaku = danmakuCurrent ? previous.danmaku : supported
     ? Promise.resolve(media).then(info => fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: info?.duration_seconds,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)].filter(Boolean)), fresh: refresh || Boolean(previous?.danmaku),
+      signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)), fresh: refresh || Boolean(previous?.danmaku),
     })).catch(() => null)
       .then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
   const [resolvedPublic, resolvedComments, resolvedDanmaku, resolvedMedia] = await Promise.all([publicData, comments, danmaku, media]);

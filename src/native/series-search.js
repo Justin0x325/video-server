@@ -1,4 +1,5 @@
 const { seasonTitle, sourceOf, findSequels } = require('./watch-history');
+const { requestTime } = require('./request-signal');
 
 const normalizeTitle = title => String(title || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 const score = (title, keyword) => !keyword ? 2 : title === keyword ? 0 : title.includes(keyword) ? 1 : 2;
@@ -42,7 +43,7 @@ async function searchSeries(keyword, search, knownSeries = [], { afterSeason = 1
   }
   const errors = [];
   for (const query of queries) {
-    if (deadline && Date.now() >= deadline) { errors.push('搜索时间预算已用完'); break; }
+    if (deadline && requestTime() >= deadline) { errors.push('搜索时间预算已用完'); break; }
     try {
       const response = await search(query, { fuzzy: false, deadline });
       if (!response?.success) throw new Error(response?.error || '来源未返回结果');

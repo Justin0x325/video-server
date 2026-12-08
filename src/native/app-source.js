@@ -13,7 +13,7 @@ const playbackDevice = require('./playback-device');
 const sourcePolicy = require('./source-policy');
 const { signPlayer } = require('./playback-signature');
 const { signPlaybackV5 } = require('./playback-v5');
-const { abortError, throwIfAborted, boundedSignal, networkFailure } = require('./request-signal');
+const { abortError, throwIfAborted, boundedSignal, networkFailure, requestTime, pauseRequestClock } = require('./request-signal');
 const sm3 = require('./sm3');
 const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-quality');
 const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex')));
@@ -448,7 +448,7 @@ async function requestJson(url, options, deadline, signal) {
     for (let redirects = 0; redirects < 4; redirects++) {
         throwIfAborted(signal);
         url = checkedUrl(url, ['fqnovel.com', 'snssdk.com']);
-        const timeout = deadline - Date.now();
+        const timeout = deadline - requestTime();
         if (timeout <= 0) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
         let response;
         try {
@@ -500,7 +500,9 @@ async function fetchAppPlayUrl(vid, options = {}) {
     options = { ...options, contentType: ['1001', '1004'].includes(String(options.contentType)) ? String(options.contentType) : '1004' };
     const previousRejection = playbackRejection;
     // Playback, prefetch and downloads share one paced turn, including registration.
+    const resume = pauseRequestClock();
     const pending = playbackQueue.then(async () => {
+        resume();
         throwIfAborted(options.signal);
         if (playbackRejection !== previousRejection) throw playbackRejection;
         const wait = playbackReadyAt - Date.now();
@@ -571,7 +573,7 @@ async function fetchAppPlayUrlFresh(vid, options) {
     const identity = await getIdentity(requestJson, { signal: options.signal });
     throwIfAborted(options.signal);
     // Registration has its own 8s budget; it must not consume the model request budget.
-    const deadline = Date.now() + 12000;
+    const deadline = requestTime() + 12000;
     const request = boundedSignal(options.signal, 12000);
     const { signal } = request;
     try {
@@ -613,7 +615,7 @@ async function fetchAppPlayUrlFresh(vid, options) {
                     throwIfAborted(signal);
                     lastError = error;
                     if (error.code !== 'EMPTY_RESPONSE') throw error;
-                    if (attempt || deadline - Date.now() < 1000) break;
+                    if (attempt || deadline - requestTime() < 1000) break;
                     try { await delay(250, undefined, { signal }); }
                     catch (waitError) { throwIfAborted(signal); throw waitError; }
                 }
@@ -846,8 +848,8 @@ async function fetchAppEpisodeList(seriesId, options = {}) {
     throwIfAborted(options.signal);
     const sid = String(seriesId || '');
     if (!/^\d{1,30}$/.test(sid)) throw Object.assign(new Error('红果剧集编号无效'), { code: 'INVALID_OPTIONS' });
-    const deadline = Number(options.deadline) || (Date.now() + 9000);
-    if (deadline <= Date.now()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
+    const deadline = Number(options.deadline) || (requestTime() + 9000);
+    if (deadline <= requestTime()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
     const identity = await playbackDevice.registerPlaybackDevice(requestJson, { signal: options.signal });
     throwIfAborted(options.signal);
     const req = videoDetailRequest(identity, sid);

@@ -14,8 +14,8 @@ function loadNative({ axios = {}, appFetch, openhongguoFetch, linuxSdk, timers, 
     let requestSignal;
     if (timers) {
         requestSignal = { exports: {} };
-        new Function('module', 'exports', 'setTimeout', 'clearTimeout', fs.readFileSync(path.join(__dirname, 'request-signal.js'), 'utf8'))(
-            requestSignal, requestSignal.exports, timers.setTimeout, timers.clearTimeout);
+        new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', fs.readFileSync(path.join(__dirname, 'request-signal.js'), 'utf8'))(
+            require, requestSignal, requestSignal.exports, timers.setTimeout, timers.clearTimeout);
     }
     function local(name) {
         if (name === 'axios') return axios;

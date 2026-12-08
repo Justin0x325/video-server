@@ -35,7 +35,7 @@ test('history and batch detail keep an old completion when the same episode is d
     source.slice(source.indexOf('function serviceDownloadBackend('), source.indexOf('const batchActions =')),
   ];
   const backend = vm.runInNewContext(`${parts.join('\n')}\nserviceDownloadBackend(state);`, {
-    state, downloadTasks: [redownload], seriesRegistry: [], storageError: null, batchRunnerError: '',
+    state, downloadTasks: [redownload], seriesRegistry: [], storageError: null, batchRunnerError: '', upstreamScheduler: null,
     batchTaskHeld: () => false, isTaskInFlight: () => true, hasCompleteTaskFile: () => false, safeErrorText: String,
   });
   const token = 'batch-history-test';

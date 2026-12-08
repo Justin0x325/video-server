@@ -1,6 +1,6 @@
 const axios = require('axios');
 const { readRouterData, publicMetadata } = require('./catalog');
-const { networkFailure } = require('./request-signal');
+const { networkFailure, requestTimeoutSignal } = require('./request-signal');
 const SITE = 'https://hongguoduanju.com';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 const PLAYER_ID = /^(?:\d{6,30}|v\d+_[A-Za-z0-9_-]{8,128})$/;
@@ -61,7 +61,7 @@ function parsePublicDetails(html, seriesId, vid = '', options = {}) {
 
 function fetchPage(url) {
   // Axios defaults preserve the app's configured proxy; no cookies or account headers are added.
-  return axios.get(url, { timeout: 10000, signal: AbortSignal.timeout(10000),
+  return axios.get(url, { timeout: 10000, signal: requestTimeoutSignal(10000),
     maxRedirects: 0, responseType: 'text', maxContentLength: 8 * 1024 * 1024,
     headers: { 'User-Agent': UA, Referer: `${SITE}/` } });
 }
@@ -109,7 +109,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
         const { resolvePublicPlayerEpisodeId } = require('./hongguo');
         stage = 'episode_directory';
         const resolved = await resolvePublicPlayerEpisodeId(seriesId, vid, {
-          episodeIndex: options.episodeIndex, signal: AbortSignal.timeout(9000),
+          episodeIndex: options.episodeIndex, signal: requestTimeoutSignal(9000),
         });
         if (resolved?.unavailable) return episodeUnavailable(url);
         if (!resolved?.playerId) throw error;

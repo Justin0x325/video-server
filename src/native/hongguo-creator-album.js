@@ -1,4 +1,5 @@
 const { signedMetadataRequest, requestJson } = require('./app-source');
+const { requestTime } = require('./request-signal');
 
 const ALBUM_API = '/novel/player/album_detail/v1/';
 const MAX_EPISODES = 2000;
@@ -66,8 +67,8 @@ async function fetchCreatorAlbum(albumId, {
   if (!/^\d{1,30}$/.test(albumId) || !/[1-9]/.test(albumId)) {
     throw albumError('合集编号无效', 'ALBUM_INPUT');
   }
-  const budget = Number(deadline) || Date.now() + 15000;
-  if (budget <= Date.now()) throw albumError('合集详情请求超时', 'ALBUM_TIMEOUT');
+  const budget = Number(deadline) || requestTime() + 15000;
+  if (budget <= requestTime()) throw albumError('合集详情请求超时', 'ALBUM_TIMEOUT');
   const body = {
     album_id: albumId,
     series_ids: [],
@@ -76,7 +77,7 @@ async function fetchCreatorAlbum(albumId, {
   };
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (budget <= Date.now()) break;
+    if (budget <= requestTime()) break;
     const signed = request(ALBUM_API, {}, body);
     try {
       const payload = await send(signed.url, {

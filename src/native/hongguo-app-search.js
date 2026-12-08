@@ -1,4 +1,5 @@
 // Registered, signed App search; the caller chooses website/new-release fallback.
+const { requestTime, requestTimeoutSignal } = require('./request-signal');
 const { signedSearchRequest, parseSearchInteger, requestJson } = require('./app-source');
 const { getPlaybackDevice } = require('./playback-device');
 
@@ -24,9 +25,9 @@ function appCover(value) {
 }
 
 async function defaultRequest(signed, deadline) {
-  const remaining = Math.max(1, deadline - Date.now());
+  const remaining = Math.max(1, deadline - requestTime());
   try {
-    return await requestJson(signed.url, { method: 'GET', headers: signed.headers }, deadline, AbortSignal.timeout(remaining));
+    return await requestJson(signed.url, { method: 'GET', headers: signed.headers }, deadline, requestTimeoutSignal(remaining));
   } catch (error) {
     const code = error.code === 'ETIMEDOUT' || error.name === 'AbortError' || error.name === 'TimeoutError' ? 'APP_TIMEOUT'
       : /未返回有效数据|空响应/i.test(error.message) ? 'APP_EMPTY'
@@ -102,10 +103,10 @@ async function searchApp(keyword, { page = 1, cursor = null, deadline = 0, reque
   if (pg > 1 && !cursor?.search_id && !cursor?.passback && parseSearchInteger(cursor?.next_offset) === null) {
     throw appError('App 搜索游标已失效，请重新搜索', 'APP_CURSOR');
   }
-  const budget = Number(deadline) > 0 ? deadline : Date.now() + DEFAULT_TIMEOUT_MS;
-  if (budget <= Date.now()) throw appError('App 搜索超时', 'APP_TIMEOUT');
+  const budget = Number(deadline) > 0 ? deadline : requestTime() + DEFAULT_TIMEOUT_MS;
+  if (budget <= requestTime()) throw appError('App 搜索超时', 'APP_TIMEOUT');
   const identity = await getPlaybackDevice(requestJson);
-  if (budget <= Date.now()) throw appError('App 搜索超时', 'APP_TIMEOUT');
+  if (budget <= requestTime()) throw appError('App 搜索超时', 'APP_TIMEOUT');
   const signed = signedSearchRequest({ keyword: kw, page: pg, cursor, identity });
   const payload = await request(signed, budget);
   return parseSearchPayload(payload, { page: pg });

@@ -267,3 +267,38 @@ test('openhongguo transport validates redirect Location instead of local proxy h
     { url: 'https://api.example/start' },
   ), { code: 'SECURITY_BLOCKED' });
 });
+
+test('concurrent WASM calls keep each HTTP request in its owning task context', async t => {
+  const fs = require('node:fs/promises');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const axios = require('axios');
+  const { fetchEpisodeList } = require('./openhongguo-source');
+  const { withRequestContext, requestContext } = require('./request-signal');
+  const data = await fs.mkdtemp(join(tmpdir(), 'hg-openhongguo-context-'));
+  const previous = process.env.HG_DOWNLOAD_SERVICE_DATA;
+  const adapter = axios.defaults.adapter;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.HG_DOWNLOAD_SERVICE_DATA;
+    else process.env.HG_DOWNLOAD_SERVICE_DATA = previous;
+    axios.defaults.adapter = adapter;
+    await fs.rm(data, { recursive: true, force: true });
+  });
+  process.env.HG_DOWNLOAD_SERVICE_DATA = data;
+  const contexts = [];
+  axios.defaults.adapter = async config => {
+    const registration = new URL(config.url).pathname.includes('device_register');
+    contexts.push([registration ? 'register' : 'detail', requestContext()?.taskId, config.hgRoute]);
+    const payload = registration ? { new_user: 1, device_id_str: '7100000000000001', install_id_str: '7100000000000002' }
+      : { code: 0, data: {} };
+    return { status: 200, headers: {}, data: Buffer.from(JSON.stringify(payload)), config };
+  };
+  const calls = ['episode-1', 'episode-2'].map(taskId =>
+    withRequestContext({ taskId }, () => fetchEpisodeList('7100000000000101')));
+  const results = await Promise.allSettled(calls);
+  assert.ok(results.every(result => result.status === 'rejected'), 'fixture intentionally provides no episode data');
+  assert.deepEqual(contexts.filter(([operation]) => operation === 'detail'), [
+    ['detail', 'episode-1', 'openhongguo'],
+    ['detail', 'episode-2', 'openhongguo'],
+  ]);
+});

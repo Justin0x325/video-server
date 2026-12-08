@@ -5,7 +5,7 @@ const path = require('node:path');
 const { app } = require('./src/native/node-download-platform').createNodeDownloadPlatform();
 
 const { downloadServiceOptions, startDownloadService } = require('./src/native/download-service');
-const { isSdkPlaybackEnabled, SDK_COLD_TIMEOUT_MS } = require('./src/native/linux-sdk-playback');
+const { isSdkPlaybackEnabled, SDK_COLD_TIMEOUT_MS, setSdkRequestScheduling } = require('./src/native/linux-sdk-playback');
 
 let downloadService;
 
@@ -35,7 +35,10 @@ const { randomUUID, createHash } = require('node:crypto');
 
 const hongguo = require('./src/native/hongguo');
 
-const { boundedSignal, throwIfAborted } = require('./src/native/request-signal');
+const { boundedSignal, throwIfAborted, requestTime } = require('./src/native/request-signal');
+const { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS }
+  = require('./src/native/hongguo-request-scheduler');
+let upstreamScheduler;
 
 const { normalizeDownloadQuality, meetsDownloadQuality } = require('./src/native/download-quality');
 
@@ -576,6 +579,7 @@ function armSourceRetry(task) {
     sourceRetryTimers.delete(task.id);
     if (task.status !== 'failed' || task.retryAt !== at || !downloadTasks.includes(task)
       || (batchTaskHeld(task))) return;
+    if (Date.now() < at) { armSourceRetry(task); return; }
     repairTaskDestination(task);
     // Keep the plan durable while waiting for a free download slot.
     task.status = 'pending'; task.progress = 0; task.receivedBytes = 0; task.totalBytes = 0; task.cancelled = false;
@@ -590,7 +594,7 @@ function armSourceRetry(task) {
       return;
     }
     pumpQueue();
-  }, Math.max(1000, at - Date.now())));
+  }, Math.min(MAX_TIMER_MS, Math.max(1000, at - Date.now()))));
 }
 
 /** Manual retry, pause and resume take over from any scheduled automatic retry. */
@@ -951,6 +955,7 @@ async function executeHongguoDownload(task) {
       task.qualityNotice = '正在获取完整片源';
     }
     await withMediaRecovery(vid, hongguoInfo?.series_id, { playInfo: checkedPlayInfo, quality, allowLowerQuality,
+      batchId: task.desktopBatchId, taskId: task.id,
       content_type: hongguoInfo?.content_type, force: true, cancelToken: source.token,
       onSourceReady: () => {
         if (numeric) clearHongguoSourceBackoff();
@@ -1060,6 +1065,11 @@ async function executeHongguoDownload(task) {
       if (task.status !== 'pending') {
         task.status = 'stopped'; task.error = ''; task.endTime = Date.now();
       }
+    } else if (error.code === RATE_LIMITED) {
+      task.status = 'failed';
+      task.retryAt = error.retryAt;
+      task.error = error.message;
+      withoutDownloadProxy(() => armSourceRetry(task));
     } else {
       const retries = task.sourceRetries || 0;
       const publicLimited = numeric && sourceFailureIsPublicLimited(error);
@@ -1179,7 +1189,7 @@ async function searchNewReleasesForSearch(keyword, options = {}) {
   try {
     const module = require('./src/native/hongguo-app-new');
     const detailed = await module.searchNewReleasesDetailed(keyword, {
-      deadline: Math.min(budget, Date.now() + 8000),
+      deadline: Math.min(budget, requestTime() + 8000),
     });
     if (detailed?.partial && !detailed?.results?.length) newReleaseCooldownUntil = Date.now() + NEW_RELEASE_COOLDOWN_MS;
     else newReleaseCooldownUntil = 0;
@@ -1239,7 +1249,7 @@ async function searchAtSourcePage(keyword, options = {}) {
   const searchQuery = normalizeSearchTitle(keyword);
   const reserveNewRelease = page === 1 && options?.fuzzy !== false && searchQuery.length >= 2;
   const officialDeadline = reserveNewRelease && deadline
-    ? Math.min(deadline, Date.now() + 12000)
+    ? Math.min(deadline, requestTime() + 12000)
     : deadline;
   const requestOptions = deadline ? { deadline } : undefined;
   const officialRequestOptions = officialDeadline ? { deadline: officialDeadline } : undefined;
@@ -1268,7 +1278,7 @@ async function searchAtSourcePage(keyword, options = {}) {
   let appFallbackError = '';
   if (appEnabled) {
     try {
-      const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
+      const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
       const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
       if (app.results.length && hasTitleMatch(app.results)) {
         appSearchCooldownUntil = 0;
@@ -1292,7 +1302,7 @@ async function searchAtSourcePage(keyword, options = {}) {
       // 标点/空格让来源没搜到原名时，先用去标点全名、再用首段各补搜一次；
       // 命中完整标题或两次都失败就停止，最多两次额外请求。
       for (const relaxed of relaxedHongguoQueries(keyword)) {
-        if (deadline && Date.now() >= deadline) { fuzzyErrors.push('搜索时间预算已用完'); break; }
+        if (deadline && requestTime() >= deadline) { fuzzyErrors.push('搜索时间预算已用完'); break; }
         try {
           const extra = await searchHongguo(relaxed, officialRequestOptions);
           const merged = new Map(results.map(item => [String(item.series_id), item]));
@@ -1312,8 +1322,8 @@ async function searchAtSourcePage(keyword, options = {}) {
     let appSupplement = 0;
     if (!appEnabled && options?.appSearch !== false && options?.fuzzy !== false
       && !hasTitleMatch(results) && Date.now() >= appSearchCooldownUntil) {
-      const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
-      if (appDeadline - Date.now() < 1000) {
+      const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
+      if (appDeadline - requestTime() < 1000) {
         appFallbackError = '搜索时间预算已用完';
       } else try {
         const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
@@ -1344,7 +1354,7 @@ async function searchAtSourcePage(keyword, options = {}) {
       // When the website already has usable results, give the App supplement a
       // short additive budget instead of blocking the whole search for 8 seconds.
       const supplementDeadline = results.length
-        ? Math.min(deadline || Date.now() + 2500, Date.now() + 2500)
+        ? Math.min(deadline || requestTime() + 2500, requestTime() + 2500)
         : deadline;
       newRelease = await searchNewReleasesForSearch(keyword, { deadline: supplementDeadline });
       if (newRelease.results.length) results = mergeNewReleases(results, newRelease.results);
@@ -1384,9 +1394,9 @@ async function searchAtSourcePage(keyword, options = {}) {
     const message = error?.message || String(error || '搜索失败');
     console.warn('[Search] 红果接口失败:', message);
     if (!appEnabled && options?.appSearch !== false && Date.now() >= appSearchCooldownUntil
-      && error?.kind !== 'input' && (!deadline || deadline - Date.now() >= 1000)) {
+      && error?.kind !== 'input' && (!deadline || deadline - requestTime() >= 1000)) {
       try {
-        const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
+        const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
         const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
         appSearchCooldownUntil = 0;
         if (app.results.length) {
@@ -1429,7 +1439,7 @@ async function searchAtSourcePage(keyword, options = {}) {
 }
 
 async function searchSeriesAtSource(keyword, options) {
-  const deadline = Date.now() + 20000;
+  const deadline = requestTime() + 20000;
   return seriesSearch.searchSeries(keyword, (kw, call) => searchAtSource(kw, { ...options, deadline, ...(call || {}) }), [], { deadline });
 }
 
@@ -1674,7 +1684,9 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
     ? sourceFailureIsTransient(error)
     : error?.mediaRetryable || error?.code === 'MEDIA_DECODE_ERROR'
       || ['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ERR_BAD_RESPONSE', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN'].includes(error?.code);
-  const rounds = options.recover !== false && /^\d{1,30}$/.test(String(vid)) ? 3 : 1;
+  const isHongguo = /^\d{1,30}$/.test(String(vid));
+  const rounds = options.recover !== false && isHongguo ? 3 : 1;
+  const requestLabels = { taskId: options.taskId, batchId: options.batchId };
   let lastError, decodeFailure, transfers = 0;
   try {
     for (let round = 0; round < rounds; round++) {
@@ -1689,13 +1701,18 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       try {
         info = !round && options.playInfo;
         if (!info) {
-          const sdkBudget = isSdkPlaybackEnabled(String(vid)) ? SDK_COLD_TIMEOUT_MS : 0;
-          lookup = boundedSignal(controller.signal, 30000 + sdkBudget);
-          info = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
-            { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
-              content_type: options.content_type,
-              force: options.force || round > 0, signal: lookup.signal }), lookup.signal);
-          throwIfAborted(lookup.signal);
+          const resolve = async () => {
+            const sdkBudget = isSdkPlaybackEnabled(String(vid)) ? SDK_COLD_TIMEOUT_MS : 0;
+            lookup = boundedSignal(controller.signal, 30000 + sdkBudget);
+            const resolved = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
+              { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
+                content_type: options.content_type,
+                force: options.force || round > 0, signal: lookup.signal }), lookup.signal);
+            throwIfAborted(lookup.signal);
+            return resolved;
+          };
+          info = await (isHongguo ? managedRequestOperation({ ...requestLabels, operation: 'playback',
+            reportPlayback: upstreamScheduler?.reportPlayback }, resolve) : resolve());
         }
       } catch (error) {
         cancelled();
@@ -1715,6 +1732,8 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
         continue;
       }
       options.onSourceReady?.();
+      if (isHongguo) upstreamScheduler?.reportPlayback({ ...requestLabels,
+        route: info.sourceProvider || info.source, outcome: 'selected' });
       const seen = new Set();
       for (const candidate of [info, ...(options.recover === false ? [] : info.variants || info.candidates || [])]) {
         const identity = JSON.stringify([candidate.url, candidate.contentKey, candidate.spadeA, candidate.userAgent, candidate.referer]);
@@ -1723,13 +1742,15 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
         cancelled();
         transfers++;
         try {
-          const value = await consume(candidate);
+          const value = await (isHongguo
+            ? managedRequestOperation({ ...requestLabels, operation: 'media' }, () => consume(candidate))
+            : consume(candidate));
           cancelled();
           return value;
         } catch (error) {
           cancelled();
           throwIfDownloadProxyFailed();
-          if (isDownloadSourceRejection(error)) throw error;
+          if (error.code === RATE_LIMITED || isDownloadSourceRejection(error)) throw error;
           // Local storage/security failures cannot be repaired by trying a lower-quality video.
           const terminal = error?.path || error?.dest
             || /^(?:EACCES|EPERM|ENOSPC|EDQUOT|EROFS|EIO|ENOENT|EEXIST|ENOTDIR|EISDIR|EMFILE|ENFILE|EBUSY|ENAMETOOLONG|EMLINK|EFBIG|LOCAL_MEDIA_TOOL_ERROR|SECURITY_BLOCKED|ERR_WEB_MEDIA_ADDRESS)$/.test(error?.code);
@@ -2314,15 +2335,15 @@ function startDownloadBatchRunner(state) {
     canWork: () => !batchClosing && !quitCleanup && !proxyStartupFallback && !storageError && !batchRunnerError,
     capacity: batchAdmissionCapacity,
     isTemporary: error => /超时|连接中断|暂不可用|网络错误|timeout|ECONNRESET|ENETUNREACH/i.test(String(error?.message)),
-    async readPage(job, page) {
+    readPage: (job, page) => managedRequestOperation({ batchId: job.id, operation: 'catalog' }, async () => {
       if (job.scan) return readServiceCategoryPage(job.origin.request, page);
       const { source, category, genre } = job.locator;
       const result = await browseListForOptions({ source, category, genre, page, forceRefresh: source === 'hongguo' || page === 1,
         ...(source === 'hongguo' ? { catalogChannel: 'web' } : {}) });
       const { readSelectionCategoryPage } = await import('./src/native/category-selection.mjs');
       return readSelectionCategoryPage(page, result, job.locator);
-    },
-    async readDetail(item, job) {
+    }),
+    readDetail: (item, job) => managedRequestOperation({ batchId: job.id, operation: 'episodes' }, async () => {
       if (item.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[item.source] === false)
         throw new Error('此来源已关闭，可在设置中重新开启');
       const detail = await hongguo.fetchEpisodeList(item.seriesId, { contentType: item.contentType, force: true });
@@ -2331,9 +2352,10 @@ function startDownloadBatchRunner(state) {
         upsertSeriesRegistry(detail);
       }
       return batchDetail(detail, await classifyBatchItem(item, detail));
-    },
+    }),
     episodeDirectory: selectionBatch.readEpisodeDirectory,
-    inspect: (job, item, stillCurrent) => inspectServiceUpdate(state, job, item, stillCurrent),
+    inspect: (job, item, stillCurrent) => managedRequestOperation({ batchId: job.id, operation: 'episodes' },
+      () => inspectServiceUpdate(state, job, item, stillCurrent)),
     async admit(job, entry, episodes, stillCurrent) {
       const { item, detail, offset } = entry;
       if (item.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[item.source] === false)
@@ -2559,7 +2581,8 @@ function serviceDownloadBackend(state) {
       status, counts, deliveryStatus, metadataCounts, episodeTotal: tasks.length };
   };
   const jobId = key => key ? createHash('sha256').update('hongguo-service:' + key).digest('hex') : randomUUID();
-  const upstreamError = error => ({ success: false, error: safeErrorText(error?.message || error) });
+  const upstreamError = error => ({ success: false, error: safeErrorText(error?.message || error),
+    ...(error?.code === RATE_LIMITED && { code: error.code, group: error.group, retryAt: error.retryAt }) });
   const ensureQueue = () => {
     if (storageError || batchClosing || quitCleanup) throw new Error('下载队列暂时不可用');
   };
@@ -2568,8 +2591,10 @@ function serviceDownloadBackend(state) {
   return {
     hasJob: id => !!lookup(id),
     health() {
-      const error = storageError?.error || batchRunnerError || (batchClosing || quitCleanup ? '下载进程正在停止' : '');
-      return { success: !error, worker: error ? 'degraded' : 'ready', ...(error && { error: safeErrorText(error) }) };
+      const upstream = upstreamScheduler?.snapshot();
+      const error = storageError?.error || batchRunnerError || upstream?.error || (batchClosing || quitCleanup ? '下载进程正在停止' : '');
+      return { success: !error, worker: error ? 'degraded' : 'ready', upstream,
+        ...(error && { error: safeErrorText(error) }) };
     },
     submit({ source, seriesId, quality, key }) {
       ensureQueue();
@@ -2584,9 +2609,9 @@ function serviceDownloadBackend(state) {
     },
     async search(keyword, { source, page, channel, cursor }) {
       try {
-        const result = page === 1 ? await searchSeriesAtSource(keyword,
+        const result = await managedRequestOperation({ operation: 'search' }, () => page === 1 ? searchSeriesAtSource(keyword,
           { source, ...(channel === 'app' && { appSearch: true }) })
-          : await searchAtSource(keyword, { source, page, channel, cursor, deadline: Date.now() + 12000 });
+          : searchAtSource(keyword, { source, page, channel, cursor, deadline: requestTime() + 12000 }));
         return { source, page, success: result.success, partial: result.partial === true, hasMore: result.hasMore === true,
           channel: result.channel || channel, nextPage: result.nextPage || null,
           cursor: result.channel === 'app' && result.hasMore ? result.cursor : null,
@@ -2599,7 +2624,7 @@ function serviceDownloadBackend(state) {
     async getSeries({ source, seriesId }) {
       try {
         if (source !== 'hongguo' && getCurrentSettings().builtin_sources?.[source] === false) throw new Error('此来源已关闭');
-        const detail = await hongguo.fetchEpisodeList(seriesId);
+        const detail = await managedRequestOperation({ operation: 'episodes' }, () => hongguo.fetchEpisodeList(seriesId));
         const { total, available, locked } = selectionBatch.readEpisodeDirectory(detail, seriesId);
         return { success: true, source, seriesId, title: detail.series_title, total, listed: detail.episodes.length,
           downloadable: available.length, locked, episodes: detail.episodes.map(episode => ({
@@ -2620,7 +2645,8 @@ function serviceDownloadBackend(state) {
       if (request.source === 'hongguo' && !serviceHongguoCategory(request.category, request.genre))
         return { success: false, invalid: true, error: '红果分类或题材无效' };
       try {
-        const { entries, hasMore, total, totalPages, genres } = await readServiceCategoryPage(request, page);
+        const { entries, hasMore, total, totalPages, genres } = await managedRequestOperation({ operation: 'catalog' },
+          () => readServiceCategoryPage(request, page));
         return { success: true, ...request, page, hasMore, nextPage: hasMore ? page + 1 : null, total, totalPages,
           genres: request.source === 'hongguo' ? genres : [],
           results: entries.map(({ seriesId, title, episodeTotal, rank }) => ({ source: request.source, seriesId, title,
@@ -2767,6 +2793,8 @@ function serviceDownloadBackend(state) {
       } : { locked: series?.episodes?.filter(episode => episode.locked).length ?? null };
       return { ...summary, ...details, preview: job.preview || null, cancelledAt: job.cancelledAt || null,
         admission: state.episodeCounts(job), episodes, nextOffset,
+        ...(summary.source === 'hongguo' && { upstream: upstreamScheduler?.snapshot() }),
+        ...(job.retryAt && { retryAt: job.retryAt }),
         ...(error && { error: safeErrorText(error) }) };
     },
     async retry(id) {
@@ -2887,6 +2915,8 @@ async function startWorker() {
     store.init(path.join(serviceOptions.dataDir, 'data.json'), { separateDownloads: true });
     const state = store.getDownloadState();
     if (!state) throw new Error('下载服务无法打开批次数据库');
+    upstreamScheduler = createRequestScheduler({ state, ...requestSettings() });
+    setSdkRequestScheduling(upstreamScheduler.enabled);
     startDownloadBatchRunner(state);
     loadDownloadTasks();
     await recoverPublishedDownloads();
@@ -2897,11 +2927,13 @@ async function startWorker() {
     playbackSourceOrder.setSourceOrder(settings.playback_source_order);
     startupStage = '初始化网络';
     downloadProxyPool = createDownloadProxyPool({ axios });
+    installRequestScheduler(axios, upstreamScheduler);
     const proxyStartup = await applyProxyForStartup(settings);
     proxyStartupFallback = proxyStartup.fallback;
     if (proxyStartup.fallback) throw new Error(`启动代理不可用：${proxyStartup.reason}`);
     if (process.env.HG_LINUX_SDK_PLAYBACK && !isSdkPlaybackEnabled())
-      console.warn('[Linux SDK] 已跳过：需要 Linux x86_64、绝对路径和直连网络');
+      console.warn(upstreamScheduler.enabled ? '[Linux SDK] 已跳过：统一限速已启用'
+        : '[Linux SDK] 已跳过：需要 Linux x86_64、绝对路径和直连网络');
     try {
       const bundledEnvelope = JSON.parse(fs.readFileSync(path.join(__dirname, 'source-packs', 'hongguo-playback.pack.json'), 'utf8'));
       appSourcePacks = createSourcePackService({ filePath: path.join(serviceOptions.dataDir, 'source-packs.json'),
@@ -2919,7 +2951,9 @@ async function startWorker() {
     console.log('[Download Service]', downloadService.address().port);
     setDanmakuIdentityFile(path.join(serviceOptions.dataDir, 'danmaku-client.json'));
     metadataController = new AbortController();
-    metadataQueue = createMetadataQueue({ signal: metadataController.signal, run: collectDownloadMetadata, save: saveMetadataProgress,
+    metadataQueue = createMetadataQueue({ signal: metadataController.signal,
+      run: (task, context) => managedRequestOperation({ batchId: task.desktopBatchId, taskId: task.id, operation: 'metadata' },
+        () => collectDownloadMetadata(task, context)), save: saveMetadataProgress,
       report(task, error, status) {
         const reason = safeErrorText(error?.message || error);
         logRankEpisode(task, status === 'retry' ? '元数据等待重试' : '元数据未完成', reason);
@@ -2950,6 +2984,7 @@ app.on('before-quit', event => {
   downloadService?.close();
   downloadService?.closeAllConnections();
   metadataController?.abort();
+  upstreamScheduler?.close();
   batchClosing = true;
   const pending = [batchRunner?.stop(), ...downloadRuns.values()].filter(Boolean);
   const downloading = downloadQueue.length || pending.length || sourceRetryTimers.size;

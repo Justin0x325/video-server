@@ -1,4 +1,5 @@
 const { signedMetadataRequest, parseSearchInteger, requestJson } = require('./app-source');
+const { requestTime, requestTimeout } = require('./request-signal');
 const { cleanTitle, appCover } = require('./hongguo-app-search');
 
 const SITE = 'https://hongguoduanju.com';
@@ -118,12 +119,12 @@ async function browseList(options = {}) {
       state.pending.delete(pendingPage); request.controller.abort();
     }
   }
-  const controller = new AbortController(), deadline = Date.now() + TIMEOUT_MS;
+  const controller = new AbortController(), deadline = requestTime() + TIMEOUT_MS;
   let timer, abort;
   const timeout = new Promise((_, reject) => {
     abort = () => reject(appError('App 目录请求已取消', 'APP_CANCELLED'));
     controller.signal.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => { reject(appError('App 目录加载超时', 'APP_TIMEOUT')); controller.abort(); }, TIMEOUT_MS);
+    timer = requestTimeout(() => { reject(appError('App 目录加载超时', 'APP_TIMEOUT')); controller.abort(); }, TIMEOUT_MS);
   });
   const task = Promise.resolve().then(async () => {
     if (controller.signal.aborted) throw appError('App 目录请求已取消', 'APP_CANCELLED');
@@ -154,7 +155,7 @@ async function browseList(options = {}) {
     : appError(/TIMEOUT|ETIMEDOUT|ECONNABORTED/.test(error.code || '') ? 'App 目录加载超时' : 'App 目录网络请求失败',
       /TIMEOUT|ETIMEDOUT|ECONNABORTED/.test(error.code || '') ? 'APP_TIMEOUT' : 'APP_NETWORK'), sourceUrl))
     .finally(() => {
-      clearTimeout(timer); controller.signal.removeEventListener('abort', abort);
+      timer?.(); controller.signal.removeEventListener('abort', abort);
       if (state.pending.get(pg)?.promise === promise) state.pending.delete(pg);
     });
   state.pending.set(pg, { promise, controller, forceRefresh });

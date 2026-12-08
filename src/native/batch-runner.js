@@ -1,4 +1,5 @@
 const { safeErrorText } = require('./error-text');
+const { RATE_LIMITED, MAX_TIMER_MS } = require('./hongguo-request-scheduler');
 
 function checkpointCategoryPage(state, job, page) {
   const scan = job.scan;
@@ -34,6 +35,12 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
   let running = null, timer = null, closed = false, lastBatchId;
   let wakeRequested = false;
 
+  function deferBatch(job, error) {
+    state.saveBatch({ ...job, retryAt: error.retryAt, error: safeErrorText(error.message) });
+    onChange();
+    return true;
+  }
+
   async function step() {
     if (closed || !canWork()) return false;
     const slots = capacity();
@@ -64,11 +71,12 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
           for (const [key, value] of Object.entries(result.counts)) preview.counts[key] += value;
         } catch (error) {
           if (!stillCurrent()) return false;
+          if (error?.code === RATE_LIMITED) return deferBatch(job, error);
           preview.seriesFailed++;
           preview.error = safeErrorText(error?.message || error);
         }
         preview.checked++;
-        state.commitCheck({ ...job, preview }, item, pending);
+        state.commitCheck({ ...job, preview, retryAt: null, error: null }, item, pending);
       }
       onChange();
       return true;
@@ -86,6 +94,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
         }
       } catch (error) {
         if (!stillCurrent()) return false;
+        if (error?.code === RATE_LIMITED) return deferBatch(job, error);
         const message = safeErrorText(error?.message || error);
         const attempts = job.scan ? job.scan.attempts + 1 : 0;
         if (job.scan && (attempts >= 4 || error?.code === 'INVALID_CATALOG')) {
@@ -140,6 +149,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
       onAdmitted?.(job, taskIds);
     } catch (error) {
       if (!ownsCheckpoint()) return false;
+      if (error?.code === RATE_LIMITED) return deferBatch(job, error);
       if (error?.code === 'BATCH_STORAGE_ERROR' || error?.code === 'ENOSPC') {
         state.saveBatch({ ...job, paused: true, error: safeErrorText(error?.message || error) });
       } else if (!canWork()) {
@@ -173,7 +183,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
           if (deadlines.length) schedule(Math.max(0, Math.min(...deadlines) - now()));
         }
       }).catch(error => { running = null; wakeRequested = false; onFailure(error); });
-    }, delay);
+    }, Math.min(delay, MAX_TIMER_MS));
     timer.unref?.();
   }
   return {
