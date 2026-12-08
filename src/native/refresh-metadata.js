@@ -2,12 +2,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
+const axios = require('axios');
 const { createNodeDownloadPlatform } = require('./node-download-platform');
 const { DOWNLOAD_STATE_FILE, openDownloadState, readDownloadSnapshot } = require('./download-state');
 const { readFileIdentity, fileIdentityStillSameObject, legacyFileMatches } = require('./file-identity');
 const { pathConflicts } = require('./download-task-view');
 const { createProxyConfig } = require('./proxy-config');
 const { safeErrorText } = require('./error-text');
+const { createRequestScheduler, installRequestScheduler, requestSettings, managedRequestOperation, RATE_LIMITED }
+  = require('./hongguo-request-scheduler');
+const { requestTime } = require('./request-signal');
 
 const repo = path.resolve(__dirname, '../..');
 const availableSources = new Set(['hongguo', 'xifan', 'hema']);
@@ -91,15 +95,22 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
     let latest;
     if (availableSources.has(source) && (source === 'hongguo' || settings?.builtin_sources?.[source] !== false)) {
       try {
-        const detail = await fetchEpisodeList(seriesId, { force: true,
-          contentType: original?.content_type || group[0].hongguoInfo.content_type,
-          deadline: Date.now() + 20000 });
+        const detail = await managedRequestOperation({ operation: 'episodes', signal }, () => fetchEpisodeList(seriesId, {
+          force: true, contentType: original?.content_type || group[0].hongguoInfo.content_type,
+          deadline: requestTime() + 20000,
+        }));
         const { total } = readEpisodeDirectory(detail, seriesId);
         current = updatedSeries(original, detail, total);
         latest = new Map(detail.episodes.map(item => [Number(item.vid_index), item]));
-      } catch (_) {
-        stats.catalogErrors++;
-        console.warn(`剧目 ${seriesId} 的来源分集目录读取失败，保留已有目录`);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error.code === RATE_LIMITED) {
+          stats.deferred++;
+          console.warn(`剧目 ${seriesId} 的分集目录待补采，${safeErrorText(error.message)}`);
+        } else {
+          stats.catalogErrors++;
+          console.warn(`剧目 ${seriesId} 的来源分集目录读取失败，保留已有目录`);
+        }
       }
     }
     const seriesJobs = new Map();
@@ -120,10 +131,11 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
           if (fs.realpathSync(outputDir) !== task.root || fs.realpathSync(task.original) !== task.savePath
               || !fileIdentityStillSameObject(task.identity, task.savePath)) throw new Error('视频文件或目录已变化');
         };
-        const result = await exportDownloadMetadata({ savePath: task.savePath, episode, series: current, refresh: true,
-          quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
-          probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
-        });
+        const result = await managedRequestOperation({ operation: 'metadata', taskId: task.id, signal },
+          () => exportDownloadMetadata({ savePath: task.savePath, episode, series: current, refresh: true,
+            quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
+            probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
+          }));
         saveMetadata(task.id, result?.complete ? 'completed' : 'pending');
         const directory = path.dirname(task.savePath);
         if (!reported.has(directory)) {
@@ -140,8 +152,14 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
         console.log(`[${processed + 1}/${files.length}] ${label} ${detail}`);
       } catch (error) {
         if (signal.aborted) throw error;
-        stats.failed++;
-        console.warn(`${label} 写入失败，${safeErrorText(error?.message || '未知错误')}`);
+        const reason = safeErrorText(error?.message || '未知错误');
+        if (error?.code === RATE_LIMITED) {
+          stats.deferred++;
+          console.warn(`${label} 待补采，${reason}`);
+        } else {
+          stats.failed++;
+          console.warn(`${label} 写入失败，${reason}`);
+        }
       } finally { processed++; }
     }
     for (let offset = 0; offset < group.length; offset += 2) {
@@ -165,31 +183,39 @@ async function main() {
   const root = fs.realpathSync(outputDir);
   const { app } = createNodeDownloadPlatform();
   app.setPath('userData', dataDir);
-  const { settings, tasks: legacyTasks, series: legacySeries } = loadSettings(dataDir);
-  if (!fs.existsSync(configFile) && !Array.isArray(legacyTasks)) throw new Error('资料目录中没有下载记录');
   if (!values['dry-run'] && !app.requestSingleInstanceLock()) throw new Error('Worker 或另一个补采脚本正在使用资料目录，请停止后重试');
   const controller = new AbortController();
   const abort = () => controller.abort();
   process.once('SIGINT', abort);
   process.once('SIGTERM', abort);
-  let downloadState;
+  let downloadState, scheduler;
   try {
-    const state = fs.existsSync(configFile) ? readDownloadSnapshot(configFile) : { tasks: legacyTasks, series: legacySeries || [] };
+    const { settings, downloadsInDatabase, tasks: legacyTasks, series: legacySeries } = loadSettings(dataDir);
+    const hasDatabase = fs.existsSync(configFile);
+    if (!hasDatabase && downloadsInDatabase) throw new Error('下载数据库缺失，请恢复资料目录中的数据库文件');
+    if (!hasDatabase && !Array.isArray(legacyTasks)) throw new Error('资料目录中没有下载记录');
+    const state = hasDatabase ? readDownloadSnapshot(configFile) : { tasks: legacyTasks, series: legacySeries || [] };
     const { files, skipped } = completedFiles(state.tasks, root, seriesId);
     console.log(`剧目 ${seriesId} · ${files.length} 个成品 · 已跳过 ${skipped} 个无法确认的文件`);
     if (values['dry-run'] || !files.length) return;
-    if (fs.existsSync(configFile)) downloadState = openDownloadState(configFile);
+    const limits = requestSettings();
+    downloadState = openDownloadState(configFile);
+    if (!hasDatabase) downloadState.initialize(state);
+    scheduler = createRequestScheduler({ state: downloadState, ...limits });
+    installRequestScheduler(axios, scheduler);
     const records = new Map(state.tasks.map(task => [task.id, task]));
-    const stats = { updated: 0, skipped, failed: 0, partial: 0, unavailable: 0, episodeErrors: 0, catalogErrors: 0, seriesErrors: 0 };
+    const stats = { updated: 0, skipped, failed: 0, partial: 0, unavailable: 0, deferred: 0,
+      episodeErrors: 0, catalogErrors: 0, seriesErrors: 0 };
     await refreshLibrary({ files: files.map(file => ({ ...file, root })), series: state.series, settings, dataDir,
       outputDir, signal: controller.signal, stats,
       saveMetadata(id, status) {
-        if (downloadState) downloadState.tasks.update([{ ...records.get(id), metadata: { status } }]);
+        downloadState.tasks.update([{ ...records.get(id), metadata: { status } }]);
       },
     });
-    console.log(`写入 ${stats.updated} 集 · 跳过 ${stats.skipped} 集 · 写入失败 ${stats.failed} 集 · 来源受限 ${stats.unavailable} 集 · 部分采集 ${stats.partial} 集 · 读取错误 ${stats.episodeErrors} 集 · 目录请求失败 ${stats.catalogErrors} 部 · 剧目资料请求失败 ${stats.seriesErrors} 项`);
-    if (stats.failed || stats.partial || stats.episodeErrors || stats.catalogErrors || stats.seriesErrors) process.exitCode = 1;
+    console.log(`写入 ${stats.updated} 集 · 跳过 ${stats.skipped} 集 · 写入失败 ${stats.failed} 集 · 来源受限 ${stats.unavailable} 集 · 部分采集 ${stats.partial} 集 · 限流延期 ${stats.deferred} 项 · 读取错误 ${stats.episodeErrors} 集 · 目录请求失败 ${stats.catalogErrors} 部 · 剧目资料请求失败 ${stats.seriesErrors} 项`);
+    if (stats.failed || stats.partial || stats.deferred || stats.episodeErrors || stats.catalogErrors || stats.seriesErrors) process.exitCode = 1;
   } finally {
+    scheduler?.close();
     downloadState?.close();
     process.off('SIGINT', abort);
     process.off('SIGTERM', abort);
