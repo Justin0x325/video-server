@@ -24,7 +24,8 @@ function loadNative({ axios = {}, appFetch, openhongguoFetch, linuxSdk, timers, 
             parseSdkPlayModel: require('./app-source').parseSdkPlayModel,
         };
         if (name === './linux-sdk-playback' && linuxSdk) return {
-            isSdkPlaybackEnabled: () => true, SDK_TIMEOUT_MS: 18000, resolveSdkPlayback: linuxSdk,
+            isSdkPlaybackEnabled: () => true, SDK_COLD_TIMEOUT_MS: require('./linux-sdk-playback').SDK_COLD_TIMEOUT_MS,
+            resolveSdkPlayback: linuxSdk,
         };
         if (name === './openhongguo-source') return {
             fetchPlayUrlSingle: openhongguoFetch || (async () => { throw new Error('fixture openhongguo unavailable'); }),

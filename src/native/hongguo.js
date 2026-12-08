@@ -972,7 +972,7 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
     const allowLowerQuality = options.allowLowerQuality === true && quality !== 'auto';
     const contentType = ['1001', '1004'].includes(String(options.content_type || options.contentType)) ? String(options.content_type || options.contentType) : '1004';
     const sourceOrder = playbackSourceOrder.getSourceOrder();
-    const sdk = linuxSdkPlayback.isSdkPlaybackEnabled();
+    const sdk = linuxSdkPlayback.isSdkPlaybackEnabled(String(vid));
     const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}${sdk ? ':linux-sdk' : ''}:order-${sourceOrder.join('-')}:proxy-${currentDownloadProxyId() ?? 'default'}`;
     const result = await cachedRequest(cacheKey, 30000, signal => fetchPlayUrlFresh(
       vid, sid, skipWeb, signal, quality, allowLowerQuality, contentType,
@@ -1015,7 +1015,8 @@ function sourceFailure(source, error) {
       ...(reason === 'NETWORK_ERROR' ? network : {}),
       message: `匿名播放设备注册失败${detail ? `（${detail}）` : ''}${transient ? '，请检查网络，10 秒后重试' : '；本机冷却 10 秒后可手动重试，上游何时恢复暂无法确认'}` };
   }
-  const status = Number(error?.status || error?.response?.status || message.match(/HTTP\s+(\d{3})/)?.[1]);
+  const status = Number(error?.status || error?.response?.status || code.match(/^HTTP_(\d{3})$/)?.[1]
+    || message.match(/HTTP\s+(\d{3})/)?.[1]);
   if (status >= 300 && status <= 599) return { source, code: `HTTP_${status}`, message: `请求失败（HTTP ${status}）` };
   if (code === 'SECURITY_BLOCKED' || code.startsWith('ERR_WEB_MEDIA_')) return { source, code: 'SECURITY_BLOCKED', message: '片源地址被安全校验阻止' };
   if (code === 'EMPTY_RESPONSE' || error?.emptyResponse || /接口返回空响应/.test(message)) {
@@ -1026,6 +1027,9 @@ function sourceFailure(source, error) {
     message: network.networkFailure ? `${networkDetails[network.networkFailure]}，请稍后重试` : '网络连接失败，请稍后重试' };
   if (code === 'PREVIEW_ONLY') return { source, code, message: '网页仅提供预览，未作为完整片源' };
   if (code === 'ANONYMOUS_LIMITED') return { source, code, message: '匿名设备暂时受限，已短暂跳过该来源' };
+  if (code === 'RATE_LIMITED') return { source, code, message: '接口暂时限流' };
+  if (code === 'AUTHENTICATION_REQUIRED' || code === 'DEVICE_REJECTED')
+    return { source, code, message: '接口拒绝匿名设备访问' };
   if (code === 'QUALITY_UNAVAILABLE') return { source, code, message: ['720p', '1080p'].includes(error?.quality)
     ? `本集暂无尺寸可确认且满足 ${error.quality} 的 H.264/HEVC 片源，未降级` : '未取得满足所选清晰度的片源，未降级' };
   if (code === 'NO_COMPATIBLE_SOURCE') return { source, code, message: '本集暂未提供兼容的 H.264/HEVC 片源' };
@@ -1058,7 +1062,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   if (quality !== 'auto' && allowLowerQuality && order.includes('web')) {
     order = [...order.filter(item => item !== 'web'), 'web'];
   }
-  if (linuxSdkPlayback.isSdkPlaybackEnabled()) {
+  if (linuxSdkPlayback.isSdkPlaybackEnabled(String(vid))) {
     const position = Math.max(order.indexOf('openhongguo'), order.indexOf('app')) + 1;
     order = [...order.slice(0, position), 'linux-sdk', ...order.slice(position)];
   }
@@ -1095,7 +1099,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   };
 
   // Per-provider budgets leave time for the remaining playback routes.
-  const providerBudgets = { openhongguo: 9000, app: 12000, web: 8000, 'linux-sdk': linuxSdkPlayback.SDK_TIMEOUT_MS };
+  const providerBudgets = { openhongguo: 9000, app: 12000, web: 8000, 'linux-sdk': linuxSdkPlayback.SDK_COLD_TIMEOUT_MS };
 
   for (const provider of order) {
     throwIfAborted(signal);
@@ -1106,7 +1110,8 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
         const result = await fetchApp(attemptSignal);
         if (result?.url) return result;
       } else if (provider === 'linux-sdk') {
-        if (sources.some(item => ['HTTP_403', 'HTTP_429', 'ANONYMOUS_LIMITED', 'BUSINESS_REJECTED'].includes(item.code))) continue;
+        if (sources.some(item => ['HTTP_401', 'HTTP_403', 'HTTP_429', 'RATE_LIMITED', 'ANONYMOUS_LIMITED', 'BUSINESS_REJECTED',
+          'AUTHENTICATION_REQUIRED', 'DEVICE_REJECTED'].includes(item.code) || item.registrationFailure === 'BUSINESS_REJECTED')) continue;
         try {
           const result = await linuxSdkPlayback.resolveSdkPlayback(String(vid), { contentType, signal: attemptSignal });
           throwIfAborted(attemptSignal);

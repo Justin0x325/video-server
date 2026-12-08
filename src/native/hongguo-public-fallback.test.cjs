@@ -41,7 +41,15 @@ test('a legacy source order tries OpenHongGuo, App and public Web in order', asy
 });
 
 test('Linux SDK supplies a validated source and skips explicit upstream restrictions', async () => {
-  for (const status of [503, 429]) {
+  for (const [openFailure, appFailure, useSdk] of [
+    [{ code: 'MISSING_MODEL' }, { status: 503 }, true],
+    [{ code: 'MISSING_MODEL' }, { status: 429 }, false],
+    [{ code: 'RATE_LIMITED' }, { status: 503 }, false],
+    [{ code: 'HTTP_429' }, { status: 503 }, false],
+    [{ code: 'AUTHENTICATION_REQUIRED' }, { status: 503 }, false],
+    [{ code: 'MISSING_MODEL' }, { code: 'DEVICE_REGISTRATION_FAILED', registrationFailure: 'BUSINESS_REJECTED' }, false],
+    [{ code: 'MISSING_MODEL' }, { code: 'DEVICE_REGISTRATION_FAILED', registrationFailure: 'NETWORK_ERROR' }, true],
+  ]) {
     const calls = [];
     const axios = async () => {
       calls.push('web');
@@ -50,7 +58,8 @@ test('Linux SDK supplies a validated source and skips explicit upstream restrict
     axios.post = async () => ({ status: 200, data: Buffer.from('{}') });
     const native = loadNative({
       axios, sourceOrder: ['openhongguo', 'app', 'web'],
-      appFetch: async () => { throw Object.assign(new Error('fixture App'), { status }); },
+      openhongguoFetch: async () => { throw Object.assign(new Error('fixture OpenHongGuo'), openFailure); },
+      appFetch: async () => { throw Object.assign(new Error('fixture App'), appFailure); },
       linuxSdk: async (vid, options) => {
         calls.push('linux-sdk');
         assert.equal(vid, '7690125606729550872');
@@ -63,8 +72,8 @@ test('Linux SDK supplies a validated source and skips explicit upstream restrict
     });
     const result = await native.fetchPlayUrlSingle('7690125606729550872', '22', { content_type: '1001' });
     assert.equal(result.url, media);
-    assert.equal(result.sourceProvider || result.source, status === 503 ? 'linux-sdk' : 'web');
-    assert.deepEqual(calls, status === 503 ? ['linux-sdk'] : ['web']);
+    assert.equal(result.sourceProvider || result.source, useSdk ? 'linux-sdk' : 'web');
+    assert.deepEqual(calls, useSdk ? ['linux-sdk'] : ['web']);
   }
 });
 

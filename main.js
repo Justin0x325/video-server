@@ -5,7 +5,7 @@ const path = require('node:path');
 const { app } = require('./src/native/node-download-platform').createNodeDownloadPlatform();
 
 const { downloadServiceOptions, startDownloadService } = require('./src/native/download-service');
-const { isSdkPlaybackEnabled, SDK_TIMEOUT_MS } = require('./src/native/linux-sdk-playback');
+const { isSdkPlaybackEnabled, SDK_COLD_TIMEOUT_MS } = require('./src/native/linux-sdk-playback');
 
 let downloadService;
 
@@ -518,8 +518,8 @@ function isTransientRegistrationFailure(error) {
 function isDownloadSourceRejection(error) {
   if (error?.code === 'DEVICE_REGISTRATION_FAILED') return !isTransientRegistrationFailure(error);
   return error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
-    && error.sources.some(item => item.source === 'app'
-      && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429))$/.test(item.code));
+    && error.sources.some(item => (item.source === 'app' && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429))$/.test(item.code))
+      || (item.source === 'openhongguo' && ['RATE_LIMITED', 'HTTP_429'].includes(item.code)));
 }
 
 function holdHongguoLookups(delay) {
@@ -1689,7 +1689,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       try {
         info = !round && options.playInfo;
         if (!info) {
-          const sdkBudget = /^\d{1,30}$/.test(String(vid)) && isSdkPlaybackEnabled() ? SDK_TIMEOUT_MS : 0;
+          const sdkBudget = isSdkPlaybackEnabled(String(vid)) ? SDK_COLD_TIMEOUT_MS : 0;
           lookup = boundedSignal(controller.signal, 30000 + sdkBudget);
           info = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
             { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
@@ -2900,6 +2900,8 @@ async function startWorker() {
     const proxyStartup = await applyProxyForStartup(settings);
     proxyStartupFallback = proxyStartup.fallback;
     if (proxyStartup.fallback) throw new Error(`启动代理不可用：${proxyStartup.reason}`);
+    if (process.env.HG_LINUX_SDK_PLAYBACK && !isSdkPlaybackEnabled())
+      console.warn('[Linux SDK] 已跳过：需要 Linux x86_64、绝对路径和直连网络');
     try {
       const bundledEnvelope = JSON.parse(fs.readFileSync(path.join(__dirname, 'source-packs', 'hongguo-playback.pack.json'), 'utf8'));
       appSourcePacks = createSourcePackService({ filePath: path.join(serviceOptions.dataDir, 'source-packs.json'),

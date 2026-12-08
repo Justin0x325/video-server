@@ -13,7 +13,9 @@ bash scripts/build-linux-sdk-playback.sh
 HG_LINUX_SDK_PLAYBACK="$(pwd -P)/.runtime/hongguo-sdk-playback" bash setup.sh
 ```
 
-常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。SDK 每次最多等待 18 秒，且同一 Worker 最多运行一个 helper。helper 正忙或失败时继续执行后续线路。上游明确拒绝、匿名受限或返回 429 时跳过该 SDK。使用下载代理轮换的任务也会跳过，因为 helper 使用进程环境中的常规代理。
+常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。上游限流、拒绝匿名访问或拒绝设备注册时跳过 Linux SDK。固定上游 helper 使用直连，Worker 配置常规代理或下载代理池时自动跳过该路线。
+
+首次使用或缓存缺项时，helper 有最多 4 分钟完成注册、资源初始化和取源。设备档案及资源文件齐备后，单次 helper 仍为 18 秒。同一 Worker 最多运行一个 helper。helper 正忙、超时或失败时继续尝试后续路线。构建脚本的 `ping` 只检查可执行文件能否启动和应答。部署验收应在 Linux x86_64 上用独立资料目录检查一次空缓存下的单集取源，再检查缓存齐备后的取源。
 
 ## 一键启动
 
