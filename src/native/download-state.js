@@ -7,7 +7,7 @@ const PENDING_METADATA = `json_extract(payload, '$.status') = 'completed'
   AND json_extract(payload, '$.metadata.status') IN ('pending', 'retry')`;
 
 function completedMetadata(task) {
-  return task.status === 'completed' && ['completed', 'skipped'].includes(task.metadata?.status)
+  return task.status === 'completed' && ['completed', 'skipped', 'failed'].includes(task.metadata?.status)
     ? JSON.stringify(task.metadata) : null;
 }
 
@@ -77,6 +77,15 @@ function openDownloadState(file) {
           AND json_extract(task.payload, '$.metadata.status') IN ('completed', 'skipped');
         COMMIT;`);
     }
+    if (!db.prepare('SELECT 1 FROM initialized WHERE id=2').get()) {
+      db.exec(`BEGIN IMMEDIATE;
+        UPDATE download_batch_task_completions AS delivery SET metadata = json_extract(task.payload, '$.metadata')
+          FROM download_tasks AS task WHERE delivery.task = task.id AND delivery.metadata IS NULL
+          AND json_extract(task.payload, '$.status') = 'completed'
+          AND json_extract(task.payload, '$.metadata.status') = 'failed';
+        INSERT INTO initialized VALUES (2);
+        COMMIT;`);
+    }
   } catch (error) {
     db.close();
     throw error;
@@ -136,6 +145,8 @@ function openDownloadState(file) {
   const setLinkedMetadata = db.prepare(`UPDATE download_batch_task_completions SET metadata=?
     WHERE task=? AND metadata IS NULL AND batch IN (SELECT batch FROM download_batch_tasks WHERE task=?)`);
   const clearTaskMetadata = db.prepare('UPDATE download_batch_task_completions SET metadata=NULL WHERE batch=? AND task=?');
+  const reopenFailedMetadata = db.prepare(`UPDATE download_batch_task_completions SET metadata=?
+    WHERE batch=? AND task=? AND json_extract(metadata, '$.status') = 'failed'`);
   const completedTasks = db.prepare(`SELECT task FROM download_batch_task_completions WHERE batch=?
     UNION SELECT task FROM download_batch_admissions WHERE batch=? AND kind IN ('existing', 'downloaded', 'repaired')`);
   const readCompletedMetadata = db.prepare('SELECT task, metadata FROM download_batch_task_completions WHERE batch=? AND metadata IS NOT NULL');
@@ -386,6 +397,13 @@ function openDownloadState(file) {
     completedTaskIds(id) { return new Set(completedTasks.all(id, id).map(row => row.task)); },
     completedTaskMetadata(id) {
       return new Map(readCompletedMetadata.all(id).map(row => [row.task, JSON.parse(row.metadata)]));
+    },
+    retryTaskMetadata(id, taskId) {
+      const row = readCompletedTask.get(taskId);
+      if (!row) return false;
+      const task = JSON.parse(row.payload);
+      if (!['pending', 'retry', 'completed', 'skipped'].includes(task.metadata?.status)) return false;
+      return Boolean(reopenFailedMetadata.run(completedMetadata(task), id, taskId).changes);
     },
     taskConsumers,
   };

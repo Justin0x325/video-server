@@ -9,6 +9,7 @@ const { openDownloadState } = require('./download-state');
 const { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED }
   = require('./hongguo-request-scheduler');
 const { boundedSignal, joinSharedRequest, requestTime } = require('./request-signal');
+const { fetchEpisodeComments, requestWindow } = require('./danmaku');
 
 const app = 'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1';
 const oldApp = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
@@ -68,6 +69,40 @@ test('shared quota sends basic metadata with general requests and keeps comments
   assert.equal(records[4].taskId, 'metadata-1');
   assert.equal(records[5].outcome, 'redirect');
   assert.equal(records[1].durationMs, 0, 'queue time does not count as network duration');
+});
+
+test('episode comments and danmaku sign with the clock at dispatch after waiting for a slot', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+  const state = openDownloadState(':memory:');
+  const sent = [];
+  const { client, scheduler } = harness(t, state, async config => {
+    if (config.data) {
+      const url = new URL(config.url);
+      sent.push([JSON.parse(config.data).comment_type, Date.now(), Number(url.searchParams.get('_rticket')),
+        Number(config.headers.get('X-Khronos'))]);
+    }
+    return httpResult(config, 200, {}, { code: 0, data: { data_list: [], common_list_info: { has_more: false } } });
+  }, requestSettings({ HG_UPSTREAM_REQUESTS_PER_MINUTE: '1' }));
+  t.after(() => { scheduler.close(); state.close(); });
+  await client.get(app);
+  const vid = '12345678', seriesId = '12345679';
+  const pending = [
+    managedRequestOperation({ operation: 'metadata' }, () => fetchEpisodeComments({ vid, seriesId, transport: client.post })),
+    managedRequestOperation({ operation: 'metadata' }, () => requestWindow({ vid, bookId: seriesId, start: 0,
+      duration: 1000, transport: client.post })),
+  ];
+  await turn();
+  assert.equal(scheduler.snapshot().waiting, 2);
+  assert.deepEqual(sent, []);
+  for (let slot = 0; slot < 2; slot++) {
+    t.mock.timers.tick(60_000);
+    await turn();
+  }
+  await Promise.all(pending);
+  assert.deepEqual(sent, [
+    [4, 1_700_000_060_000, 1_700_000_060_000, 1_700_000_060],
+    [20, 1_700_000_120_000, 1_700_000_120_000, 1_700_000_120],
+  ]);
 });
 
 test('429 survives SQLite reopen, covers different playback routes and admits only one probe', async t => {

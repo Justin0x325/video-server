@@ -2820,9 +2820,15 @@ function serviceDownloadBackend(state) {
       const job = lookup(id);
       if (result.success && !busy(job) && !job.paused) {
         const delivered = state.completedTaskMetadata(job.id);
-        const retryMetadata = tasksFor(job).filter(task => task.status === 'completed'
-          && task.metadata?.status === 'failed' && !delivered.has(task.id));
-        const metadataCount = retryMetadata.filter(task => queueDownloadMetadata(task, undefined, true)).length;
+        let metadataCount = 0;
+        for (const task of tasksFor(job)) {
+          if (task.status !== 'completed') continue;
+          const previous = delivered.get(task.id);
+          if (previous && previous.status !== 'failed') continue;
+          const queued = task.metadata?.status === 'failed' && queueDownloadMetadata(task, undefined, true);
+          const reopened = previous?.status === 'failed' && state.retryTaskMetadata(job.id, task.id);
+          if (queued || reopened) metadataCount++;
+        }
         if (metadataCount) result.metadataCount = metadataCount;
       }
       if (result.success && job?.scan?.stopReason === 'catalog_error' && !job.paused) {

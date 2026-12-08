@@ -106,16 +106,19 @@ test('history and batch detail keep an old completion when the same episode is d
   const backend = vm.runInNewContext(`${parts.join('\n')}\nserviceDownloadBackend(state);`, {
     state, downloadTasks: [redownload], seriesRegistry: [], storageError: null, batchRunnerError: '', upstreamScheduler: null,
     batchTaskHeld: () => false, isTaskInFlight: () => true, hasCompleteTaskFile: () => false, safeErrorText: String,
+    batchActions: new Set(), batchClosing: false, quitCleanup: false, retryDownloadBatch: async () => ({ success: true }),
+    queueDownloadMetadata: () => assert.fail('a newer metadata attempt already exists'),
   });
   const token = 'batch-history-test';
   const server = await startDownloadService({ token, port: 0, root: os.tmpdir() }, backend);
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const get = async route => {
+  const request = async (route, method = 'GET') => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/download-jobs${route}`, {
-      headers: { Authorization: `Bearer ${token}` },
+      method, headers: { Authorization: `Bearer ${token}` },
     });
     return { status: response.status, body: await response.json() };
   };
+  const get = request;
   const history = (await get('')).body.jobs;
   assert.deepEqual(history.map(job => [job.id, job.status, job.counts.completed, job.counts.downloading]), [
     [replacement, 'running', 0, 1], [shared, 'completed', 1, 0], [original, 'completed', 1, 0],
@@ -168,6 +171,33 @@ test('history and batch detail keep an old completion when the same episode is d
   assert.equal(newDelivery.episodes[0].metadataStatus, 'pending');
   assert.equal(newDelivery.episodes[0].fileId, oldDelivery.episodes[0].fileId);
   assert.equal((await get('')).body.jobs.find(job => job.id === replacement).deliveryStatus, 'completed');
+
+  const secondFailure = 'e'.repeat(64), newerAudit = 'f'.repeat(64);
+  const admitExisting = id => {
+    state.createBatch({ id, run: id, phase: 'settled', trackEpisodes: true, origin: { kind: 'service', seriesId } }, [{ item }]);
+    state.commitItem(id, entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
+  };
+  admitExisting(secondFailure);
+  redownload.metadata = { status: 'failed', stage: 'details', error: 'fixture exhausted retries' };
+  state.tasks.update([redownload]);
+  assert.equal((await get(`/${audit}`)).body.deliveryStatus, 'completed_with_errors');
+  redownload.metadata = { status: 'pending', stage: 'details' };
+  state.tasks.update([redownload]);
+  admitExisting(newerAudit);
+  assert.equal((await get(`/${newerAudit}`)).body.deliveryStatus, 'downloaded');
+  assert.equal((await get(`/${audit}`)).body.episodes[0].metadataError, 'fixture exhausted retries');
+
+  const retry = await request(`/${audit}/retry`, 'POST');
+  assert.equal(retry.status, 202);
+  assert.equal(retry.body.metadataCount, 1);
+  assert.equal((await get(`/${audit}`)).body.episodes[0].metadataStatus, 'pending');
+  redownload.metadata = { status: 'completed' };
+  state.tasks.update([redownload]);
+  assert.equal((await get(`/${audit}`)).body.deliveryStatus, 'completed');
+  assert.equal((await get(`/${secondFailure}`)).body.deliveryStatus, 'completed_with_errors');
+  assert.equal((await get(`/${newerAudit}`)).body.deliveryStatus, 'completed');
+  assert.equal((await request(`/${secondFailure}/retry`, 'POST')).body.metadataCount, 1);
+  assert.equal((await get(`/${secondFailure}`)).body.deliveryStatus, 'completed');
 });
 
 test('download service authenticates callers and preserves the entire Hongguo ID', async () => {

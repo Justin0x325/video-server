@@ -319,6 +319,36 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   });
 });
 
+test('preserves prior official comments when another attempt only fetches part of the list', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-comments-retry-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const seriesId = '1234567', vid = '7654321';
+  const file = path.join(folder, 'E1.metadata.json');
+  const row = (id, text) => ({ comment: { comment_id: id, common: {
+    group_id: vid, status: 1, content: { text },
+  } } });
+  let rows = [row('1', 'old'), row('2', 'retained'), row('3', 'also retained')];
+  const input = { savePath: path.join(folder, 'E1.mp4'), episode: { series_id: seriesId, vid, vid_index: 1 }, check() {},
+    fetchers: {
+      async publicDetails() { return { success: true, title: '样本' }; },
+      async videoDetail() { return videoDetail(seriesId, episodeCounts(vid, 1, 0, 10)); },
+      async danmaku() { return { success: true, items: [] }; },
+      async comments() {
+        return { pages: [{ data_list: rows, common_list_info: { total: 10 } }], stop_reason: 'request_error' };
+      },
+    },
+  };
+  assert.equal((await exportDownloadMetadata(input)).complete, false);
+  rows = [row('1', 'updated'), row('4', 'new')];
+  assert.equal((await exportDownloadMetadata(input)).complete, false);
+  const { comments } = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(comments.status, 'partial');
+  assert.equal(comments.captured_count, 4);
+  assert.deepEqual(comments.items.map(({ id, content }) => [id, content]), [
+    ['1', 'updated'], ['2', 'retained'], ['3', 'also retained'], ['4', 'new'],
+  ]);
+});
+
 test('explicit refresh rereads successful fields once per directory and keeps data if fetching fails', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-refresh-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));

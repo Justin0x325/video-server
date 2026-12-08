@@ -320,23 +320,27 @@ function requestWindow({ vid, bookId, start, duration, ...options }) {
  */
 async function requestCommentPage({ vid, body, signal, transport = axios.post, now = Date.now, random = require('node:crypto').randomBytes }) {
   throwIfCancelled(signal);
-  const stampMs = now();
-  const stamp = Math.floor(stampMs / 1000);
-  const nonce = random(sign.NONCE_BYTES);
   const { deviceId, installId } = deviceIdentity();
-
-  const rawQuery = sign.buildQuery({ stampMs, deviceId, installId });
-  const url = `${BASE_URL}${COMMENT_PATH(vid)}?${rawQuery}`;
-  const headers = {
-    'User-Agent': USER_AGENT,
-    Accept: 'application/json',
-    'X-XS-From-Web': '0',
-    'Sdk-Version': '2',
-    'Content-Type': 'application/json; charset=utf-8',
-    'Comment-Source': String(body.comment_source),
-    'Server-Channel': String(body.server_channel),
-    ...sign.signCommentHeaders({ rawQuery, stamp, nonce }),
+  const serializedBody = JSON.stringify(body);
+  const signedRequest = () => {
+    const stampMs = now();
+    const rawQuery = sign.buildQuery({ stampMs, deviceId, installId });
+    return {
+      url: `${BASE_URL}${COMMENT_PATH(vid)}?${rawQuery}`,
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+        'X-XS-From-Web': '0',
+        'Sdk-Version': '2',
+        'Content-Type': 'application/json; charset=utf-8',
+        'Comment-Source': String(body.comment_source),
+        'Server-Channel': String(body.server_channel),
+        ...sign.signCommentHeaders({ rawQuery, stamp: Math.floor(stampMs / 1000), nonce: random(sign.NONCE_BYTES) }),
+      },
+      body: serializedBody,
+    };
   };
+  const { url, headers } = signedRequest();
 
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -345,8 +349,8 @@ async function requestCommentPage({ vid, body, signal, transport = axios.post, n
   let response;
   try {
     throwIfCancelled(signal);
-    response = await transport(url, JSON.stringify(body), {
-      headers,
+    response = await transport(url, serializedBody, {
+      headers, hgRefreshRequest: signedRequest,
       timeout: REQUEST_TIMEOUT,
       signal: controller.signal,
       maxRedirects: 0,

@@ -284,6 +284,16 @@ async function exportEpisode(file, options) {
   if (writeDetails && !useComments && supported) {
     comments = fetchComments ? fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
       const current = buildEpisodeComments(result, episodeId);
+      const previousComments = previous?.comments;
+      if (current.status !== 'available' && previousComments?.source === 'official' && previousComments.items?.length) {
+        const byId = new Map();
+        for (const item of [...previousComments.items, ...current.items]) {
+          const key = item.id || JSON.stringify([item.author, item.created_at, item.content]);
+          byId.set(key, item);
+        }
+        return { ...current, status: 'partial', total: current.total ?? previousComments.total,
+          captured_count: byId.size, items: [...byId.values()] };
+      }
       if (current.status === 'available' || current.items.length) return current;
       const preview = previous?.comments?.items?.length ? previous.comments : await readPreview();
       if (!preview.items?.length) return current;

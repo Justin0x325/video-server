@@ -126,10 +126,28 @@ test('migrates delivered metadata and keeps it with the original batch across ne
   state.tasks.update([{ ...task, metadata: { status: 'pending' } }]);
   state.commitItem('new', { ...entry, confirmed: { id: 'confirmed' } }, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
   state.commitItem('failed', entry, [task.id], 0, [{ taskId: task.id, kind: 'existing' }]);
-  state.tasks.update([{ ...task, metadata: { status: 'failed', error: 'fixture' } }]);
+  const failure = { status: 'failed', error: 'fixture' };
+  state.tasks.update([{ ...task, metadata: failure }]);
   assert.deepEqual(state.completedTaskMetadata('original').get(task.id), { status: 'completed' });
-  assert.equal(state.completedTaskMetadata('new').size, 0);
-  assert.equal(state.completedTaskMetadata('failed').size, 0);
+  assert.deepEqual(state.completedTaskMetadata('new').get(task.id), failure);
+  assert.deepEqual(state.completedTaskMetadata('failed').get(task.id), failure);
+
+  // Recreate a database from the prior version, where only successful snapshots were stored.
+  state.close();
+  state = null;
+  const beforeFailureHistory = new DatabaseSync(file);
+  try { beforeFailureHistory.exec(`DELETE FROM initialized WHERE id=2;
+    UPDATE download_batch_task_completions SET metadata=NULL WHERE batch IN ('new', 'failed');`); }
+  finally { beforeFailureHistory.close(); }
+  state = openDownloadState(file);
+  assert.deepEqual(state.completedTaskMetadata('new').get(task.id), failure);
+  assert.deepEqual(state.completedTaskMetadata('failed').get(task.id), failure);
+  state.tasks.update([{ ...task, metadata: { status: 'pending', stage: 'details' } }]);
+  assert.equal(state.retryTaskMetadata('new', task.id), true);
+  assert.equal(state.completedTaskMetadata('new').has(task.id), false);
+  state.tasks.update([{ ...task, metadata: { status: 'completed' } }]);
+  assert.deepEqual(state.completedTaskMetadata('new').get(task.id), { status: 'completed' });
+  assert.deepEqual(state.completedTaskMetadata('failed').get(task.id), failure);
 });
 
 test('retry preserves the confirmed scope and reports changes to confirmed episodes once', async t => {
