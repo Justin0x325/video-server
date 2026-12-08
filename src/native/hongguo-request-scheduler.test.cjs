@@ -55,12 +55,12 @@ test('shared quota sends basic metadata with general requests and keeps comments
   ];
   await turn();
   for (let slot = 0; slot < 6; slot++) {
-    t.mock.timers.tick(2000);
+    t.mock.timers.tick(500);
     await turn();
   }
   await Promise.all(pending);
   assert.deepEqual(sent.map(([url]) => url), [app, app, app, detail, comments, web, 'https://hongguoduanju.com/api/search/redirected']);
-  assert.deepEqual(sent.map(([, at]) => at), [10000, 12000, 14000, 16000, 18000, 20000, 22000]);
+  assert.deepEqual(sent.map(([, at]) => at), [10000, 10500, 11000, 11500, 12000, 12500, 13000]);
   assert.equal(records.length, 7);
   assert.equal(records[1].batchId, 'first');
   assert.equal(records[2].batchId, 'second');
@@ -113,7 +113,7 @@ test('429 survives SQLite reopen, covers different playback routes and admits on
   const recovering = request(oldApp, 'app');
   const concurrent = request(app, 'openhongguo');
   await turn();
-  t.mock.timers.tick(2000);
+  t.mock.timers.tick(500);
   await turn();
   assert.equal(sent, 3, 'second playback call must wait for the probe');
   finishProbe();
@@ -142,7 +142,7 @@ test('a cancelled waiter never reaches the adapter or takes a quota slot', async
   await turn();
   controller.abort();
   await cancelled;
-  t.mock.timers.tick(2000);
+  t.mock.timers.tick(500);
   await wanted;
   assert.deepEqual(sent, [app, web]);
   assert.equal(records.length, 2);
@@ -230,11 +230,11 @@ test('shared queue time pauses both callers but time spent on the wire counts', 
 
   const first = lookup();
   await turn();
-  t.mock.timers.tick(500);
+  t.mock.timers.tick(100);
   const second = lookup();
   await turn();
   assert.equal(requests, 0);
-  t.mock.timers.tick(1500);
+  t.mock.timers.tick(400);
   await turn();
   assert.equal(requests, 1);
   t.mock.timers.tick(300);

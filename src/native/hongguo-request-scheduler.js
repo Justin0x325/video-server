@@ -10,7 +10,7 @@ const BACKOFF_MS = [30000, 60000, 120000, 300000];
 const CDN_HOST = /(?:^|\.)(?:qznovelvod|fqnovelvod|douyinvod)\.com$/;
 
 function requestSettings(env = process.env) {
-  const rate = String(env.HG_UPSTREAM_REQUESTS_PER_MINUTE ?? '30').trim();
+  const rate = String(env.HG_UPSTREAM_REQUESTS_PER_MINUTE ?? '120').trim();
   const ratio = String(env.HG_UPSTREAM_REQUEST_RATIO ?? '3:1').trim();
   if (!/^(?:0|[1-9]\d{0,3})$/.test(rate)) throw new Error('HG_UPSTREAM_REQUESTS_PER_MINUTE 须为 0 至 9999 的整数');
   if (!/^[1-9]\d?:[1-9]\d?$/.test(ratio)) throw new Error('HG_UPSTREAM_REQUEST_RATIO 须为两个 1 至 99 的整数（例如 3:1）');
