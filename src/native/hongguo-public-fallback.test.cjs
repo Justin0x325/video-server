@@ -40,6 +40,34 @@ test('a legacy source order tries OpenHongGuo, App and public Web in order', asy
   }
 });
 
+test('Linux SDK supplies a validated source and skips explicit upstream restrictions', async () => {
+  for (const status of [503, 429]) {
+    const calls = [];
+    const axios = async () => {
+      calls.push('web');
+      return { status: 200, data: { base_resp: { StatusCode: 0 }, main_url: media } };
+    };
+    axios.post = async () => ({ status: 200, data: Buffer.from('{}') });
+    const native = loadNative({
+      axios, sourceOrder: ['openhongguo', 'app', 'web'],
+      appFetch: async () => { throw Object.assign(new Error('fixture App'), { status }); },
+      linuxSdk: async (vid, options) => {
+        calls.push('linux-sdk');
+        assert.equal(vid, '7690125606729550872');
+        assert.equal(options.contentType, '1001');
+        return {
+          model: { video_list: { one: { main_url: media, codec_type: 'h264', width: 1080, height: 1920 } } },
+          userAgent: 'synthetic SDK',
+        };
+      },
+    });
+    const result = await native.fetchPlayUrlSingle('7690125606729550872', '22', { content_type: '1001' });
+    assert.equal(result.url, media);
+    assert.equal(result.sourceProvider || result.source, status === 503 ? 'linux-sdk' : 'web');
+    assert.deepEqual(calls, status === 503 ? ['linux-sdk'] : ['web']);
+  }
+});
+
 function fixture(payload, status = 200) {
   const calls = [];
   const native = loadNative({ axios: async config => {

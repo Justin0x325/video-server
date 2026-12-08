@@ -8,6 +8,7 @@ const { isPublicMediaUrl, webMediaRequestOptions } = require('./web-media-guard'
 const { currentDownloadProxyId } = require('./download-proxy-pool');
 const { abortError, throwIfAborted, boundedSignal } = require('./request-signal');
 const playbackSourceOrder = require('./source-order');
+const linuxSdkPlayback = require('./linux-sdk-playback');
 
 const API = "https://api5-normal-sinfonlineb.fqnovel.com";
 const UA = "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)";
@@ -971,7 +972,8 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
     const allowLowerQuality = options.allowLowerQuality === true && quality !== 'auto';
     const contentType = ['1001', '1004'].includes(String(options.content_type || options.contentType)) ? String(options.content_type || options.contentType) : '1004';
     const sourceOrder = playbackSourceOrder.getSourceOrder();
-    const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}:order-${sourceOrder.join('-')}:proxy-${currentDownloadProxyId() ?? 'default'}`;
+    const sdk = linuxSdkPlayback.isSdkPlaybackEnabled();
+    const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}${sdk ? ':linux-sdk' : ''}:order-${sourceOrder.join('-')}:proxy-${currentDownloadProxyId() ?? 'default'}`;
     const result = await cachedRequest(cacheKey, 30000, signal => fetchPlayUrlFresh(
       vid, sid, skipWeb, signal, quality, allowLowerQuality, contentType,
     ), options);
@@ -1034,7 +1036,7 @@ function sourceFailure(source, error) {
 }
 
 function unavailableSources(sources, quality = 'auto') {
-  const names = { web: '网页', app: 'App', openhongguo: 'openhongguo', api: '旧接口' };
+  const names = { web: '网页', app: 'App', openhongguo: 'openhongguo', api: '旧接口', 'linux-sdk': 'Linux SDK' };
   const publicLimited = sources.some(item => item.code === 'PUBLIC_ACCESS_LIMITED');
   const message = publicLimited
     ? '官网公开片源不提供本集，当前 App 取源也未返回完整地址。请稍后重试；若该集只对官方 App 开放，请在官方 App 观看。'
@@ -1055,6 +1057,10 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
     : requestedOrder;
   if (quality !== 'auto' && allowLowerQuality && order.includes('web')) {
     order = [...order.filter(item => item !== 'web'), 'web'];
+  }
+  if (linuxSdkPlayback.isSdkPlaybackEnabled()) {
+    const position = Math.max(order.indexOf('openhongguo'), order.indexOf('app')) + 1;
+    order = [...order.slice(0, position), 'linux-sdk', ...order.slice(position)];
   }
 
   const fetchApp = async (attemptSignal) => {
@@ -1088,8 +1094,8 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
     return null;
   };
 
-  // Per-provider timeout budgets prevent stalled early providers from exhausting the 30s outer deadline.
-  const providerBudgets = { openhongguo: 9000, app: 12000, web: 8000 };
+  // Per-provider budgets leave time for the remaining playback routes.
+  const providerBudgets = { openhongguo: 9000, app: 12000, web: 8000, 'linux-sdk': linuxSdkPlayback.SDK_TIMEOUT_MS };
 
   for (const provider of order) {
     throwIfAborted(signal);
@@ -1099,6 +1105,16 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
       if (provider === 'app') {
         const result = await fetchApp(attemptSignal);
         if (result?.url) return result;
+      } else if (provider === 'linux-sdk') {
+        if (sources.some(item => ['HTTP_403', 'HTTP_429', 'ANONYMOUS_LIMITED', 'BUSINESS_REJECTED'].includes(item.code))) continue;
+        try {
+          const result = await linuxSdkPlayback.resolveSdkPlayback(String(vid), { contentType, signal: attemptSignal });
+          throwIfAborted(attemptSignal);
+          if (result) return require('./app-source').parseSdkPlayModel(result, String(vid), { quality, allowLowerQuality });
+        } catch (error) {
+          throwIfAborted(signal);
+          sources.push(sourceFailure('linux-sdk', error));
+        }
       } else if (provider === 'web') {
         if (quality !== 'auto' && !allowLowerQuality) {
           sources.push({ source: 'web', code: 'QUALITY_UNAVAILABLE', message: `未选择允许降级到官网公开片源（${quality}）` });

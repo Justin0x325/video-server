@@ -23,4 +23,6 @@
 
 ## 继承的源码
 
+可选 Linux SDK 构建从 [jackotom/hongguo-drama 固定提交](https://github.com/jackotom/hongguo-drama/tree/bb697228ef67097bc9942ba36e0b04aeac1e75ba/scripts/sdk-playback) 读取 helper 和随附的 `phone_account` 源码。其来源和许可见上游的 [SOURCE.md](https://github.com/jackotom/hongguo-drama/blob/bb697228ef67097bc9942ba36e0b04aeac1e75ba/scripts/sdk-playback/vendor/SOURCE.md) 和 [第三方声明](https://github.com/jackotom/hongguo-drama/blob/bb697228ef67097bc9942ba36e0b04aeac1e75ba/THIRD-PARTY-NOTICES.md)。构建使用 PyInstaller 6.22.3、Unicorn 2.1.4、Requests 2.34.2 和 PyCryptodome 4.6.0。
+
 从上游继承的许可证和署名随原文件保留。App 片源相关源码的来源、修改说明和许可见 [算法来源声明](src/native/licenses/NOTICE.txt)。上游桌面发行的完整第三方声明按原文归档，供核对历史来源。[上游第三方声明](licenses/upstream/THIRD-PARTY-NOTICES.md)

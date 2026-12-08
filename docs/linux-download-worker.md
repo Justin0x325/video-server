@@ -4,6 +4,17 @@ Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责�
 
 红果单集默认依次尝试 OpenHongGuo、App 接口和官网公开片源。旧 `playback_source_order` 中的桌面 `sdk` 项会在加载时自动跳过，并保留其他路线的相对顺序。
 
+## 可选 Linux SDK 取源
+
+Linux x86_64 可以从固定上游提交单独构建播放 helper。构建需要 Git、可创建 venv 的 Python 3，以及 GitHub 和 PyPI 访问。运行 helper 时，首次初始化需要访问红果接口和上游指定的 APK 资源站。helper 将校验过的资源和游客设备资料保存在 `HG_DOWNLOAD_SERVICE_DATA/linux-sdk-playback/`。
+
+```bash
+bash scripts/build-linux-sdk-playback.sh
+HG_LINUX_SDK_PLAYBACK="$(pwd -P)/.runtime/hongguo-sdk-playback" bash setup.sh
+```
+
+常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。SDK 每次最多等待 18 秒，且同一 Worker 最多运行一个 helper。helper 正忙或失败时继续执行后续线路。上游明确拒绝、匿名受限或返回 429 时跳过该 SDK。使用下载代理轮换的任务也会跳过，因为 helper 使用进程环境中的常规代理。
+
 ## 一键启动
 
 服务器没有 Git 时，可以直接下载源码包。

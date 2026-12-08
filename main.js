@@ -5,6 +5,7 @@ const path = require('node:path');
 const { app } = require('./src/native/node-download-platform').createNodeDownloadPlatform();
 
 const { downloadServiceOptions, startDownloadService } = require('./src/native/download-service');
+const { isSdkPlaybackEnabled, SDK_TIMEOUT_MS } = require('./src/native/linux-sdk-playback');
 
 let downloadService;
 
@@ -1688,7 +1689,8 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       try {
         info = !round && options.playInfo;
         if (!info) {
-          lookup = boundedSignal(controller.signal, 30000);
+          const sdkBudget = /^\d{1,30}$/.test(String(vid)) && isSdkPlaybackEnabled() ? SDK_TIMEOUT_MS : 0;
+          lookup = boundedSignal(controller.signal, 30000 + sdkBudget);
           info = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
             { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
               content_type: options.content_type,
