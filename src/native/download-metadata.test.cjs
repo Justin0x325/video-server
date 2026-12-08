@@ -11,6 +11,57 @@ const episodeCounts = (vid, index, likes, comments) => ({
   vid, vid_index: index, like_count: likes, comment_count: comments,
 });
 
+test('base sidecars publish before episode discussions and only discussions are fetched during backfill', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-stages-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const seriesId = '1234567', vid = '7654321';
+  const calls = [];
+  const options = { savePath: path.join(folder, 'E1.mp4'), episode: { series_id: seriesId, vid, vid_index: 1 },
+    check() {}, fileFingerprint: 'verified-video', async probeMedia() {
+      calls.push('probe');
+      return { duration_seconds: 45 };
+    }, fetchers: {
+      async publicDetails(_seriesId, episodeId) {
+        calls.push(episodeId ? 'episode preview' : 'series');
+        return { success: true, title: '剧目', reviews: { total: 1, items: [{ content: '整剧剧评' }] } };
+      },
+      async videoDetail() {
+        calls.push('counts');
+        return videoDetail(seriesId, episodeCounts(vid, 1, 7, 9));
+      },
+      async comments() {
+        calls.push('comments');
+        return { success: true, pages: [], stop_reason: 'source_end' };
+      },
+      async danmaku({ durationSeconds }) {
+        calls.push('danmaku');
+        assert.equal(durationSeconds, 45);
+        return { success: true, items: [{ time: 4.5, text: '弹幕' }] };
+      },
+    },
+  };
+  const read = name => fs.readFile(path.join(folder, name), 'utf8');
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).needsBase, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'base' })).complete, true);
+  assert.deepEqual(calls.sort(), ['counts', 'probe', 'series']);
+  const series = await read('series.metadata.json');
+  assert.equal(JSON.parse(series).public.reviews.items[0].content, '整剧剧评');
+  const base = JSON.parse(await read('E1.metadata.json'));
+  assert.equal(base.public.comment_count, 9);
+  assert.equal(base.comments.status, 'pending');
+  assert.equal(base.danmaku.status, 'pending');
+  calls.length = 0;
+  assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).complete, true);
+  assert.deepEqual(calls.sort(), ['comments', 'danmaku']);
+  assert.equal(await read('series.metadata.json'), series);
+  const enriched = JSON.parse(await read('E1.metadata.json'));
+  assert.deepEqual(enriched.public, base.public);
+  assert.deepEqual(enriched.media, base.media);
+  assert.equal(enriched.comments.status, 'available');
+  assert.equal(enriched.danmaku.items[0].text, '弹幕');
+});
+
 test('ID filenames keep existing episode metadata and refill the missing sidecar', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-id-metadata-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

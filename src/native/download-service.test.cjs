@@ -131,10 +131,14 @@ test('history and batch detail keep an old completion when the same episode is d
   assert.equal(downloaded.deliveryStatus, 'downloaded');
   assert.equal(downloaded.episodes[0].fileId, task.id);
   assert.equal(downloaded.episodes[0].metadataStatus, 'pending');
+  assert.equal(downloaded.episodes[0].metadataStage, 'base');
+  redownload.metadata = { status: 'pending', stage: 'details' };
+  assert.equal((await get(`/${replacement}`)).body.episodes[0].metadataStage, 'details');
   redownload.metadata = { status: 'completed' };
   const complete = (await get(`/${replacement}`)).body;
   assert.equal(complete.deliveryStatus, 'completed');
   assert.equal(complete.metadataCounts.completed, 1);
+  assert.equal(complete.episodes[0].metadataStage, undefined);
 });
 
 test('download service authenticates callers and preserves the entire Hongguo ID', async () => {

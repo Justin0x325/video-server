@@ -6,12 +6,12 @@ Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责�
 
 ## 红果请求限速
 
-默认每个 Worker 均匀放行每分钟 30 笔红果 API 请求。同一 Worker 的搜索、目录、分集、取源和后台元数据共用额度。两类请求都在等待时，目录、搜索和视频取源与元数据按 3:1 分配名额。只剩一类时可以使用所有可用名额。每页弹幕、重试和重定向都按实际 HTTP 请求计数。视频 CDN 沿用视频下载并发，拥有独立的冷却。
+默认每个 Worker 均匀放行每分钟 30 笔红果 API 请求。搜索、目录、分集、取源和基础资料走常规队列，单集评论、弹幕及单集评论的官网预览走另一条队列。两类请求都在等待时按 3:1 分配名额。只剩一类时可以使用所有可用名额。每页评论或弹幕、重试和重定向都按实际 HTTP 请求计数。视频 CDN 沿用视频下载并发，拥有独立的冷却。
 
 | Worker 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `HG_UPSTREAM_REQUESTS_PER_MINUTE` | `30` | 每分钟 API 请求数，范围 0–9999。设为 `0` 关闭统一调度。 |
-| `HG_UPSTREAM_REQUEST_RATIO` | `3:1` | 前台及视频取源与元数据的名额比例，两边各允许 1–99。 |
+| `HG_UPSTREAM_REQUEST_RATIO` | `3:1` | 常规 API 请求与单集评论和弹幕请求的名额比例，两边各允许 1–99。 |
 
 `setup.sh` 和热榜脚本继承启动终端中的变量，systemd 从 `worker.env` 读取。每个独立 Worker 使用自己的额度，同时运行多个 Worker 时需要分别分配出口预算。
 
@@ -185,7 +185,7 @@ python3 scripts/download_hot_rankings.py --output-dir /path/to/videos
 
 下载提交、分类扫描和增量核对在后台运行。开始后使用响应头 `Location` 查询到 `phase`、下载计数及分集状态。`phase: settled` 表示已处理完入队，本批次仍可能在下载。暂停期间 `counts.held` 统计因没有活动批次需要而停住的分集。取消是终态，后续可创建新批次复用已有文件。
 
-原有 `status`、`counts` 和 `fileId` 继续表示视频任务。批次响应的 `metadataCounts` 分别统计 `pending`（含等待重试）、`completed`、`failed` 和仅有历史完成记录时的 `unknown`。视频全部可用、资料待补时，`deliveryStatus` 为 `downloaded`。资料也符合策略时为 `completed`。资料重试耗尽时为 `completed_with_errors`。分集有自己的 `metadataStatus`、可用的 `metadataRetryAt` 和 `metadataError`，MP4 在视频完成后即可读取。
+原有 `status`、`counts` 和 `fileId` 继续表示视频任务。批次响应的 `metadataCounts` 分别统计 `pending`（含等待重试）、`completed`、`failed` 和仅有历史完成记录时的 `unknown`。视频全部可用、资料待补时，`deliveryStatus` 为 `downloaded`。资料也符合策略时为 `completed`。资料重试耗尽时为 `completed_with_errors`。分集有自己的 `metadataStatus`、可用的 `metadataRetryAt` 和 `metadataError`。视频完成后即可读取 MP4。元数据尚未完成时，`metadataStage` 为 `base`（基础资料）或 `details`（单集评论和弹幕）。
 
 批次完成入队后，可以在分集仍下载时提交增量核对。`preview.checked` 和 `preview.seriesTotal` 是核对进度，`preview.seriesFailed` 记录未成功核对的剧数。`preview.counts` 包含远端新增 `new`、本地缺失 `missing`、已有 `existing`、排队和自动重试 `queued`、下载中 `downloading`、失败 `failed`、锁定 `locked` 及本次可补 `pending`。等待 `preview.status` 到 `ready` 后，使用对应 `previewId` 确认。补全和失败重试均使用已确认的分集范围。源目录撤下、锁定或更换身份的确认分集计入 `preview.skipped`，`preview.skippedEpisodes` 提供最多 20 条明细。分类中的其他短剧可以用分类续扫另行加入。
 
@@ -217,7 +217,9 @@ with urlopen(request, timeout=10) as response:
 
 弹幕包含播放时间、文本、颜色、位置，以及来源提供的弹幕 ID、发布时间、点赞数和回复数。`received_count` 为本轮接口返回条数，`captured_count` 与兼容字段 `total` 为累计保存条数，`source_total` 未获知时为 `null`。`stop_reason` 记录最后一次采集如何结束，`timeline_end` 表示已扫到本地视频的时间轴末尾。剧评的 `limited` 表示公开预览，弹幕的 `partial` 或 `truncated` 表示采集未结束或触发本地护栏。每轮弹幕采集最多 40 页或 3,000 条，连续空页在来源明确还有下一页且游标前进时仍会继续。
 
-已校验的视频会先标记为完成，并在同一次 SQLite 写入中登记元数据待采。新提交会重新核对复用视频对应的两份 JSON，文件齐全时复用，缺失时只补缺少的部分。再次启动只恢复待采和待重试记录，没有元数据状态的旧分集会检查一次。已完成项的 JSON 如果后来被手动删掉，可通过新建批次或手动补录重新核对。只要待采记录对应的有效路径可以安全恢复，缺失的 MP4 会先重下。
+已校验的视频会先标记为完成，并在同一次 SQLite 写入中登记元数据待采。基础队列先写出整剧和分集 JSON，包括整剧详情页提供的剧评预览，以及分集点赞数和评论总数。随后由独立后台队列只补红果的单集评论条目和弹幕，写回单集 JSON。尚未采集的条目标记为 `pending`。
+
+新提交会重新核对复用视频对应的两份 JSON，文件齐全时复用，缺失时只补缺少的部分。再次启动从保存的阶段恢复待采和待重试记录，没有元数据状态的旧分集会检查一次。已完成项的 JSON 如果后来被手动删掉，可通过新建批次或手动补录重新核对。只要待采记录对应的有效路径可以安全恢复，缺失的 MP4 会先重下。
 
 来源缺项 `unavailable` 和达到采集策略上限可作为已处理。临时读取或写入失败按 30 秒、2 分钟、5 分钟退避重试，耗尽后在详情中显示失败，可以从原批次手动重试。分页游标只保留在单次采集内，重试重新调用缺失区块，弹幕会合并已保存的内容。已写好的 JSON 会在重复执行时重新核对并复用。
 

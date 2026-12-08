@@ -14,6 +14,7 @@ const app = 'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_vide
 const oldApp = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
 const comments = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/12345678/v1/';
 const web = 'https://hongguoduanju.com/api/search/result';
+const detail = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
 
 function httpResult(config, status = 200, headers = {}, data = { code: 0 }) {
   return { status, headers, data, config };
@@ -27,7 +28,7 @@ function harness(t, state, adapter, options = requestSettings({})) {
   return { client, scheduler, records };
 }
 
-test('shared quota gives both queues a turn and consumes one slot per HTTP redirect', async t => {
+test('shared quota sends basic metadata with general requests and keeps comments in their own queue', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
   const state = openDownloadState(':memory:');
   t.after(() => state.close());
@@ -48,22 +49,24 @@ test('shared quota gives both queues a turn and consumes one slot per HTTP redir
   const pending = [
     request(app, { taskId: 'episode-1', batchId: 'first' }),
     request(app, { taskId: 'episode-2', batchId: 'second' }),
+    request(detail, { taskId: 'basic-1', operation: 'metadata' }),
     request(web, { batchId: 'second' }),
     request(comments, { taskId: 'metadata-1', operation: 'metadata' }),
   ];
   await turn();
-  for (let slot = 0; slot < 5; slot++) {
+  for (let slot = 0; slot < 6; slot++) {
     t.mock.timers.tick(2000);
     await turn();
   }
   await Promise.all(pending);
-  assert.deepEqual(sent.map(([url]) => url), [app, app, app, web, comments, 'https://hongguoduanju.com/api/search/redirected']);
-  assert.deepEqual(sent.map(([, at]) => at), [10000, 12000, 14000, 16000, 18000, 20000]);
-  assert.equal(records.length, 6);
+  assert.deepEqual(sent.map(([url]) => url), [app, app, app, detail, comments, web, 'https://hongguoduanju.com/api/search/redirected']);
+  assert.deepEqual(sent.map(([, at]) => at), [10000, 12000, 14000, 16000, 18000, 20000, 22000]);
+  assert.equal(records.length, 7);
   assert.equal(records[1].batchId, 'first');
   assert.equal(records[2].batchId, 'second');
-  assert.equal(records[3].outcome, 'redirect');
+  assert.equal(records[3].taskId, 'basic-1');
   assert.equal(records[4].taskId, 'metadata-1');
+  assert.equal(records[5].outcome, 'redirect');
   assert.equal(records[1].durationMs, 0, 'queue time does not count as network duration');
 });
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const { RATE_LIMITED, MAX_TIMER_MS } = require('./hongguo-request-scheduler');
 const RETRY_DELAYS = [30_000, 120_000, 300_000];
+const METADATA_BASE_MISSING = 'METADATA_BASE_MISSING';
 
-function createMetadataQueue({ signal, run, save, report, now = Date.now, retryDelays = RETRY_DELAYS }) {
+function createMetadataQueue({ signal, run, save, report, recover, now = Date.now, retryDelays = RETRY_DELAYS }) {
   const pending = new Map();
   const running = new Map();
   let timer;
@@ -17,11 +18,13 @@ function createMetadataQueue({ signal, run, save, report, now = Date.now, retryD
     let failure;
     try { await run(task, context); }
     catch (error) { failure = error; }
+    running.delete(entry.file);
     if (!current(entry)) return;
     if (!failure) {
-      save(task, { status: 'completed' });
+      save(task, { status: 'completed' }, context);
       return;
     }
+    if (recover?.(task, failure, context)) return;
     if (failure.code === RATE_LIMITED) {
       save(task, { ...task.metadata, status: 'retry', error: failure.message, retryAt: failure.retryAt });
       pending.set(entry.file, entry);
@@ -47,10 +50,7 @@ function createMetadataQueue({ signal, run, save, report, now = Date.now, retryD
       if (retryAt > now()) { earliest = Math.min(earliest, retryAt); continue; }
       pending.delete(file);
       running.set(file, entry);
-      void process(entry).catch(error => report(entry.task, error, 'storage_error')).finally(() => {
-        running.delete(file);
-        pump();
-      });
+      void process(entry).catch(error => report(entry.task, error, 'storage_error')).finally(pump);
       if (running.size >= 2) return;
     }
     if (earliest < Infinity) {
@@ -78,4 +78,34 @@ function createMetadataQueue({ signal, run, save, report, now = Date.now, retryD
   };
 }
 
-module.exports = { createMetadataQueue };
+function createMetadataDeliveryQueue({ signal, run, save, report, needsDetails }) {
+  const details = createMetadataQueue({ signal, report,
+    run: (task, context) => run(task, context, 'details'),
+    save: (task, metadata) => save(task, { ...metadata, stage: 'details' }),
+    recover(task, error, context) {
+      if (error.code !== METADATA_BASE_MISSING) return false;
+      save(task, { status: 'pending' });
+      base.enqueue(task, { context });
+      return true;
+    },
+  });
+  const base = createMetadataQueue({ signal, report,
+    run: (task, context) => run(task, context, 'base'),
+    save(task, metadata, context) {
+      if (metadata.status === 'completed' && needsDetails(task)) {
+        save(task, { status: 'pending', stage: 'details' });
+        details.enqueue(task, { context });
+      } else save(task, metadata);
+    },
+  });
+  return {
+    enqueue(task, options) {
+      // Audit completed deliveries from the base stage so missing sidecars can be rebuilt.
+      const needsAudit = options?.audit && task.metadata?.status === 'completed';
+      const queue = task.metadata?.stage === 'details' && !needsAudit ? details : base;
+      return queue.enqueue(task, options);
+    },
+  };
+}
+
+module.exports = { createMetadataQueue, createMetadataDeliveryQueue, METADATA_BASE_MISSING };

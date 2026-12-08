@@ -19,6 +19,10 @@ const currentDanmaku = (value, version) => version === VERSION && settledDanmaku
 const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
 const keepSuccessful = (previous, latest) => previous?.status === 'available' && latest.status !== 'available' ? previous : latest;
 
+function supportsEpisodeDiscussion(episode) {
+  return publicId.test(episode?.series_id) && publicId.test(episode?.vid);
+}
+
 function publicUrl(value, normalizeHongguoCover = false) {
   try {
     const input = normalizeHongguoCover && typeof value === 'string' ? value.trim().replace(/^\/\//, 'https://') : value;
@@ -243,7 +247,10 @@ async function exportSeries(file, options) {
 }
 
 async function exportEpisode(file, options) {
-  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia, fileFingerprint, sourceProvider, refresh } = options;
+  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia, fileFingerprint,
+    sourceProvider, refresh, stage } = options;
+  const writeBase = stage !== 'details';
+  const writeDetails = stage !== 'base';
   const episodeId = String(episode.vid);
   const episodeIndex = Number(episode.vid_index);
   const snapshot = await readSidecar(file);
@@ -251,26 +258,30 @@ async function exportEpisode(file, options) {
   if (previous && (previous.kind !== 'episode' || previous.series_id !== seriesId || previous.episode_id !== episodeId)) {
     throw new Error('分集元数据文件冲突');
   }
+  if (!writeBase && !previous) return { needsBase: true };
   const fingerprint = fileFingerprint || null;
   const mediaCurrent = !refresh && previous?.media && previous.media.file_fingerprint === fingerprint;
   const danmakuCurrent = !refresh && currentDanmaku(previous?.danmaku, previous?.schema_version);
-  const supported = source === 'hongguo' && publicId.test(seriesId) && publicId.test(episodeId);
+  const supported = supportsEpisodeDiscussion(episode);
   const usePublic = !refresh && complete(previous?.public) && (!supported || previous.public.source === VIDEO_DETAIL_SOURCE);
+  if (!writeBase && (!usePublic || probeMedia && !mediaCurrent)) return { needsBase: true };
   const fetchComments = supported && fetchers.comments;
   const useComments = !refresh && complete(previous?.comments) && (!fetchComments || previous.comments.source === 'official');
-  if (previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null) &&
-      (!probeMedia || mediaCurrent) && danmakuCurrent && usePublic && useComments) return { complete: true };
+  const baseCurrent = previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null)
+    && (!probeMedia || mediaCurrent) && usePublic;
+  if ((!writeBase || baseCurrent) && (!writeDetails || danmakuCurrent && useComments)) return { complete: true };
   let details;
   const readDetails = () => details ??= fetchers.publicDetails(seriesId, episodeId, {
     episodeIndex, reviewsLimit: 1000,
   }).catch(() => null);
-  const publicData = usePublic ? previous.public : supported
+  const publicData = !writeBase || usePublic ? previous.public : supported
     ? loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal })
     : unsupported();
   const readPreview = () => readDetails().then(result => publicEpisodeOutcome(result,
     value => value.episode_reviews && publicReviews(value.episode_reviews, true), '官网未提供本集的公开评论'));
-  let comments = useComments ? previous.comments : unsupported();
-  if (!useComments && supported) {
+  const initialDiscussion = () => supported ? { status: 'pending' } : unsupported();
+  let comments = writeDetails ? (useComments ? previous.comments : unsupported()) : previous?.comments ?? initialDiscussion();
+  if (writeDetails && !useComments && supported) {
     comments = fetchComments ? fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
       const current = buildEpisodeComments(result, episodeId);
       if (current.status === 'available' || current.items.length) return current;
@@ -280,28 +291,36 @@ async function exportEpisode(file, options) {
         captured_count: preview.items.length, items: preview.items, source: preview.source || 'web' };
     }) : readPreview();
   }
-  const media = !mediaCurrent && probeMedia ? probeMedia(savePath).catch(() => null)
+  const media = writeBase && !mediaCurrent && probeMedia ? probeMedia(savePath).catch(() => null)
     .then(info => info && { ...info, file_fingerprint: fingerprint }) : previous?.media || null;
-  const danmaku = danmakuCurrent ? previous.danmaku : supported
-    ? Promise.resolve(media).then(info => fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: info?.duration_seconds,
-      signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)), fresh: refresh || Boolean(previous?.danmaku),
-    })).catch(() => null)
-      .then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
+  let danmaku = previous?.danmaku ?? initialDiscussion();
+  if (writeDetails && !danmakuCurrent) {
+    danmaku = supported ? Promise.resolve(media).then(info => fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: info?.duration_seconds,
+      signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)),
+      fresh: refresh || Boolean(previous?.danmaku && previous.danmaku.status !== 'pending'),
+    })).catch(() => null).then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
+  }
   const [resolvedPublic, resolvedComments, resolvedDanmaku, resolvedMedia] = await Promise.all([publicData, comments, danmaku, media]);
   const document = {
-    kind: 'episode', schema_version: VERSION, series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
+    kind: 'episode', schema_version: writeDetails ? VERSION : previous?.schema_version ?? VERSION,
+    series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
     title: episode.ep_title || episode.title || '', video: path.basename(savePath), quality: quality || null,
     source_provider: sourceProvider || null, media: resolvedMedia || (refresh && previous?.media?.file_fingerprint === fingerprint ? previous.media : null),
     public: keepSuccessful(previous?.public, resolvedPublic),
     comments: refresh ? keepSuccessful(previous?.comments, resolvedComments) : resolvedComments, danmaku: resolvedDanmaku,
     fetched_at: new Date().toISOString(),
   };
-  await writeSidecar(file, snapshot, document, check);
+  const updated = writeBase ? document : {
+    ...previous, schema_version: VERSION, comments: document.comments, danmaku: document.danmaku, fetched_at: document.fetched_at,
+  };
+  await writeSidecar(file, snapshot, updated, check);
   return {
-    complete: complete(document.public) && complete(document.comments) && settledDanmaku(document.danmaku)
-      && (!probeMedia || Boolean(document.media)),
-    report: { public: resolvedPublic.status, comments: resolvedComments.status, danmaku: resolvedDanmaku.status,
-      media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' },
+    complete: (!writeBase || complete(document.public) && (!probeMedia || Boolean(document.media)))
+      && (!writeDetails || complete(document.comments) && settledDanmaku(document.danmaku)),
+    report: {
+      ...(writeBase && { public: resolvedPublic.status, media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' }),
+      ...(writeDetails && { comments: resolvedComments.status, danmaku: resolvedDanmaku.status }),
+    },
   };
 }
 
@@ -318,6 +337,11 @@ async function exportDownloadMetadata(options) {
   };
   input.check();
   const idNamed = isIdNamedEpisode(savePath, seriesId, episode.vid, episode.vid_index);
+  const episodeFile = savePath.replace(/\.mp4$/i, idNamed ? '_metadata.json' : '.metadata.json');
+  if (input.stage === 'details') {
+    const result = await exportEpisode(episodeFile, input);
+    return { episode: result.report, complete: result.complete, needsBase: result.needsBase };
+  }
   const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   const seriesJobs = options.seriesJobs || pendingSeries;
   if (!seriesJobs.has(seriesFile)) {
@@ -326,7 +350,7 @@ async function exportDownloadMetadata(options) {
     seriesJobs.set(seriesFile, writing);
   }
   const results = await Promise.allSettled([
-    seriesJobs.get(seriesFile), exportEpisode(savePath.replace(/\.mp4$/i, idNamed ? '_metadata.json' : '.metadata.json'), input),
+    seriesJobs.get(seriesFile), exportEpisode(episodeFile, input),
   ]);
   const failure = results.find(result => result.status === 'rejected');
   if (failure) throw failure.reason;
@@ -336,4 +360,4 @@ async function exportDownloadMetadata(options) {
   };
 }
 
-module.exports = { exportDownloadMetadata };
+module.exports = { exportDownloadMetadata, supportsEpisodeDiscussion };

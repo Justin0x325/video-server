@@ -49,8 +49,8 @@ const { convertBytevc2 } = require('./src/native/bytevc2');
 const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporary, cleanupDownloadTemporary } = require('./src/native/download-temporary');
 
 const { publishDownloadFile, recoverDownloadPublication } = require('./src/native/download-publication');
-const { exportDownloadMetadata } = require('./src/native/download-metadata');
-const { createMetadataQueue } = require('./src/native/metadata-queue');
+const { exportDownloadMetadata, supportsEpisodeDiscussion } = require('./src/native/download-metadata');
+const { createMetadataDeliveryQueue, METADATA_BASE_MISSING } = require('./src/native/metadata-queue');
 const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./src/native/download-names');
 const { setDeviceIdentityFile: setDanmakuIdentityFile } = require('./src/native/danmaku');
 
@@ -753,7 +753,7 @@ function requeueMissingMetadataVideo(task, conflicts) {
   return true;
 }
 
-async function collectDownloadMetadata(task, conflicts) {
+async function collectDownloadMetadata(task, conflicts, stage) {
   const signal = metadataController.signal;
   const { savePath, hongguoInfo: episode, fileIdentity } = task;
   if (!episode?.series_id || !episode.vid || !pathInside(serviceOptions.root, savePath))
@@ -763,8 +763,8 @@ async function collectDownloadMetadata(task, conflicts) {
     throw Object.assign(new Error('无法确认元数据对应的视频文件'), { retryable: false });
   }
   const directory = task.directoryIdentity || readDirectoryIdentity(path.dirname(savePath));
-  const series = seriesRegistry.find(item => String(item.series_id) === String(episode.series_id));
-  const result = await exportDownloadMetadata({ savePath, episode, series, quality: task.actualQuality, signal,
+  const series = stage === 'base' ? seriesRegistry.find(item => String(item.series_id) === String(episode.series_id)) : undefined;
+  const result = await exportDownloadMetadata({ savePath, episode, series, quality: task.actualQuality, signal, stage,
     sourceProvider: task.sourceProvider, fileFingerprint: fileIdentity?.contentHash,
     probeMedia: probeDownloadedMedia,
     fetchSeries(seriesId) {
@@ -779,10 +779,12 @@ async function collectDownloadMetadata(task, conflicts) {
       if (fileIdentity && !fileIdentityStillSameObject(fileIdentity, savePath)) throw new Error('视频文件已变化');
     },
   });
+  if (result?.needsBase)
+    throw Object.assign(new Error('分集基础元数据需要重新生成'), { code: METADATA_BASE_MISSING });
   const details = Object.entries({ series: result?.series, episode: result?.episode }).flatMap(([part, value]) =>
     Object.entries(value || {}).map(([field, status]) => `${part}.${field}=${status}`)).join(' ');
   if (!result?.complete) throw new Error(`元数据尚未采集完成${details ? `（${details}）` : ''}`);
-  logRankEpisode(task, result.episode ? '分集元数据已写入' : '元数据已核对', details);
+  logRankEpisode(task, stage === 'base' ? '基础元数据已就绪' : '分集评论和弹幕已处理', details);
 }
 
 function completePublishedDownload(task, verified) {
@@ -2795,6 +2797,7 @@ function serviceDownloadBackend(state) {
         ...(task.status === 'completed' && !task.historicalCompletion && {
           metadataStatus: task.metadata?.status || 'pending',
           deliveryStatus: task.metadata?.status === 'completed' ? 'completed' : 'downloaded',
+          ...(task.metadata?.status !== 'completed' && { metadataStage: task.metadata?.stage || 'base' }),
           ...(task.metadata?.retryAt && { metadataRetryAt: task.metadata.retryAt }),
           ...(task.metadata?.error && { metadataError: task.metadata.error }),
         }),
@@ -2968,9 +2971,10 @@ async function startWorker() {
     console.log('[Download Service]', downloadService.address().port);
     setDanmakuIdentityFile(path.join(serviceOptions.dataDir, 'danmaku-client.json'));
     metadataController = new AbortController();
-    metadataQueue = createMetadataQueue({ signal: metadataController.signal,
-      run: (task, context) => managedRequestOperation({ batchId: task.desktopBatchId, taskId: task.id, operation: 'metadata' },
-        () => collectDownloadMetadata(task, context)), save: saveMetadataProgress,
+    metadataQueue = createMetadataDeliveryQueue({ signal: metadataController.signal,
+      run: (task, context, stage) => managedRequestOperation({ batchId: task.desktopBatchId, taskId: task.id, operation: 'metadata' },
+        () => collectDownloadMetadata(task, context, stage)), save: saveMetadataProgress,
+      needsDetails: task => supportsEpisodeDiscussion(task.hongguoInfo),
       report(task, error, status) {
         const reason = safeErrorText(error?.message || error);
         logRankEpisode(task, status === 'retry' ? '元数据等待重试' : '元数据未完成', reason);

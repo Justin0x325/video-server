@@ -31,7 +31,7 @@ function requestClass(url, context, inherited) {
         : /video_detail|^\/detail(?:\/|$)/.test(pathname) ? 'episodes'
           : /search/.test(pathname) ? 'search'
             : context?.operation === 'playback' ? 'playback' : 'catalog';
-  return { group, route, metadata: context?.operation === 'metadata' || group === 'comments' };
+  return { group, route, commentTraffic: group === 'comments' || !!context?.commentPreview || !!inherited?.commentTraffic };
 }
 
 function retryAfterMillis(value, now) {
@@ -143,11 +143,11 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
       timer = setTimeout(dispatch, remaining);
       return;
     }
-    const preferred = api.find(item => !item.metadata);
-    const metadata = api.find(item => item.metadata);
-    let entry = preferred || metadata;
-    if (preferred && metadata) {
-      entry = turn < weights[0] ? preferred : metadata;
+    const general = api.find(item => !item.commentTraffic);
+    const comments = api.find(item => item.commentTraffic);
+    let entry = general || comments;
+    if (general && comments) {
+      entry = turn < weights[0] ? general : comments;
       turn = (turn + 1) % (weights[0] + weights[1]);
     } else turn = 0;
     nextAt = now() + interval;
@@ -257,7 +257,9 @@ function installRequestScheduler(axios, scheduler) {
     if (active?.signal && active.signal !== config.signal) {
       config.signal = config.signal ? AbortSignal.any([config.signal, active.signal]) : active.signal;
     }
-    const context = config.hgRoute ? { ...active, route: config.hgRoute } : active;
+    const context = config.hgRoute || config.hgCommentPreview
+      ? { ...active, ...(config.hgRoute && { route: config.hgRoute }), commentPreview: config.hgCommentPreview }
+      : active;
     let initial;
     try { initial = new URL(axios.getUri(config)); } catch (_) { return config; }
     const kind = requestClass(initial, context);

@@ -480,12 +480,15 @@ test('only unprocessed metadata is selected for restart while video paths remain
     database.tasks.update([
       { id: 'old-video', status: 'completed', savePath: '/output/old.mp4' },
       { id: 'metadata-pending', status: 'completed', savePath: '/output/pending.mp4', metadata: { status: 'pending' } },
-      { id: 'metadata-retry', status: 'completed', savePath: '/output/retry.mp4', metadata: { status: 'retry', retryAt: 1234 } },
+      { id: 'metadata-retry', status: 'completed', savePath: '/output/retry.mp4',
+        metadata: { status: 'retry', stage: 'details', retryAt: 1234 } },
       { id: 'metadata-done', status: 'completed', metadata: { status: 'completed' } },
       { id: 'metadata-failed', status: 'completed', metadata: { status: 'failed' } },
       { id: 'video-first', status: 'pending', metadata: { status: 'pending' } },
     ]);
     assert.deepEqual(database.pendingMetadataTaskIds().sort(), ['metadata-pending', 'metadata-retry', 'old-video']);
-    assert.equal(database.tasks.read().find(task => task.id === 'metadata-retry').savePath, '/output/retry.mp4');
+    const retry = database.tasks.read().find(task => task.id === 'metadata-retry');
+    assert.equal(retry.savePath, '/output/retry.mp4');
+    assert.deepEqual(retry.metadata, { status: 'retry', stage: 'details', retryAt: 1234 });
   } finally { database.close(); }
 });

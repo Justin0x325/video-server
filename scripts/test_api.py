@@ -466,6 +466,8 @@ class Console:
                 detail = "自动重试" if episode.get("retryAt") else STATUSES.get(status, status)
                 if metadata_status:
                     detail = f"视频已下载 · 元数据{METADATA_STATUSES.get(metadata_status, metadata_status)}"
+                    if episode.get("metadataStage") == "details":
+                        detail = f"视频与基础资料已就绪 · 评论弹幕{METADATA_STATUSES.get(metadata_status, metadata_status)}"
                 title = f"{episode['title']} · " if episode.get("title") else ""
                 print(f"{title}第 {episode.get('index', '未知')} 集 · {detail}")
                 if episode.get("error"):
