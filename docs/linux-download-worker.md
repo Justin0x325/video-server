@@ -152,6 +152,17 @@ python3 scripts/download_hot_rankings.py --output-dir /path/to/videos
 
 已有同节目 ID 的目录依照当前分集 ID 和集序逐集核对。可校验的同名视频直接复用，缺视频的分集继续下载，缺 JSON 的已校验视频补齐元数据。校验失败的同名成品会保留并报告。批次记录在输出目录的 `.hongguo-rank-state/`，中断后用同一目录可继续。日志追加到启动脚本时所在目录的 `log/download_hot_rankings.log`，包括输出目录、批次进度、分集处理、元数据核对和失败原因。
 
+### 把正在处理的四榜批次迁到新目录
+
+关闭旧四榜脚本和它的 Worker。新目录可为空或尚未创建。用 Node.js 24+ 运行预览，确认文件和补下载计数后再应用。
+
+```bash
+node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录
+node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
+```
+
+工具依据本轮批次记录和文件身份迁移视频，并核对分集、整剧 JSON 的归属。旧目录里曾被本轮复用的视频保留原位置，相关任务会在新目录补下。看到「迁移完成」后，运行 `python3 scripts/download_hot_rankings.py --output-dir /新目录` 接续本轮。续跑所需的 SQLite 和轮次标记在新目录内。
+
 ## Python 调用契约
 
 请求携带 `Authorization: Bearer <Python 接口密钥>`。`source` 可取 `hongguo`、`xifan`、`hema`，缺省为 `hongguo`。使用接口返回的完整剧目 ID 字符串提交。整剧下载会核对并处理当前全部可下载分集。
