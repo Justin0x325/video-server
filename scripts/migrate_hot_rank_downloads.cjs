@@ -106,8 +106,10 @@ function readPlan(db, oldRoot, runId) {
     if (members.has(id)) tasks.set(id, task);
   }
   check(tasks.size === members.size, '有批次指向不存在的下载任务，无法安全迁移');
+  console.log(`已读取 ${jobs.size} 个榜单、${tasks.size} 个分集任务，开始核对原目录的文件身份。`);
   const moves = new Map(), episodes = [], uniquePaths = new Set();
   const counts = { videos: 0, seriesJson: 0, episodeJson: 0, reused: 0, unverified: 0, pending: 0, bytes: 0 };
+  let checked = 0, lastProgress = Date.now();
   function addMove(relative, identity) {
     if (moves.has(relative)) return;
     moves.set(relative, { relative, source: identity });
@@ -159,6 +161,12 @@ function readPlan(db, oldRoot, runId) {
       && data.episode_id === episode && data.video === path.basename(relative));
     episodes.push({ id, task, relative, keepVideo, keepMetadata: keepVideo && seriesOk && episodeOk,
       members: [...members.get(id)] });
+    checked++;
+    const now = Date.now();
+    if (checked % 250 === 0 || checked === tasks.size || now - lastProgress >= 5000) {
+      console.log(`已核对 ${checked}/${tasks.size} 个分集任务，确认可迁移 ${counts.videos} 个 MP4。`);
+      lastProgress = now;
+    }
   }
   for (const relative of moves.keys()) {
     if (relative.endsWith('.mp4')) continue;
@@ -310,6 +318,7 @@ async function migrate(oldArgument, newArgument, apply) {
       return;
     }
     check(!exists(newRoot) || fs.lstatSync(newRoot).isDirectory() && fs.readdirSync(newRoot).length === 0, '新目录必须为空或尚未创建');
+    console.log(apply ? '正在读取本轮四榜的迁移计划。' : '只读预览：正在读取本轮四榜的 SQLite 记录。');
     const runId = fs.readFileSync(path.join(oldState, markerName), 'ascii').trim();
     source = new DatabaseSync(path.join(oldState, dbName), { readOnly: true });
     source.exec('PRAGMA busy_timeout=5000; BEGIN');
