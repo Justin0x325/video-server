@@ -10,10 +10,12 @@ Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责�
 
 | Worker 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `HG_UPSTREAM_REQUESTS_PER_MINUTE` | `120` | 每分钟 API 请求数，范围 0–9999。设为 `0` 关闭统一调度。 |
+| `HG_UPSTREAM_REQUESTS_PER_MINUTE` | `120` | 每分钟 API 请求数，范围 0–9999。也可指定正整数区间（如 `20-40`），每分钟从区间内选一个额度并匀速放行。设为 `0` 关闭统一调度。 |
 | `HG_UPSTREAM_REQUEST_RATIO` | `3:1` | 常规 API 请求与单集评论和弹幕请求的名额比例，两边各允许 1–99。 |
 
 `setup.sh` 和热榜脚本继承启动终端中的变量，systemd 从 `worker.env` 读取。每个独立 Worker 使用自己的额度，同时运行多个 Worker 时需要分别分配出口预算。
+
+使用区间时，Worker 的 `/v1/health` 在 `upstream.requestsPerMinute` 显示当前额度，并在 `upstream.requestsPerMinuteRange` 显示设置的上下限。
 
 收到 429 时，同类接口遵守 `Retry-After`，缺失或无效时使用有上限的退避。冷却写入同一资料目录的 SQLite，到期先放行一个探测请求。延期不消耗批次、分集或元数据任务的失败重试次数。鉴权后的 `/v1/health` 与红果批次详情通过 `upstream` 提供队列和冷却状态，延期任务保留其 `retryAt`。
 

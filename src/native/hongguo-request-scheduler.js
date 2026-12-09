@@ -6,15 +6,19 @@ const { abortError, throwIfAborted, pauseRequestClock, requestContext,
   managedRequestOperation, rememberUpstreamDeferral, RATE_LIMITED } = require('./request-signal');
 
 const MAX_TIMER_MS = 2147483647;
+const MINUTE_MS = 60_000;
 const BACKOFF_MS = [30000, 60000, 120000, 300000];
 const CDN_HOST = /(?:^|\.)(?:qznovelvod|fqnovelvod|douyinvod)\.com$/;
 
 function requestSettings(env = process.env) {
   const rate = String(env.HG_UPSTREAM_REQUESTS_PER_MINUTE ?? '120').trim();
   const ratio = String(env.HG_UPSTREAM_REQUEST_RATIO ?? '3:1').trim();
-  if (!/^(?:0|[1-9]\d{0,3})$/.test(rate)) throw new Error('HG_UPSTREAM_REQUESTS_PER_MINUTE 须为 0 至 9999 的整数');
+  const range = /^([1-9]\d{0,3})-([1-9]\d{0,3})$/.exec(rate);
+  if (range ? Number(range[1]) > Number(range[2]) : !/^(?:0|[1-9]\d{0,3})$/.test(rate))
+    throw new Error('HG_UPSTREAM_REQUESTS_PER_MINUTE 须为 0 至 9999 的整数，或递增的正整数区间（例如 20-40）');
   if (!/^[1-9]\d?:[1-9]\d?$/.test(ratio)) throw new Error('HG_UPSTREAM_REQUEST_RATIO 须为两个 1 至 99 的整数（例如 3:1）');
-  return { perMinute: Number(rate), weights: ratio.split(':').map(Number) };
+  return { perMinute: Number(range ? range[2] : rate), ...(range && { minimumPerMinute: Number(range[1]) }),
+    weights: ratio.split(':').map(Number) };
 }
 
 function requestClass(url, context, inherited) {
@@ -74,20 +78,31 @@ function responseOutcome(response) {
   return { outcome: 'success' };
 }
 
-function createRequestScheduler({ state, perMinute, weights, log = console.log, now = Date.now }) {
-  const interval = perMinute ? Math.ceil(60000 / perMinute) : 0;
-  const cooldowns = new Map((interval ? state.listUpstreamCooldowns() : []).map(row => [row.scope, row]));
+function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, log = console.log, now = Date.now, random = Math.random }) {
+  const enabled = perMinute > 0;
+  const rateRange = minimumPerMinute < perMinute ? [minimumPerMinute, perMinute] : null;
+  const cooldowns = new Map((enabled ? state.listUpstreamCooldowns() : []).map(row => [row.scope, row]));
   const probes = new Set();
   const pending = [];
   let nextAt = 0, turn = 0, timer, closed = false, storageFailure;
+  let activeRate = perMinute, rateUntil = 0;
 
   function write(event, fields) {
     log(`[Upstream] ${JSON.stringify({ timestamp: new Date(now()).toISOString(), event, ...fields })}`);
   }
 
+  function refreshRate(time) {
+    if (!rateRange || time < rateUntil) return;
+    activeRate = minimumPerMinute + Math.floor(random() * (perMinute - minimumPerMinute + 1));
+    rateUntil = time + MINUTE_MS;
+    write('request_rate_selected', { requestsPerMinute: activeRate, requestsPerMinuteRange: rateRange });
+  }
+
   function snapshot() {
+    refreshRate(now());
     return {
-      enabled: !!interval, requestsPerMinute: perMinute, ratio: weights.join(':'),
+      enabled, requestsPerMinute: activeRate, ratio: weights.join(':'),
+      ...(rateRange && { requestsPerMinuteRange: rateRange }),
       waiting: pending.length,
       ...(storageFailure && { error: storageFailure.message }),
       cooldowns: [...cooldowns].map(([group, value]) => ({
@@ -138,7 +153,8 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
     }
     const api = eligible.filter(item => !item.media);
     if (!api.length) return;
-    const remaining = nextAt - now();
+    const time = now();
+    const remaining = nextAt - time;
     if (remaining > 0) {
       timer = setTimeout(dispatch, remaining);
       return;
@@ -150,7 +166,9 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
       entry = turn < weights[0] ? general : comments;
       turn = (turn + 1) % (weights[0] + weights[1]);
     } else turn = 0;
-    nextAt = now() + interval;
+    refreshRate(time);
+    const interval = Math.ceil(MINUTE_MS / activeRate);
+    nextAt = time + interval;
     grant(entry);
     if (api.length > 1) timer = setTimeout(dispatch, interval);
   }
@@ -165,7 +183,7 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
   }
 
   function acquire(kind, { signal, cancelToken }) {
-    if (!interval) return Promise.resolve(false);
+    if (!enabled) return Promise.resolve(false);
     const resume = pauseRequestClock();
     return new Promise((resolve, reject) => {
       const entry = { ...kind, finish(error, probing) {
@@ -218,7 +236,7 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
       response.data.once('close', () => { if (!ended) logResult({ outcome: 'stream_interrupted' }); });
     } else if (response) logResult(responseOutcome(response));
     try {
-      if (interval && status === 429) {
+      if (enabled && status === 429) {
         response.data?.destroy?.();
         defer(cooldownError(kind.group, block(kind.group, response, probing)));
       }
@@ -236,14 +254,14 @@ function createRequestScheduler({ state, perMinute, weights, log = console.log, 
       }
     } finally {
       if (probing) probes.delete(kind.group);
-      if (interval) dispatch();
+      if (enabled) dispatch();
     }
     if (failure) throw failure;
     return response;
   }
 
   return {
-    enabled: !!interval, snapshot, send,
+    enabled, snapshot, send,
     reportPlayback: fields => write('playback_source', fields),
     close() { closed = true; dispatch(); },
   };

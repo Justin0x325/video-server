@@ -71,6 +71,39 @@ test('shared quota sends basic metadata with general requests and keeps comments
   assert.equal(records[1].durationMs, 0, 'queue time does not count as network duration');
 });
 
+test('an optional rate range draws a new quota each minute and paces requests within it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const setting = rate => requestSettings({ HG_UPSTREAM_REQUESTS_PER_MINUTE: rate });
+  assert.deepEqual(setting('20-40'), { minimumPerMinute: 20, perMinute: 40, weights: [3, 1] });
+  for (const invalid of ['40-20', '0-40', '20-10000']) assert.throws(() => setting(invalid), /HG_UPSTREAM_REQUESTS_PER_MINUTE/);
+  const state = openDownloadState(':memory:');
+  const draws = [0, 0.9999];
+  const sent = [];
+  const { client, records, scheduler } = harness(t, state, async config => {
+    sent.push(Date.now());
+    return httpResult(config);
+  }, { ...setting('20-40'), random: () => draws.shift() });
+  t.after(() => { scheduler.close(); state.close(); });
+  await client.get(app);
+  assert.equal(scheduler.snapshot().requestsPerMinute, 20);
+  assert.deepEqual(scheduler.snapshot().requestsPerMinuteRange, [20, 40]);
+  const waiting = Array.from({ length: 21 }, () => client.get(app));
+  await turn();
+  for (let slot = 0; slot < 20; slot++) {
+    t.mock.timers.tick(3000);
+    await turn();
+  }
+  assert.deepEqual(sent, Array.from({ length: 21 }, (_, index) => 10000 + index * 3000));
+  assert.equal(scheduler.snapshot().requestsPerMinute, 40);
+  t.mock.timers.tick(1499);
+  await turn();
+  assert.equal(sent.length, 21);
+  t.mock.timers.tick(1);
+  await Promise.all(waiting);
+  assert.equal(sent.at(-1), 71500);
+  assert.deepEqual(records.filter(row => row.event === 'request_rate_selected').map(row => row.requestsPerMinute), [20, 40]);
+});
+
 test('episode comments and danmaku sign with the clock at dispatch after waiting for a slot', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
   const state = openDownloadState(':memory:');
