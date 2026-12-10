@@ -106,7 +106,7 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(request("GET", "/v1/categories", token="worker-test")[0], 401)
                 self.assertEqual(request("GET", "/internal")[0], 404)
                 self.assertEqual(request("GET", "http://example.invalid/v1/categories")[0], 400)
-                for route in ("/v1/health", "/v1/search?q=test&page=2", "/v1/series?seriesId=1234567890123456789",
+                for route in ("/v1/health", "/v1/search?q=test&limit=100", "/v1/series?seriesId=1234567890123456789",
                               "/v1/categories?source=xifan", "/v1/category-page?category=hot-real-drama",
                               "/v1/download-jobs?limit=10&before=18", f"/v1/download-jobs/{JOB}/series?offset=10&limit=5"):
                     status, _, body = request("GET", route)

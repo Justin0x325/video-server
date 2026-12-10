@@ -1,43 +1,60 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const { startDownloadService } = require('./download-service');
 const { openDownloadState } = require('./download-state');
 
-test('a cancelled or timed-out App search does not cool down another caller', async () => {
-  const { managedRequestOperation, requestContext, requestTime, throwIfAborted } = require('./request-signal');
-  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
-  const definitions = source.slice(source.indexOf('let appSearchCooldownUntil'), source.indexOf('let newReleaseCooldownUntil'));
-  const search = source.slice(source.indexOf('async function searchAtSourcePage('), source.indexOf('async function searchSeriesAtSource('));
-  let appCalls = 0;
-  let interrupted;
-  const lookup = vm.runInNewContext(`${definitions}\n${search}\nsearchAtSourcePage;`, {
-    requestContext, requestTime, throwIfAborted, normalizeSearchTitle: String,
-    getCurrentSettings: () => ({ search_app_enabled: true }),
-    require: () => ({ async searchApp() {
-      appCalls++;
-      if (interrupted) {
-        interrupted.controller.abort(interrupted.reason);
-        throwIfAborted(requestContext().signal);
-      }
-      return { results: [{ series_title: 'fixture' }] };
-    } }),
-    searchHongguo: async () => ({ results: [{ series_title: 'fixture' }] }),
+test('top search keeps the first occurrence of each ID in upstream order', async () => {
+  const { searchTopSeries } = require('./series-search');
+  const { requestTime } = require('./request-signal');
+  const source = fs.readFileSync(path.join(__dirname, '../../main.js'), 'utf8');
+  const start = source.indexOf('async function searchAtSource(');
+  const cursor = { search_id: 'search', passback: '', next_offset: 2 };
+  const row = (series_id, series_title) => ({ series_id, series_title });
+  const first = [row('1', '其他剧名'), row('2', '带搜索词的剧名')];
+  const calls = [];
+  const lookup = vm.runInNewContext(source.slice(start, source.indexOf('\n}', start) + 2) + '; searchAtSource;', {
+    searchHongguo: () => assert.fail('should keep the selected App channel'),
+    require(name) {
+      assert.equal(name, './src/native/hongguo-app-search');
+      return { async searchApp(keyword, options) {
+        calls.push({ keyword, ...options });
+        const results = options.page === 1 ? first : [row('2', '重复剧目的新版标题'), row('3', '搜索词'), row('4', '超出限额')];
+        return { success: true, results, hasMore: true, cursor };
+      } };
+    },
   });
+  const deadline = requestTime() + 2000;
+  const result = await searchTopSeries((page, token) => lookup('搜索词',
+    { source: 'hongguo', channel: 'app', page, cursor: token, deadline }), { limit: 3, deadline });
+  assert.deepEqual(result, { results: [...first, row('3', '搜索词')], partial: false, total: null });
+  assert.deepEqual(calls, [
+    { keyword: '搜索词', page: 1, cursor: null, deadline },
+    { keyword: '搜索词', page: 2, cursor, deadline },
+  ]);
+});
 
-  for (const reason of [undefined, new DOMException('fixture timeout', 'TimeoutError')]) {
-    const controller = new AbortController();
-    interrupted = { controller, reason };
-    const code = reason ? 'ETIMEDOUT' : 'ERR_CANCELED';
-    await assert.rejects(managedRequestOperation({ operation: 'search', signal: controller.signal },
-      () => lookup('fixture', { source: 'hongguo', page: 2, channel: 'app' })), { code });
-    interrupted = undefined;
-    const independent = await lookup('fixture', { source: 'hongguo', page: 1, fuzzy: false });
-    assert.equal(independent.via, 'app');
-  }
-  assert.equal(appCalls, 4);
+test('top search stops on upstream exhaustion and reports later failures as partial', async () => {
+  const { searchTopSeries } = require('./series-search');
+  const { requestTime } = require('./request-signal');
+  const results = [{ series_id: '1', series_title: 'fixture' }];
+  const options = { limit: 100, deadline: requestTime() + 2000 };
+  const first = { success: true, results, total: 1, hasMore: false };
+  assert.deepEqual(await searchTopSeries(async page => {
+    assert.equal(page, 1);
+    return first;
+  }, options), { results, total: 1, partial: false });
+  assert.deepEqual(await searchTopSeries(async page => {
+    if (page === 1) return { ...first, hasMore: true };
+    throw new Error('上游查询超时');
+  }, options), { results, total: 1, partial: true, error: '上游查询超时' });
+  assert.deepEqual(await searchTopSeries(async page => {
+    assert.ok(page <= 2);
+    return { ...first, hasMore: true };
+  }, options), { results, total: 1, partial: true, error: '来源重复返回同一页搜索结果' });
 });
 
 test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
@@ -205,6 +222,7 @@ test('download service authenticates callers and preserves the entire Hongguo ID
   const id = 'a'.repeat(64);
   const previewId = 'b71d6172-ca1d-4746-8eae-8a24ac27db9d';
   const requests = [];
+  const searches = [];
   const server = await startDownloadService({ token: 'private-test-token', port: 0, root: os.tmpdir() }, {
     submit(input) {
       requests.push(input);
@@ -215,7 +233,10 @@ test('download service authenticates callers and preserves the entire Hongguo ID
     listJobs: page => ({ jobs: [{ id, seriesId }], nextBefore: null, page }),
     getJobSeries: (value, page) => ({ id: value, series: [{ seriesId, status: 'submitted' }], nextOffset: null, page }),
     getJob: (value, page) => ({ id: value, seriesId, status: 'running', ...page }),
-    search: async (keyword, options) => ({ success: true, results: [{ seriesId, title: keyword }], ...options }),
+    search: async (keyword, options) => {
+      searches.push({ keyword, ...options });
+      return { success: true, results: [{ seriesId, title: keyword }], ...options };
+    },
     getSeries: async input => ({ success: true, ...input }),
     listCategories: async source => ({ success: true, source }),
     getCategoryPage: async (request, page) => ({ success: true, ...request, page }),
@@ -267,10 +288,18 @@ test('download service authenticates callers and preserves the entire Hongguo ID
     assert.deepEqual(members, { id, series: [{ seriesId, status: 'submitted' }], nextOffset: null, page: { offset: 20, limit: 5 } });
     assert.equal((await request(`/v1/download-jobs/${id}/series?limit=101`)).status, 400);
     assert.equal((await request(`/v1/download-jobs/${id}/series`, {})).status, 404);
-    assert.equal((await request('/v1/search?q=剧&channel=app&page=2')).status, 400);
-    const cursor = { search_id: 'search', passback: '', next_offset: 30 };
-    const next = await request('/v1/search?' + new URLSearchParams({ q: '短剧', channel: 'app', page: 2, cursor: JSON.stringify(cursor) }));
-    assert.deepEqual((await next.json()).cursor, cursor);
+    const top = await request('/v1/search?q=fixture&source=hema&limit=100');
+    assert.equal(top.status, 200);
+    assert.deepEqual(await top.json(), {
+      success: true, results: [{ seriesId, title: 'fixture' }], source: 'hema', limit: 100,
+    });
+    for (const query of ['page=1', 'page=2', 'cursor=anything', 'channel=app', 'limit=0', 'limit=101', 'limit=2.5']) {
+      assert.equal((await request('/v1/search?q=fixture&' + query)).status, 400);
+    }
+    assert.deepEqual(searches, [
+      { keyword: '短剧', source: 'hongguo', limit: 20 },
+      { keyword: 'fixture', source: 'hema', limit: 100 },
+    ]);
     assert.equal((await (await request('/v1/series?source=xifan&seriesId=xifan:source:series')).json()).seriesId, 'xifan:source:series');
     assert.equal((await request('/v1/series?source=hema&seriesId=' + seriesId)).status, 400);
     assert.equal((await (await request('/v1/categories?source=hema')).json()).source, 'hema');

@@ -1,5 +1,51 @@
 const { seasonTitle, sourceOf, findSequels } = require('./watch-history');
-const { requestTime } = require('./request-signal');
+const { requestTime, throwIfAborted } = require('./request-signal');
+
+const MAX_SEARCH_PAGES = 50;
+
+async function searchTopSeries(fetchPage, { limit, deadline, signal }) {
+  const results = new Map();
+  const pages = new Set();
+  const cursors = new Set();
+  let total = null;
+  let cursor = null;
+
+  try {
+    for (let page = 1; page <= MAX_SEARCH_PAGES; page++) {
+      throwIfAborted(signal);
+      if (requestTime() >= deadline) throw new Error('搜索时间预算已用完');
+      const response = await fetchPage(page, cursor);
+      throwIfAborted(signal);
+      if (!response.success) throw new Error(response.error || '来源未返回搜索结果');
+      if (page === 1) total = response.total ?? null;
+
+      const rows = response.results.filter(row => row?.series_id && row.series_title);
+      for (const row of rows) {
+        const id = String(row.series_id);
+        if (!results.has(id)) results.set(id, row);
+        if (results.size === limit) break;
+      }
+      if (results.size === limit || !response.hasMore) {
+        return { results: [...results.values()], total, partial: false };
+      }
+
+      const pageKey = JSON.stringify(rows.map(row => String(row.series_id)));
+      if (pages.has(pageKey)) throw new Error('来源重复返回同一页搜索结果');
+      pages.add(pageKey);
+      cursor = response.cursor || null;
+      if (cursor) {
+        const cursorKey = JSON.stringify(cursor);
+        if (cursors.has(cursorKey)) throw new Error('来源未推进搜索游标');
+        cursors.add(cursorKey);
+      }
+    }
+    throw new Error('已达到搜索扫描页数上限');
+  } catch (error) {
+    throwIfAborted(signal);
+    if (!results.size) throw error;
+    return { results: [...results.values()], total, partial: true, error: error.message };
+  }
+}
 
 const normalizeTitle = title => String(title || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 const score = (title, keyword) => !keyword ? 2 : title === keyword ? 0 : title.includes(keyword) ? 1 : 2;
@@ -72,4 +118,4 @@ async function findSeriesSequels(series, localCandidates, search, { localOnly = 
   }
 }
 
-module.exports = { searchSeries, findSeriesSequels };
+module.exports = { searchTopSeries, searchSeries, findSeriesSequels };

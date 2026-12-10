@@ -507,16 +507,16 @@ class Console:
         return sources[choice]
 
     def browse_results(self, result, category=False):
-        print(f"第 {result['page']} 页")
         rows = result["results"]
+        print(f"第 {result['page']} 页" if category else f"找到 {len(rows)} 部短剧")
         for number, row in enumerate(rows, 1):
             total = f" · {row['total']} 集" if row.get("total") is not None else ""
             print(f"{number}. {row['title']}{total} · {row['seriesId']}")
         if not rows:
-            print("这一页没有短剧。")
+            print("没有找到短剧。")
         if result.get("error"):
             print(result["error"])
-        next_hint = " · n 下一页" if result.get("nextPage") else ""
+        next_hint = " · n 下一页" if category and result.get("nextPage") else ""
         download_hint = " · d 下载该分类" if category else ""
         choice = input(f"输入序号选剧{next_hint}{download_hint} · 回车返回 > ").strip().lower()
         if choice.isascii() and choice.isdecimal() and len(choice) <= len(str(len(rows))):
@@ -526,7 +526,7 @@ class Console:
                 self.selected_series_id = row["seriesId"]
                 print(f"已选 {row['title']}，进入 2 查剧或 3 下载后输入 s 使用。")
                 return ""
-        if choice == "n" and result.get("nextPage"):
+        if category and choice == "n" and result.get("nextPage"):
             return choice
         if category and choice == "d":
             return choice
@@ -537,16 +537,10 @@ class Console:
         keyword = input("搜索关键词 > ").strip()
         if not keyword:
             return
-        query = {"source": source, "q": keyword, "page": 1}
-        while True:
-            result = self.api.get("search", **query)
-            if self.browse_results(result) != "n":
-                return
-            query.update(page=result["nextPage"], channel=result["channel"])
-            if result.get("cursor") is not None:
-                query["cursor"] = json.dumps(result["cursor"])
-            else:
-                query.pop("cursor", None)
+        limit = ask_number("最多返回剧目数（1 至 100）", 20)
+        if limit > 100:
+            raise RuntimeError("最多返回 100 部短剧。")
+        self.browse_results(self.api.get("search", source=source, q=keyword, limit=limit))
 
     def category(self):
         source = self.ask_source()

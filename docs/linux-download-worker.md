@@ -154,17 +154,6 @@ python3 scripts/download_hot_rankings.py --output-dir /path/to/videos
 
 已有同节目 ID 的目录依照当前分集 ID 和集序逐集核对。可校验的同名视频直接复用，缺视频的分集继续下载，缺 JSON 的已校验视频补齐元数据。校验失败的同名成品会保留并报告。批次记录在输出目录的 `.hongguo-rank-state/`，中断后用同一目录可继续。日志追加到启动脚本时所在目录的 `log/download_hot_rankings.log`，包括输出目录、批次进度、分集处理、元数据核对和失败原因。
 
-### 把正在处理的四榜批次迁到新目录
-
-关闭旧四榜脚本和它的 Worker。新目录可为空或尚未创建。用 Node.js 24+ 运行预览，确认文件和补下载计数后再应用。
-
-```bash
-node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录
-node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
-```
-
-工具依据本轮批次记录和文件身份迁移视频，并核对分集、整剧 JSON 的归属。旧目录里曾被本轮复用的视频保留原位置，相关任务会在新目录补下。看到「迁移完成」后，运行 `python3 scripts/download_hot_rankings.py --output-dir /新目录` 接续本轮。续跑所需的 SQLite 和轮次标记在新目录内。
-
 ## Python 调用契约
 
 请求携带 `Authorization: Bearer <Python 接口密钥>`。支持的来源包括 `hongguo`、`xifan` 和 `hema`。来源是否必传以各接口的契约为准。剧目和分集 ID 使用完整字符串。
@@ -180,12 +169,12 @@ node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
 | 提交与跟踪 | [按节目 ID 批量提交](#按节目-id-批量提交)、[任务状态查询](#任务状态查询)、[检查与执行更新](#检查与执行更新) |
 | 获取本地成品 | [就绪成品列表与文件读取](#就绪成品列表与文件读取) |
 
-下表记录发布基线 `1f619e6` 的现有入口。
+下表记录已实现的入口。
 
 | 方法与路径 | 行为 |
 | --- | --- |
 | `GET /v1/health` | 从 Python 检查 Node 进程是否就绪。Node 不可达时返回 `502`，运行故障返回 `503`。 |
-| `GET /v1/search?q=关键词&source=hongguo&page=1` | 按关键词查询一页剧目。目标版本将改用 `limit`。见[剧目搜索](#剧目搜索)。 |
+| `GET /v1/search?q=关键词&source=hongguo&limit=100` | 按关键词返回选定来源的前 N 部剧。见[剧目搜索](#剧目搜索)。 |
 | `GET /v1/series` | 通过来源和整剧 ID 查询分集清单、总集数及锁定状态。见[分集目录](#分集目录)。 |
 | `GET /v1/categories?source=hongguo` | 取得可选分类编号。当前红果响应也包含四个热播榜。见[分类与榜单](#分类与榜单)。 |
 | `GET /v1/category-page?source=hongguo&category=real-drama&page=1` | 预览一页目录。红果可从返回的 `genres` 取得 `genre` 编号，西饭、河马使用分类接口返回的编号。 |
@@ -205,7 +194,7 @@ node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
 
 ### 剧目搜索
 
-目标契约使用 `GET /v1/search` 按关键词发现候选剧目，每次查询一个来源。下文的 `limit` 契约待随对应代码发布。确定目标剧后，调用方可以将响应中的 `source` 和 `seriesId` 原样传给 `GET /v1/series` 查询分集目录。
+`GET /v1/search` 按关键词发现候选剧目，每次查询一个来源。确定目标剧后，调用方可以将响应中的 `source` 和 `seriesId` 原样传给 `GET /v1/series` 查询分集目录。
 
 | 查询参数 | 规则 |
 | --- | --- |

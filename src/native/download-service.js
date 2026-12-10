@@ -100,21 +100,9 @@ function categoryRequest(source, category, genre = '') {
 
 function searchOptions(params) {
   const source = sourceOf(params.get('source') ?? undefined);
-  const page = queryInteger(params, 'page', 1, { max: 50 });
-  const channel = params.get('channel') ?? (source === 'hongguo' ? 'web' : source);
-  if (!(source === 'hongguo' ? ['app', 'web'] : [source]).includes(channel))
-    throw new RequestError(400, '搜索通道无效');
-  let cursor;
-  if (page > 1 && channel === 'app') {
-    const value = params.get('cursor');
-    try { if (value?.length <= 4096) cursor = JSON.parse(value); } catch {}
-    if (typeof cursor?.search_id !== 'string' || typeof cursor?.passback !== 'string'
-      || (cursor.next_offset !== null && (!Number.isSafeInteger(cursor.next_offset) || cursor.next_offset < 0))
-      || (!cursor.search_id && !cursor.passback && cursor.next_offset === null))
-      throw new RequestError(400, '请传入上一页返回的 App 搜索游标');
-    cursor = { search_id: cursor.search_id, passback: cursor.passback, next_offset: cursor.next_offset };
-  }
-  return { source, page, channel, cursor };
+  if (['page', 'cursor', 'channel'].some(name => params.has(name)))
+    throw new RequestError(400, '搜索请使用 limit 指定返回的剧目数');
+  return { source, limit: queryInteger(params, 'limit', 20, { max: 100 }) };
 }
 
 async function sendFile(res, root, task) {

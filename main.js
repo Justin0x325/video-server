@@ -35,7 +35,7 @@ const { randomUUID, createHash } = require('node:crypto');
 
 const hongguo = require('./src/native/hongguo');
 
-const { boundedSignal, throwIfAborted, requestContext, requestTime } = require('./src/native/request-signal');
+const { boundedSignal, throwIfAborted, requestTime } = require('./src/native/request-signal');
 const { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS }
   = require('./src/native/hongguo-request-scheduler');
 let upstreamScheduler;
@@ -1116,315 +1116,23 @@ async function browseListForOptions(options) {
   });
 }
 
-const normalizeSearchTitle = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
-
-/** 标点/空格导致原名搜不到时，给出最多两个去标点或取首段的补搜词。 */
-function relaxedHongguoQueries(keyword) {
-  const text = String(keyword || '').normalize('NFKC').trim();
-  const stripped = text.replace(/[\s\p{P}\p{S}]+/gu, '');
-  const candidates = [];
-  if (stripped && stripped !== text) candidates.push(stripped);
-  const firstClause = text.split(/[\s\p{P}\p{S}]+/u).map(part => part.trim()).find(part => part.length >= 2);
-  if (firstClause && firstClause !== text && !candidates.includes(firstClause)) candidates.push(firstClause);
-  return candidates.slice(0, 2);
-}
-
-let appSearchCooldownUntil = 0;
-
-const APP_SEARCH_COOLDOWN_MS = 2 * 60 * 1000;
-
-function throwIfSearchCancelled(error) {
-  throwIfAborted(requestContext()?.signal);
-  if (error?.code === 'ERR_CANCELED') throw error;
-}
-
-let newReleaseCooldownUntil = 0;
-
-const NEW_RELEASE_COOLDOWN_MS = 30 * 1000;
-
 let proxyStartupFallback = false;
 
-/**
- * 官网搜索没有标题匹配时，用 App「近 7 天上新」列表补搜。
- * 只用于第一页，且失败不影响官网结果；成功结果带 new_release 标记。
- */
-async function searchNewReleasesForSearch(keyword, options = {}) {
-  const { deadline } = options || {};
-  // 单字/纯标点搜索无法在上新列表里做有效标题匹配，也不值得为它多打两次 App 接口。
-  const normalized = String(keyword || '').normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '');
-  if (normalized.length < 2) return { results: [], checked: false, error: '' };
-  if (Date.now() < newReleaseCooldownUntil) {
-    return { results: [], partial: false, checked: false, error: 'App 上新补搜暂时不可用，请稍后重试' };
+async function searchAtSource(keyword, { source, page, channel, cursor, deadline }) {
+  if (source === 'xifan' || source === 'hema') {
+    if (getCurrentSettings().builtin_sources?.[source] === false)
+      throw new Error('此来源已关闭，可在设置中重新开启');
+    const adapter = source === 'xifan' ? require('./src/native/xifan') : require('./src/native/hema');
+    const response = await adapter.search(keyword, page, { deadline });
+    return { ...response, total: response.total || null };
   }
-  const budget = Number(deadline) || 0;
-  if (!budget || budget - requestTime() < 900) return { results: [], checked: false, error: '' };
-  try {
-    const module = require('./src/native/hongguo-app-new');
-    const detailed = await module.searchNewReleasesDetailed(keyword, {
-      deadline: Math.min(budget, requestTime() + 8000),
-    });
-    throwIfSearchCancelled();
-    if (detailed?.partial && !detailed?.results?.length) newReleaseCooldownUntil = Date.now() + NEW_RELEASE_COOLDOWN_MS;
-    else newReleaseCooldownUntil = 0;
-    return {
-      results: Array.isArray(detailed?.results) ? detailed.results : [],
-      partial: detailed?.partial === true,
-      checked: true,
-      error: detailed?.partial ? 'App 上新目录只读取到部分分类' : '',
-    };
-  } catch (error) {
-    throwIfSearchCancelled(error);
-    newReleaseCooldownUntil = Date.now() + NEW_RELEASE_COOLDOWN_MS;
-    console.warn('[Search] App 上新补搜失败:', error?.message || error);
-    return { results: [], checked: true, error: error?.message || 'App 上新补搜失败' };
+  if (source !== 'hongguo') throw new Error('不支持的搜索来源');
+  if (channel === 'app') {
+    const response = await require('./src/native/hongguo-app-search').searchApp(keyword, { page, cursor, deadline });
+    return { ...response, total: response.total || null };
   }
-}
-
-function mergeNewReleases(results, extras) {
-  const map = new Map((results || []).map(item => [String(item.series_id), item]));
-  for (const extra of extras) {
-    if (!extra?.series_id) continue;
-    const id = String(extra.series_id);
-    const existing = map.get(id);
-    if (existing) {
-      map.set(id, { ...extra, ...existing, new_release: true,
-        ...(extra.released_today ? { released_today: true } : {}) });
-    } else {
-      map.set(id, extra);
-    }
-  }
-  return [...map.values()];
-}
-
-async function searchAtSource(keyword, options = {}) {
-  const page = options.page === undefined ? 1 : options.page;
-  if (!Number.isSafeInteger(page) || page < 1 || page > 50) throw new Error('搜索页码必须是 1 至 50 的整数');
-  const source = options.source || 'hongguo';
-  if ((['xifan', 'hema'].includes(source) && getCurrentSettings().builtin_sources?.[source] === false)
-    || (['reelshort', 'dramabox'].includes(source) && getCurrentSettings().builtin_sources?.[source] !== true)) throw new Error('此来源已关闭，可在设置中重新开启');
-  if (page > 1 && source !== 'hongguo' && options.channel && options.channel !== source) throw new Error('搜索通道已变化，请重新搜索');
-  const response = await searchAtSourcePage(keyword, { ...options, page });
-  if (!response?.success) return response;
-  const hasMore = response.hasMore === true && page < 50;
-  return { ...response, channel: response.channel || source, page, hasMore,
-    nextPage: hasMore ? page + 1 : null, cursor: response.cursor || null,
-    meta: { ...(response.meta || {}), page, hasMore } };
-}
-
-async function searchAtSourcePage(keyword, options = {}) {
-  const deadline = Number(options?.deadline) || 0;
-  if (String(options?.source).startsWith('custom:')) return require('./src/native/custom-source').searchSeries(keyword, options);
-  if (options?.source === 'hema') return require('./src/native/hema').search(keyword, options.page, { deadline });
-  if (options?.source === 'xifan') return require('./src/native/xifan').search(keyword, options.page, { deadline });
-  if (options?.source === 'reelshort') return require('./src/native/reelshort').search(keyword, options.page, { deadline });
-  if (options?.source === 'dramabox') return require('./src/native/dramabox').search(keyword, options.page, { deadline });
-  if (options?.source && options.source !== 'hongguo') throw new Error('不支持的搜索来源');
-  const page = options.page;
-  const searchQuery = normalizeSearchTitle(keyword);
-  const reserveNewRelease = page === 1 && options?.fuzzy !== false && searchQuery.length >= 2;
-  const officialDeadline = reserveNewRelease && deadline
-    ? Math.min(deadline, requestTime() + 12000)
-    : deadline;
-  const requestOptions = deadline ? { deadline } : undefined;
-  const officialRequestOptions = officialDeadline ? { deadline: officialDeadline } : undefined;
-  const hasTitleMatch = items => !!searchQuery && items.some(item => normalizeSearchTitle(item.series_title).includes(searchQuery));
-  const hasExactTitleMatch = items => !!searchQuery && items.some(item => normalizeSearchTitle(item.series_title) === searchQuery);
-  // 第 2 页起必须固定第一页选中的通道，不能中途换源造成重复/漏结果。
-  if (page > 1) {
-    if (options?.channel === 'app') {
-      try {
-        const result = await require('./src/native/hongguo-app-search').searchApp(keyword, { page, cursor: options.cursor || null, deadline });
-        throwIfSearchCancelled();
-        appSearchCooldownUntil = 0;
-        return { ...result, via: 'app', meta: { total: result.results.length, page, hasMore: result.hasMore, relaxed: false } };
-      } catch (error) {
-        throwIfSearchCancelled(error);
-        appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
-        throw error;
-      }
-    }
-    if (options?.channel === 'web') {
-      const response = await searchHongguo(keyword, { ...requestOptions, page });
-      return { ...response, success: true, via: 'api', channel: 'web', page, cursor: { page, nextPage: response.nextPage || null }, hasMore: !!response.hasMore, meta: { total: response.total, page, totalPages: response.totalPages, hasMore: !!response.hasMore, relaxed: false } };
-    }
-    throw new Error('该搜索通道不支持加载更多，请重新搜索');
-  }
-  const appEnabled = (options?.appSearch === true || (options?.appSearch !== false && getCurrentSettings().search_app_enabled === true))
-    && Date.now() >= appSearchCooldownUntil;
-  let appFallbackError = '';
-  if (appEnabled) {
-    try {
-      const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
-      const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
-      throwIfSearchCancelled();
-      if (app.results.length && hasTitleMatch(app.results)) {
-        appSearchCooldownUntil = 0;
-        return { ...app, via: 'app', pageTitle: '', meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
-      }
-      appSearchCooldownUntil = 0;
-      appFallbackError = app.results.length ? 'App 搜索没有标题匹配' : 'App 搜索没有返回结果';
-    } catch (error) {
-      throwIfSearchCancelled(error);
-      appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
-      appFallbackError = error.message || 'App 搜索不可用';
-      console.warn('[Search] 红果 App 搜索失败，回退官网:', appFallbackError);
-    }
-  }
-  // 官网搜索页的结果由前端请求 /api/search/result 后渲染；直接调用接口
-  // 避免一次页面加载失败就空等到 15 秒。接口结构变化时才退回页面嗅探。
-  try {
-    const response = await searchHongguo(keyword, officialRequestOptions);
-    let results = response.results;
-    const attempted = [], fuzzyErrors = [];
-    if (options?.fuzzy !== false && !hasTitleMatch(results)) {
-      // 标点/空格让来源没搜到原名时，先用去标点全名、再用首段各补搜一次；
-      // 命中完整标题或两次都失败就停止，最多两次额外请求。
-      for (const relaxed of relaxedHongguoQueries(keyword)) {
-        if (deadline && requestTime() >= deadline) { fuzzyErrors.push('搜索时间预算已用完'); break; }
-        try {
-          const extra = await searchHongguo(relaxed, officialRequestOptions);
-          const merged = new Map(results.map(item => [String(item.series_id), item]));
-          for (const item of extra.results) {
-            const id = String(item.series_id);
-            if (!merged.has(id)) merged.set(id, { ...item, fuzzy: true, fuzzy_query: relaxed });
-          }
-          results = [...merged.values()];
-          attempted.push(relaxed);
-          if (hasTitleMatch(results)) break;
-        } catch (error) {
-          throwIfSearchCancelled(error);
-          fuzzyErrors.push(error.message || '补搜失败');
-          console.warn('[Search] 红果模糊补搜失败:', error.message);
-        }
-      }
-    }
-    let appSupplement = 0;
-    if (!appEnabled && options?.appSearch !== false && options?.fuzzy !== false
-      && !hasTitleMatch(results) && Date.now() >= appSearchCooldownUntil) {
-      const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
-      if (appDeadline - requestTime() < 1000) {
-        appFallbackError = '搜索时间预算已用完';
-      } else try {
-        const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
-        throwIfSearchCancelled();
-        appSearchCooldownUntil = 0;
-        const merged = new Map(results.map(item => [String(item.series_id), item]));
-        for (const item of app.results) {
-          if (!hasTitleMatch([item])) continue;
-          const id = String(item.series_id);
-          if (!merged.has(id)) merged.set(id, { ...item, app_search: true });
-          appSupplement++;
-        }
-        results = [...merged.values()];
-        if (!appSupplement) appFallbackError = 'App 搜索没有标题匹配';
-      } catch (error) {
-        throwIfSearchCancelled(error);
-        appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
-        appFallbackError = error?.message || 'App 搜索不可用';
-        console.warn('[Search] 官网无标题匹配后的 App 补充搜索失败:', appFallbackError);
-      }
-    }
-    // 官网没有标题匹配（常见于当天刚上线、搜索索引未同步），用 App 上新列表补搜。
-    // 短剧名还要排除“老剧名包含新剧名”的遮蔽，例如搜「接班」只返回《接班人的考题》。
-    // Any non-exact result can be an older title that merely contains the query.
-    // For longer titles, a "contains" match previously suppressed the new-release
-    // lookup even when the exact new drama existed.
-    const needsNewRelease = searchQuery.length >= 2 && !hasExactTitleMatch(results);
-    let newRelease = { results: [], checked: false, error: '' };
-    if (options?.fuzzy !== false && needsNewRelease) {
-      // When the website already has usable results, give the App supplement a
-      // short additive budget instead of blocking the whole search for 8 seconds.
-      const supplementDeadline = results.length
-        ? Math.min(deadline || requestTime() + 2500, requestTime() + 2500)
-        : deadline;
-      newRelease = await searchNewReleasesForSearch(keyword, { deadline: supplementDeadline });
-      if (newRelease.results.length) results = mergeNewReleases(results, newRelease.results);
-    }
-    const relaxedQuery = attempted.join('、');
-    const meta = {
-      total: response.total,
-      page: response.page,
-      totalPages: response.totalPages,
-      hasMore: response.hasMore,
-      relaxed: attempted.length > 0,
-      relaxedQuery,
-      appSupplement,
-      newRelease: newRelease.results.length,
-      newReleaseChecked: newRelease.checked,
-      newReleasePartial: newRelease.partial === true,
-      ...(newRelease.error ? { newReleaseError: newRelease.error } : {}),
-    };
-    const webMeta = { ...meta, channel: 'web', cursor: { page: response.page, nextPage: response.nextPage || null }, hasMore: !!response.hasMore };
-    const supplementalErrors = [
-      ...fuzzyErrors,
-      ...(newRelease.error || (newRelease.checked && newRelease.partial)
-        ? [newRelease.error || 'App 上新目录只读取到部分分类'] : []),
-    ];
-    if (supplementalErrors.length && !results.length) {
-      // 原词和补搜都没有结果，不能把服务错误说成“没有找到”。
-      return { success: false, results: [], via: 'api', channel: 'web', partial: true,
-        error: `搜索未完成：${[...new Set(supplementalErrors)].join('；')}`, meta: webMeta, appError: appFallbackError };
-    }
-    if (supplementalErrors.length) {
-      return { success: true, results, pageTitle: '', via: 'api', channel: 'web', partial: true,
-        error: `补充搜索未完成：${[...new Set(supplementalErrors)].join('；')}`, meta: webMeta,
-        hasMore: !!response.hasMore, cursor: { page: response.page, nextPage: response.nextPage || null }, appError: appFallbackError };
-    }
-    return { success: true, results, pageTitle: '', via: 'api', channel: 'web', meta: webMeta, hasMore: !!response.hasMore, cursor: { page: response.page, nextPage: response.nextPage || null }, appError: appFallbackError };
-  } catch (error) {
-    throwIfSearchCancelled(error);
-    const message = error?.message || String(error || '搜索失败');
-    console.warn('[Search] 红果接口失败:', message);
-    if (!appEnabled && options?.appSearch !== false && Date.now() >= appSearchCooldownUntil
-      && error?.kind !== 'input' && (!deadline || deadline - requestTime() >= 1000)) {
-      try {
-        const appDeadline = Math.min(deadline || requestTime() + 8000, requestTime() + 8000);
-        const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
-        throwIfSearchCancelled();
-        appSearchCooldownUntil = 0;
-        if (app.results.length) {
-          return { ...app, via: 'app', pageTitle: '', partial: true,
-            error: `官网搜索未完成：${message}；已自动切换 App 搜索`, apiError: message,
-            meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
-        }
-        appFallbackError = 'App 搜索没有返回结果';
-      } catch (appError) {
-        throwIfSearchCancelled(appError);
-        appSearchCooldownUntil = Date.now() + APP_SEARCH_COOLDOWN_MS;
-        appFallbackError = appError?.message || 'App 搜索不可用';
-        console.warn('[Search] 官网失败后的 App 搜索也未完成:', appFallbackError);
-      }
-    }
-    // 接口 5xx/结构变化时 App 上新列表仍可能可用，能补到当天新剧就不必只报错或空等页面嗅探。
-    if (page === 1 && options?.fuzzy !== false && searchQuery.length >= 2) {
-      const newRelease = await searchNewReleasesForSearch(keyword, { deadline });
-      const newReleaseIssue = newRelease.error || (newRelease.partial ? 'App 上新目录只读取到部分分类' : '');
-      if (newRelease.results.length) {
-        return { success: true, results: newRelease.results, pageTitle: '', via: 'app-new', channel: 'app-new', page: 1,
-          total: newRelease.results.length, totalPages: 0, hasMore: false, nextPage: null, cursor: null, partial: true,
-          error: `官网搜索未完成：${message}；已显示 App 上新补搜结果${newReleaseIssue ? `；App 上新补搜未完成：${newReleaseIssue}` : ''}`,
-          meta: { total: newRelease.results.length, page: 1, totalPages: 0, hasMore: false, relaxed: false,
-            newRelease: newRelease.results.length, newReleaseChecked: true, newReleasePartial: newRelease.partial === true,
-            ...(newReleaseIssue ? { newReleaseError: newReleaseIssue } : {}) },
-          apiError: message, appError: appFallbackError };
-      }
-      if (newRelease.checked && newReleaseIssue) {
-        return { success: false, results: [], via: 'app-new', channel: 'app-new', page: 1, partial: true,
-          error: `官网搜索未完成：${message}；App 上新补搜未完成：${newReleaseIssue}`,
-          meta: { total: 0, page: 1, totalPages: 0, hasMore: false, relaxed: false,
-            newRelease: 0, newReleaseChecked: true, newReleasePartial: newRelease.partial === true,
-            newReleaseError: newReleaseIssue },
-          apiError: message, appError: appFallbackError };
-      }
-    }
-    if (error.fallback !== true) throw error;
-    return { success: false, results: [], partial: true, error: '红果官网和 App 搜索暂不可用', apiError: error.message };
-  }
-}
-
-async function searchSeriesAtSource(keyword, options) {
-  const deadline = requestTime() + 20000;
-  return seriesSearch.searchSeries(keyword, (kw, call) => searchAtSource(kw, { ...options, deadline, ...(call || {}) }), [], { deadline });
+  const response = await searchHongguo(keyword, { page, deadline });
+  return { ...response, success: true };
 }
 
 function requireBytevc2Executable() {
@@ -2619,19 +2327,22 @@ function serviceDownloadBackend(state) {
         null, { kind: 'service', source, seriesId }, id);
       return { id, source, seriesId, reused: false };
     },
-    async search(keyword, { source, page, channel, cursor }, signal) {
+    async search(keyword, { source, limit }, signal) {
+      const channel = source === 'hongguo' && getCurrentSettings().search_app_enabled === true ? 'app' : 'web';
+      const scope = { source, limit };
       try {
-        const result = await managedRequestOperation({ operation: 'search', signal }, () => page === 1 ? searchSeriesAtSource(keyword,
-          { source, ...(channel === 'app' && { appSearch: true }) })
-          : searchAtSource(keyword, { source, page, channel, cursor, deadline: requestTime() + 12000 }));
-        return { source, page, success: result.success, partial: result.partial === true, hasMore: result.hasMore === true,
-          channel: result.channel || channel, nextPage: result.nextPage || null,
-          cursor: result.channel === 'app' && result.hasMore ? result.cursor : null,
-          total: result.channel === 'web' ? result.meta?.total ?? null : result.total || null,
-          results: (result.results || []).map(row => ({
+        const result = await managedRequestOperation({ operation: 'search', signal }, () => {
+          const deadline = requestTime() + 20000;
+          return seriesSearch.searchTopSeries(
+            (page, cursor) => searchAtSource(keyword, { source, page, channel, cursor, deadline }),
+            { limit, deadline, signal },
+          );
+        });
+        return { ...scope, success: true, partial: result.partial, total: result.total,
+          results: result.results.map(row => ({
             source, seriesId: String(row.series_id), title: row.series_title, total: row.episode_count || null,
           })), ...(result.error && { error: safeErrorText(result.error) }) };
-      } catch (error) { return { source, page, results: [], ...upstreamError(error) }; }
+      } catch (error) { return { ...scope, results: [], ...upstreamError(error) }; }
     },
     async getSeries({ source, seriesId }, signal) {
       try {
