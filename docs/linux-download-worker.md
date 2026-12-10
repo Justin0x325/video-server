@@ -167,17 +167,30 @@ node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
 
 ## Python 调用契约
 
-请求携带 `Authorization: Bearer <Python 接口密钥>`。`source` 可取 `hongguo`、`xifan`、`hema`，缺省为 `hongguo`。使用接口返回的完整剧目 ID 字符串提交。整剧下载会核对并处理当前全部可下载分集。
+请求携带 `Authorization: Bearer <Python 接口密钥>`。支持的来源包括 `hongguo`、`xifan` 和 `hema`。来源是否必传以各接口的契约为准。剧目和分集 ID 使用完整字符串。
+
+接口章节记录服务端方法、路径和参数，以及各来源对应的上游请求。存在回退时一并记录触发条件和顺序。
+
+各节标注了目标契约及待实现项。目标架构由 Python 提供对外接口并直接读取本地成品，Node 负责取源、任务执行和 SQLite 写入。
+
+| 流程 | 目标接口 |
+| --- | --- |
+| 发现剧目 | [关键词搜索](#剧目搜索)、[分类与红果榜单](#分类与榜单) |
+| 查询片源资料 | [分集目录](#分集目录)、[整剧元数据](#整剧元数据)、[单集基础资料](#单集元数据) |
+| 提交与跟踪 | [按节目 ID 批量提交](#按节目-id-批量提交)、[任务状态查询](#任务状态查询)、[检查与执行更新](#检查与执行更新) |
+| 获取本地成品 | [就绪成品列表与文件读取](#就绪成品列表与文件读取) |
+
+下表记录发布基线 `1f619e6` 的现有入口。
 
 | 方法与路径 | 行为 |
 | --- | --- |
 | `GET /v1/health` | 从 Python 检查 Node 进程是否就绪。Node 不可达时返回 `502`，运行故障返回 `503`。 |
-| `GET /v1/search?q=关键词&source=hongguo&page=1` | 返回剧名、剧目 ID、来源提供的集数和下一页信息。总结果数未知时为 `null`。 |
-| `GET /v1/series?source=hongguo&seriesId=整剧ID` | 查询总集数 `total`、目录列出的集数 `listed`、可下载 `downloadable`、已列出的锁定 `locked` 及分集索引。 |
-| `GET /v1/categories?source=hongguo` | 取得可选分类编号。红果使用官网视频目录，含四个热播榜。 |
-| `GET /v1/category-page?source=hongguo&category=real-drama&page=1` | 预览一页目录。红果可从返回的 `genres` 取得 `genre` 编号；西饭、河马直接用分类接口返回的编号。 |
+| `GET /v1/search?q=关键词&source=hongguo&page=1` | 按关键词查询一页剧目。目标版本将改用 `limit`。见[剧目搜索](#剧目搜索)。 |
+| `GET /v1/series` | 通过来源和整剧 ID 查询分集清单、总集数及锁定状态。见[分集目录](#分集目录)。 |
+| `GET /v1/categories?source=hongguo` | 取得可选分类编号。当前红果响应也包含四个热播榜。见[分类与榜单](#分类与榜单)。 |
+| `GET /v1/category-page?source=hongguo&category=real-drama&page=1` | 预览一页目录。红果可从返回的 `genres` 取得 `genre` 编号，西饭、河马使用分类接口返回的编号。 |
 | `GET /v1/download-jobs?limit=20` | 按提交顺序倒序返回已保存的服务批次摘要 `jobs`，包含来源、类型、状态、时间、短剧数 `seriesTotal` 和分集计数。`limit` 支持 1 到 100。返回的 `nextBefore` 可作为下次请求的 `before`，为 `null` 时到达最后一页。 |
-| `POST /v1/download-jobs` | JSON 包含 `seriesId`，可传 `source` 和 `quality`，清晰度默认 `auto`。返回任务 ID 和 `Location`。 |
+| `POST /v1/download-jobs` | 按整剧提交下载。JSON 包含 `seriesId`，可传 `source` 和 `quality`，清晰度默认 `auto`。返回任务 ID 和 `Location`。 |
 | `POST /v1/category-download-jobs` | 按分类创建批次。使用 `category`、可选 `source`、`genre`、`quality` 和 `startPage`，至少指定 `maxPages` 或 `maxSeries`。 |
 | `GET /v1/download-jobs/{id}?offset=0&limit=100` | 查询进度、剧集去重统计和分集状态。分类批次默认返回 100 条分集，后续用 `nextOffset` 取下一页。完成的分集带 `fileId`。 |
 | `GET /v1/download-jobs/{id}/series?offset=0&limit=20` | 按入批次顺序返回短剧清单 `series`，包含剧名、来源、核对状态和错误原因。`limit` 支持 1 到 100，`nextOffset` 为 `null` 时到达最后一页。 |
@@ -188,9 +201,259 @@ node scripts/migrate_hot_rank_downloads.cjs /旧目录 /新目录 --apply
 | `POST /v1/download-jobs/{id}/cancel` | 结束该批次的后续处理。已完成的视频仍可读取，其他活动批次共用的分集继续下载。 |
 | `POST /v1/download-jobs/{id}/check-update` | 异步核对本批次已选短剧，返回 `previewId`。轮询原批次查看 `preview`。 |
 | `POST /v1/download-jobs/{id}/apply-update` | JSON 传 `previewId`，确认补齐这次核对选出的分集。继续通过原批次查询状态。 |
-| `GET /v1/download-jobs/{id}/files/{fileId}` | 读取该批次下已经校验完成的视频。 |
+| `GET /v1/download-jobs/{id}/files/{fileId}` | 读取该批次下已经校验完成的视频。见[成品获取](#成品获取)。 |
 
-搜索下一页时沿用 `q`、`source` 和上次返回的 `channel`，页码取 `nextPage`。如果返回了 `cursor`，将其序列化成 JSON 字符串作为查询参数。新建请求返回 `202`。两个提交接口都支持 `Idempotency-Key`。相同键与相同参数返回原批次，不同参数返回 `409`。不同键会重新核对分集并复用仍有效的本地文件或既有队列任务。
+### 剧目搜索
+
+目标契约使用 `GET /v1/search` 按关键词发现候选剧目，每次查询一个来源。下文的 `limit` 契约待随对应代码发布。确定目标剧后，调用方可以将响应中的 `source` 和 `seriesId` 原样传给 `GET /v1/series` 查询分集目录。
+
+| 查询参数 | 规则 |
+| --- | --- |
+| `q` | 必填，去掉首尾空白后为 1 至 120 个字符。 |
+| `source` | 可选，支持 `hongguo`、`xifan`、`hema`，默认 `hongguo`。 |
+| `limit` | 可选，最多返回的去重剧目数，取 1 至 100 的整数，默认 20。 |
+
+```bash
+curl --get 'http://127.0.0.1:8080/v1/search' \
+  -H "Authorization: Bearer ${HG_PYTHON_SERVICE_TOKEN}" \
+  --data-urlencode 'q=短剧' \
+  --data-urlencode 'source=hongguo' \
+  --data-urlencode 'limit=100'
+```
+
+以下示例中，上游只有一部匹配的剧。
+
+```json
+{
+  "source": "hongguo",
+  "limit": 100,
+  "success": true,
+  "partial": false,
+  "total": 1,
+  "results": [
+    {
+      "source": "hongguo",
+      "seriesId": "7609630308928867352",
+      "title": "示例短剧",
+      "total": 24
+    }
+  ]
+}
+```
+
+- `results` 按上游顺序排列。Node 从第一页开始按需读取，每个剧目 ID 保留第一次出现的位置，取满 `limit` 或到达来源末页时停止。实际返回数用 `results.length`。
+- 响应顶层 `total` 是第一批搜索结果附带的命中数。缺少可用计数时可能为 `null`，官网搜索也可能用首批条数回填。单条结果的 `total` 是集数，未知时为 `null`。
+- 以 `(source, seriesId)` 标识剧目。`seriesId` 是完整字符串，保留数字精度及可能存在的来源前缀。标题用于展示和人工核对。
+
+| HTTP 状态 | 调用方处理 |
+| --- | --- |
+| `200`，`partial: false` | 按返回顺序使用 `results`。列表为空表示该来源本次没有查到剧目。 |
+| `200`，`partial: true` | 已取得的候选可继续使用。`error` 说明后续读取为何中止，需要完整候选集的任务应记录为部分结果。 |
+| `400` | 检查参数。原来使用 `page`、`cursor` 或 `channel` 的调用改传 `limit`。 |
+| `401` | 检查 Python 入口的 Bearer 密钥。 |
+| `502` | 查询失败或 Worker 不可用。若响应含 `code: "UPSTREAM_RATE_LIMITED"`，按 `retryAt` 所示的 Unix 毫秒时间戳安排重试。 |
+| `503` | 请求等待超时，返回 `code: "UPSTREAM_REQUEST_TIMEOUT"`。 |
+
+页码、游标和搜索通道由 Worker 管理。红果默认使用官网搜索，服务设置 `search_app_enabled` 为 `true` 时使用 App 搜索。该查询直接使用选定的关键词和通道。
+
+**`GET /v1/search` 的上游映射**
+
+| `source` | Worker 的上游请求 |
+| --- | --- |
+| `hongguo` | 官网默认使用 `GET https://hongguoduanju.com/api/search/result`。启用 App 搜索后使用 `GET https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v`。 |
+| `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/search/getSearchList` |
+| `hema` | `POST https://www.kuaikaw.cn/seo/video/6007` |
+
+### 分集目录
+
+`GET /v1/series` 按整剧 ID 查询单个来源的分集清单。把搜索响应里的 `source` 和 `seriesId` 一起传入即可。
+
+| 查询参数 | 规则 |
+| --- | --- |
+| `source` | 可选，支持 `hongguo`、`xifan`、`hema`。省略时按 `hongguo` 处理。 |
+| `seriesId` | 必填，传搜索返回的完整字符串。红果用数字字符串，西饭用 `xifan:<平台编号>:<剧目编号>`，河马用 `hema:<剧目编号>`。来源和 ID 格式不匹配时返回 HTTP 400。 |
+
+```bash
+curl --get 'http://127.0.0.1:8080/v1/series' \
+  -H "Authorization: Bearer ${HG_PYTHON_SERVICE_TOKEN}" \
+  --data-urlencode 'source=xifan' \
+  --data-urlencode 'seriesId=xifan:jiuzhou:253'
+```
+
+响应包含 `source`、`seriesId`、`title`、`total`、`listed`、`downloadable`、`locked` 和 `episodes`。每个分集项包含 `index`、`title` 和 `locked`，按集号升序排列。总集数 `total` 结合来源声明与最大集号确定，`listed` 是本次目录实际列出的集数。`downloadable` 和顶层 `locked` 分别统计目录里未标记锁定和已标记锁定的分集。
+
+**`GET /v1/series` 的上游映射**
+
+| `source` | 通道 | Worker 的上游请求 |
+| --- | --- | --- |
+| `hongguo` | OpenHongGuo，首选 | SDK `getSeriesBatch([seriesId])`，调用 `POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_detail/player/v1`。 |
+| `hongguo` | App，第二顺位 | `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/` |
+| `hongguo` | 官网，第三顺位 | `GET https://hongguoduanju.com/player/{seriesId}` 和 `GET https://hongguoduanju.com/detail?series_id={seriesId}` 并行读取，采用先成功解析的页面。 |
+| `hongguo` | 备用详情 | `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_detail/preload/v1`，官网读取失败或目录不完整时尝试。 |
+| `hongguo` | 合集回退 | `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/album_detail/v1/`，普通分集查询路径失败后尝试按合集解析。 |
+| `xifan` | 西饭剧目详情 | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo`，读取 `episodeList`。 |
+| `hema` | 河马剧目页面 | `GET https://www.kuaikaw.cn/drama/{bookId}`，读取页面中的 `chapterList`。 |
+
+红果的 `source=hongguo` 选定平台，具体通道由 Worker 依上表顺序选择。**调用方应保留原始来源**，西饭或河马的结果需要显式传相应的 `source`。
+
+### 整剧元数据
+
+已确认契约，待实现 `GET /v1/series/metadata?source=hongguo&seriesId=整剧ID`。调用方传搜索返回的 `source` 和 `seriesId`，一次请求直接返回与 `<剧目ID>_metadata.json` 相同的 JSON 结构。保留现有字段名、层级和数据类型，包括 `kind`、`schema_version`、`episodes` 和 `public`。下载写文件与 HTTP 查询共用 JSON 生成逻辑，HTTP 查询可独立于下载任务执行。
+
+**`GET /v1/series/metadata` 的上游映射**
+
+| `source` | Worker 的上游请求 |
+| --- | --- |
+| `hongguo` | `GET https://hongguoduanju.com/detail?series_id={seriesId}`。同一份页面解析整剧公开资料和分集列表。目录不全时，按[分集目录](#分集目录)的上游映射补查分集清单。 |
+| `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo`，按现有西饭元数据结构组装剧目资料和分集列表。 |
+| `hema` | `GET https://www.kuaikaw.cn/drama/{bookId}`，按现有河马元数据结构组装剧目资料和分集列表。 |
+
+红果详情页提供完整目录时，一次官网请求即可生成响应。补查以整剧分集清单为单位，可能经过多条回退通道。团队侧仍只需发起一次整剧元数据请求。
+
+### 单集元数据
+
+拟用路径为 `GET /v1/episode/metadata`，待实现。通过 `source`、`seriesId` 和 `episodeId` 定位指定分集，返回来源提供的集号、标题、点赞数等基础资料。分集 ID 可从整剧元数据的 `episodes[].episode_id` 取得。视频文件的实测时长、分辨率和编码等信息随下载产物交付。
+
+| `source` | 单集基础资料对应的上游请求 |
+| --- | --- |
+| `hongguo` | `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/`，从返回的分集中按 ID 取指定一集。 |
+| `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo`，从 `episodeList` 取指定一集的目录字段。 |
+| `hema` | `GET https://www.kuaikaw.cn/drama/{bookId}`，从页面的 `chapterList` 取指定一集的目录字段。 |
+
+单集查询的响应范围限于基础资料。**评论和弹幕仅通过下载任务采集和交付**，由后台写到视频同目录的 `<集号>_<分集ID>_metadata.json`。查询接口清单不设评论或弹幕接口。
+
+### 分类与榜单
+
+分类和榜单使用各自的入口。目标设计是由 `GET /v1/categories` 返回普通分类，榜单列表拟用 `GET /v1/rankings`。榜单查询当前只接入红果。现有路由暂时通过 `/v1/categories` 返回红果榜单编号，通过 `/v1/category-page` 读取榜单内容。
+
+拟将分类查询合并至 `GET /v1/categories`。参数 `category` 仅用于红果，且必传，只接受 `real-drama`（真人剧）、`comic-drama`（漫剧）、`ai-drama`（AI 剧）。红果的二级题材使用可选参数 `genre`。西饭和河马拟用 `genre` 传入选定的题材编号，省略时查询可选题材。
+
+以下两表记录现有路由的上游行为。
+
+| `source` | 分类列表对应的请求 |
+| --- | --- |
+| `hongguo` | 从 Worker 内置目录返回真人剧、漫剧和 AI 剧等分类，读取列表本身不发上游请求。 |
+| `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/portalPage`，以 `reqType=duanjuCategory` 获取分类。当前实现随后还以 `reqType=aggregationPage` 读取默认分类页。 |
+| `hema` | `GET https://www.kuaikaw.cn/browse`，从页面中提取题材列表。 |
+
+三个来源的分类层级按适配器实际返回的结构处理。`GET /v1/category-page` 对应关系如下。
+
+| `source` | 分类层级和请求参数 | 上游目录页 |
+| --- | --- | --- |
+| `hongguo` | 一级是剧种 `category`，例如真人剧 `real-drama`、漫剧 `comic-drama`、AI 剧 `ai-drama`。先查一级目录页，从响应的 `genres` 取该剧种下的二级题材编号。查指定题材时同时传原 `category` 和选中的 `genre`。 | `GET https://hongguoduanju.com/category/{category}`，选择题材后读取 `/category/{category}/{genre}`。 |
+| `xifan` | 当前 API 返回一组可直接使用的分类编号。把列表中的 `slug` 传作 `category`。 | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/portalPage`，以 `reqType=aggregationPage` 读取所选分类。 |
+| `hema` | 当前 API 返回一组可直接使用的题材编号。把列表中的 `slug` 传作 `category`，其中 `0` 表示全部。 | `GET https://www.kuaikaw.cn/browse` 或 `GET https://www.kuaikaw.cn/browse/{category}`。 |
+
+红果榜单编号由 Worker 内置。读取榜单内容时，现有服务请求 `GET https://hongguoduanju.com/rank/{榜单编号}`，后续页带 `page`。
+
+独立榜单接口拟用 `GET /v1/rankings`。省略 `ranking` 时返回可用榜单。指定 `ranking` 时，Node 从官网按需翻页，直接返回该榜前 100 部剧，保留上游顺序和每部剧的原始 `rank`。来源不足 100 部时返回实际数量。调用方只传榜单编号。
+
+| 榜单 | 编号 |
+| --- | --- |
+| 综合热播榜 | `hot-drama` |
+| 真人热播榜 | `hot-real-drama` |
+| 漫剧热播榜 | `hot-comic-drama` |
+| AI 热播榜 | `hot-ai-drama` |
+
+### 下载与批次
+
+当前按整剧提交 `POST /v1/download-jobs` 时，Worker 根据 `source` 和单个 `seriesId` 取得分集目录，核对并处理该剧当前全部可下载分集。
+
+#### 按节目 ID 批量提交
+
+目标契约待实现。一次请求可提交同一来源的多部短剧，并对本批指定产物类型。请求示例：
+
+```json
+{
+  "source": "hongguo",
+  "seriesIds": ["7609630308928867352", "7609630308928867360"],
+  "outputs": ["media", "metadata"]
+}
+```
+
+`seriesIds` 是非空字符串数组，提交单部剧时也可以用一项数组。批内相同 ID 按首次出现的位置去重。新版请求必传 `outputs`，数组可包含 `media`、`metadata` 或两者。服务端接受提交后返回 HTTP 202 和一个 `jobId`，批次内按剧目记录各项执行结果，分集是内部执行单位。
+
+Python 负责对外鉴权和转发。Node 先把批次及剧目清单写入 SQLite，再将同一个 `jobId` 经 Python 返回给调用方。Node 统一写入执行状态。
+
+现有单剧调用继续使用 `seriesId` 作为兼容入口。新版请求只传 `seriesIds`。就绪成品仍通过[成品列表](#就绪成品列表与文件读取)按剧查询。
+
+#### Node 介质下载与元数据采集
+
+目标设计待实现。Node 提供可独立执行的整剧介质下载和元数据采集，两者分别记录进度、结果和重试状态。
+
+| Node 能力 | 输入和产物 |
+| --- | --- |
+| 介质下载 | 根据 `source` 和 `seriesId` 获取分集目录，选择片源、下载并校验 MP4。只提交介质任务时，视频完成即交付。时长、分辨率和编码等实测值由介质校验产生，可随成品交付。 |
+| 元数据采集 | 根据 `source`、`seriesId` 和指定的采集范围生成整剧或分集 JSON。上游取数复用[整剧元数据](#整剧元数据)和[单集元数据](#单集元数据)记录的能力。基础资料可以在本地没有 MP4 时独立采集。 |
+
+需要视频和资料的业务流程可以组合两个 Node 操作。调用方通过整剧下载流程取得评论和弹幕，后台采集后随分集 JSON 交付。两种操作可以复用已取得的分集目录。
+
+任务拆分沿用[现有请求限速](#红果请求限速)。整剧和分集基础详情、视频取源 API 共用常规请求队列。单集评论、弹幕以及单集评论的官网预览走另一条请求队列。两队列继续共享总额度，同时有请求等待时按 `HG_UPSTREAM_REQUEST_RATIO` 分配，默认 `3:1`。实际视频文件的 CDN 传输继续由视频下载并发和独立冷却控制。
+
+当前实现会在视频发布完成时登记元数据待采，随成品补采时会核对对应的 MP4。
+
+**下载与采集的上游映射**
+
+介质下载先调用[分集目录](#分集目录)列出的请求核对目标分集，再取片源和传输文件。下表的域名和路径对应仓库适配器，实际 MP4 和 HLS 传输使用来源返回的地址。
+
+| 来源及能力 | 上游请求 |
+| --- | --- |
+| 红果 OpenHongGuo 取源 | SDK `resolvePlayback(vid)`，调用 `POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1`，旧协议回退到同域 `POST /novel/player/video_model/v1/`。 |
+| 红果 App 取源 | `POST https://reading.snssdk.com/novel/player/multi_video_model/preload/v1`，以及 `api5-normal-sinfonline{a,b,c}.fqnovel.com` 上的 `POST /reading/bookapi/video_tab/multi_video_model/v1/`、`POST /novel/player/multi_video_model/player/v1`、`POST /novel/player/video_model/v1/` 和 `POST /novel/player/multi_video_model/v1/`。具体域名与路径组合及顺序由 Worker 取源策略管理。 |
+| 红果官网取源 | `POST https://hongguoduanju.com/api/video/protected/fallback-play-info` 和 `GET https://hongguoduanju.com/player/{seriesId}/{episodeId}` 等公开播放器页面。 |
+| 西饭与河马取源 | 西饭从 `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo` 读取指定分集的播放地址，河马从 `GET https://www.kuaikaw.cn/drama/{bookId}` 读取。 |
+| 整剧和单集基础资料 | 见[整剧元数据](#整剧元数据)和[单集元数据](#单集元数据)。 |
+| 红果单集评论与弹幕 | 共用 `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/{episodeId}/v1/`，评论按分页游标读取，弹幕按时间窗口读取。已有限制的官网评论预览来自 `GET https://hongguoduanju.com/player/{seriesId}/{episodeId}`。 |
+
+红果默认按 OpenHongGuo、App、官网顺序取源。旧预加载回退及可选 Linux SDK 继续由现有取源策略管理。调用方提交和查询任务时，服务端从任务记录返回结果。上游取数在 Worker 执行任务时发生。
+
+#### 任务状态查询
+
+目标响应待实现。`GET /v1/download-jobs/{jobId}` 由 Python 转给 Node，读取同一份 SQLite 任务记录。响应包含批次状态、剧目计数和每部剧的执行摘要。
+
+```json
+{
+  "jobId": "d026108d-c3a0-46ae-b427-03f330c517c2",
+  "status": "running",
+  "counts": {
+    "totalSeries": 1,
+    "completedSeries": 0,
+    "seriesWithErrors": 0
+  },
+  "series": [
+    {
+      "source": "hongguo",
+      "seriesId": "7609630308928867352",
+      "status": "running",
+      "media": {
+        "status": "completed",
+        "targetEpisodes": 75,
+        "completedEpisodes": 75
+      },
+      "metadata": {
+        "status": "running",
+        "seriesMetadataStatus": "completed",
+        "targetEpisodes": 75,
+        "completedEpisodes": 20
+      }
+    }
+  ]
+}
+```
+
+`targetEpisodes` 是本次确认的目标集数，目录尚在核对时为 `null`。`completedEpisodes` 统计已完成交付的分集产物。介质和元数据按各自的目标统计，响应只包含本次申请的产物类型。失败或等待重试时，在对应类型里返回 `error` 和可用的 `retryAt`。逐集可交付文件通过[成品列表](#就绪成品列表与文件读取)查询。
+
+对外任务契约提供提交和查询。限流等待、自动重试和重启续跑由 Node 管理，暂停、恢复和取消不纳入目标对外契约。
+
+#### 检查与执行更新
+
+更新分介质和元数据两层，检查与执行分开。介质检查通过[分集目录](#分集目录)读取上游清单，按 `episodeId` 对比上次确认的清单，并结合 SQLite 产物台账区分新增集、新解锁集及旧集缺失。补齐旧集的介质属于补缺。元数据检查区分新剧集缺资料、旧 JSON 未采全，以及需要刷新的整剧或分集资料。元数据取数沿用上述上游映射。查询新集时避免逐集扫描历史评论和弹幕，旧集讨论数据可按需刷新。
+
+现有 `POST /v1/download-jobs/{id}/check-update` 和 `POST /v1/download-jobs/{id}/apply-update` 已分开核对与确认。扩展后的更新流程在检查时给出变化和缺项，再按选定的介质或元数据范围执行。确认后在入队前复核归属和台账，复用已经交付的成品。元数据刷新或补采独立于视频重新下载。分层检查与执行的具体请求参数待实现时确认。
+
+#### 当前批次状态与交付
+
+新建请求返回 `202`。两个提交接口都支持 `Idempotency-Key`。相同键与相同参数返回原批次，不同参数返回 `409`。不同键会重新核对分集并复用仍有效的本地文件或既有队列任务。
 
 删除成品后重新提交同一部剧，旧批次保留已完成分集的历史计数，新批次显示重新下载进度。只缺 JSON 时，新批次复用 MP4 并显示补采进度，旧批次保留已完成、已跳过或已失败的元数据结果。对失败批次发起重试时，该批次可以接续同一分集已安排的补采，或采用该分集更新后的结果。重新下载期间，旧批次详情中仅有历史完成状态的分集省略 `fileId`。成品读取接口仍按本地文件的校验结果决定是否可读。
 
@@ -224,7 +487,85 @@ with urlopen(request, timeout=10) as response:
 
 ## 文件和 OBS
 
-通过普通接口提交时，成品保存在 `<下载目录>/<来源>/<分类>/<题材>/<节目编号>/`，无题材时省略该层。新视频命名为 `<集号>_<剧集编号>.mp4`，集号不补零；视频校验完成后，服务在同目录后台生成 `<节目编号>_metadata.json` 和 `<集号>_<剧集编号>_metadata.json`。西饭和河马的复合编号在路径中做兼容编码，超长编号保留前缀并追加哈希。旧目录可继续复用及读取，已有成品保留原路径及相应的 JSON 文件名。
+### 成品获取
+
+目标设计待实现。后续所有下载共用一个固定的本地成品根目录，普通下载和热榜下载都按 `<根目录>/<节目编号>/` 落盘。每部剧占用一个直接子目录，复合节目 ID 沿用现有文件名编码规则。
+
+```text
+<根目录>/<节目编号>/
+  <节目编号>_metadata.json
+  <集号>_<分集编号>.mp4
+  <集号>_<分集编号>_metadata.json
+```
+
+Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后，按 `source` 和 `seriesId` 直接查询 SQLite 台账中状态为就绪的记录，生成该剧的成品列表。调用方取某个文件时，服务端才从固定根目录打开并读取对应文件。评论和弹幕随分集 JSON 提供。查询无须经过 Node 或按批次查找文件。
+
+#### 就绪成品列表与文件读取
+
+| 方法与路径 | 参数与返回 |
+| --- | --- |
+| `GET /v1/artifacts` | 必传 `source` 和字符串 `seriesId`。返回整剧元数据就绪状态，以及按集号排列的分集和各类产物就绪状态。 |
+| `GET /v1/artifacts/file` | 必传字符串 `seriesId` 和 `type`，分集产物还要传字符串 `episodeId`。每次返回一个已就绪文件。 |
+
+文件读取按完整 `seriesId` 识别来源，再按剧目和分集归属查 SQLite。参数使用以下组合。
+
+| 所需文件 | `type` | `episodeId` | 响应类型 |
+| --- | --- | --- | --- |
+| 单集视频 | `media` | 必传 | `video/mp4` |
+| 单集元数据 | `metadata` | 必传 | `application/json` |
+| 整剧元数据 | `metadata` | 省略 | `application/json` |
+
+例如 `GET /v1/artifacts/file?seriesId=7609630308928867352&episodeId=7609630308928867353&type=media` 返回第 1 集的 MP4。接口鉴权后核对产物已登记为就绪且仍可读，再直接返回原始文件。文件缺失、已下架、未就绪或分集不属于所传剧目时返回 HTTP 404。参数无效时返回 HTTP 400。
+
+下面是 `GET /v1/artifacts?source=hongguo&seriesId=7609630308928867352` 的示例。整剧 JSON 和第 1 集的两份成品已就绪，第 2 集只有视频已就绪。
+
+```json
+{
+  "source": "hongguo",
+  "seriesId": "7609630308928867352",
+  "seriesMetadataReady": true,
+  "episodes": [
+    {
+      "index": 1,
+      "episodeId": "7609630308928867353",
+      "mediaReady": true,
+      "metadataReady": true
+    },
+    {
+      "index": 2,
+      "episodeId": "7609630308928867354",
+      "mediaReady": true,
+      "metadataReady": false
+    }
+  ]
+}
+```
+
+只有至少一项成品就绪的分集才进入 `episodes`。有效的来源与剧目 ID 暂无就绪成品时，返回 HTTP 200，`seriesMetadataReady` 为 `false`，`episodes` 为空数组。两个入口均由 Python 服务端处理，供内网调用。这两个接口不设置 QPS 限制，文件读取暂按单文件交付。
+
+#### SQLite 本地产物台账与任务记录
+
+目标设计中，SQLite 同时维护任务记录和固定成品根目录的本地产物台账。任务记录按每次提交保存状态、重试和实际交付结果。产物台账按来源、剧目、分集和产物类型保存相对路径及当前状态，覆盖已登记的整剧 JSON、每集 MP4 和每集 JSON。既有文件按同一标准登记后，再纳入成品接口。
+
+每件产物校验并发布到最终路径后，Node 在同一个 SQLite 事务中更新本次任务的完成进度和本地产物台账的就绪状态。最后一件必交产物就绪时，同步确认整剧任务完成。文件已落盘但事务未提交时，重启恢复先核对文件，再补提交两份记录。成品列表以事务提交后的台账状态为准。
+
+删除时，先在 SQLite 将对应产物标记为删除中，使其退出就绪列表，再删磁盘上的文件。删除成功后将产物标记为已删除或移出当前库存。删除未完成时保留待处理记录和路径，便于重启后继续。历次下载结果仍按各自的任务记录查询。
+
+成品目录由服务统一维护，新增、替换、移动和删除都需同步写入产物台账。文件读取时以台账的就绪状态为前提，并确认该文件仍可读。
+
+#### 分集元数据就绪判定
+
+分集 JSON 的交付要求同时完成基础资料、评论和弹幕。Node 在 SQLite 按来源、剧目、分集和采集项记录进度、停止原因及可恢复的采集位置。采到的数据先持久化，再推进进度，便于重启后继续处理未完成的部分。
+
+- 评论以已遍历到上游明确的末页为完成依据。弹幕以到达明确的末页或扫完整集已知时间轴为完成依据，同时要求结果完整。上游明确返回零条且已确认采集范围结束时，可以交付空列表。
+- 页数或条数上限、预览截断、游标停滞、上游不可用和请求失败保留各自的原因，属于未采全的结果。采集进度保留在本地，分集 JSON 暂不进入就绪列表。
+- 三项都完成并写出校验通过的最终 JSON 后，Node 才在 SQLite 的产物台账标记该文件就绪。Python 从台账选出对应文件仍可读的产物。视频和整剧 JSON 各自发布，独立出现在就绪列表。
+
+上述规则适用于目标成品接口。当前旧采集流程允许把达到策略上限的部分结果计为已处理，具体见下文。
+
+当前 `GET /v1/download-jobs/{id}/files/{fileId}` 由 Python 转发给 Node Worker，由 Worker 核对后返回 MP4。此处的目标设计将成品读取移到服务端。
+
+当前普通接口的成品目录为 `<下载目录>/<来源>/<分类>/<题材>/<节目编号>/`，无题材时省略该层。新视频命名为 `<集号>_<剧集编号>.mp4`，集号不补零；视频校验完成后，服务在同目录后台生成 `<节目编号>_metadata.json` 和 `<集号>_<剧集编号>_metadata.json`。西饭和河马的复合编号在路径中做兼容编码，超长编号保留前缀并追加哈希。旧目录可继续复用及读取，已有成品保留原路径及相应的 JSON 文件名。
 
 整剧文件包含剧名、简介、封面 URL、题材、更新状态和分集目录。红果文件另外保存官网已提供的演员资料、热度、榜单、备案号、季分组、官网可播集数、公开时间、评分及评分人数、点赞数、收藏数和公开剧评。分集文件还包含实际视频时长、宽高、编码、帧率、码率、文件大小、音频规格以及可用的分集点赞、评论和弹幕。
 
