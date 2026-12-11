@@ -379,8 +379,9 @@ async function requestCommentPage({ vid, body, signal, transport = axios.post, n
 }
 
 /** 请求单集评论，按顺序返回各页原始 data，保留上游评论及计数字段。 */
-async function fetchEpisodeComments({ seriesId, vid, signal, transport, now, random } = {}) {
-  const pages = [];
+async function fetchEpisodeComments({ seriesId, vid, signal, transport, now, random, resume, checkpoint } = {}) {
+  const pages = [...(resume?.pages || [])];
+  const initialPages = pages.length;
   const validId = value => typeof value === 'string' && /^\d{6,30}$/.test(value);
   if (!validId(seriesId) || !validId(vid)) {
     return { success: false, pages, stop_reason: 'invalid_id' };
@@ -394,7 +395,7 @@ async function fetchEpisodeComments({ seriesId, vid, signal, transport, now, ran
     comment_type: 4,
     sort: 1,
     count: 20,
-    cursor: '',
+    cursor: resume?.cursor ?? '',
     aid: 8662,
     compliance_status: 0,
     business_param: { book_id: seriesId, req_type: 0 },
@@ -402,15 +403,20 @@ async function fetchEpisodeComments({ seriesId, vid, signal, transport, now, ran
   };
 
   try {
-    while (pages.length < EPISODE_COMMENT_MAX_PAGES) {
+    while (pages.length - initialPages < EPISODE_COMMENT_MAX_PAGES) {
       if (pages.length) await pageGap(signal);
       const { data } = await requestCommentPage({ vid, body, signal, transport, now, random });
       pages.push(data);
       const { has_more: hasMore, cursor } = data.common_list_info ?? data;
-      if (hasMore === false) return { success: true, pages, stop_reason: 'source_end' };
+      if (hasMore === false) {
+        const result = { success: true, pages, stop_reason: 'source_end' };
+        checkpoint?.(result);
+        return result;
+      }
       if (isDeepStrictEqual(cursor, body.cursor)) return { success: true, pages, stop_reason: 'cursor_stalled' };
       if (cursor == null) return { success: false, pages, stop_reason: 'no_cursor' };
       body.cursor = cursor;
+      checkpoint?.({ pages, cursor, stop_reason: 'page_limit' });
     }
     return { success: true, pages, stop_reason: 'page_limit' };
   } catch {
@@ -512,26 +518,29 @@ async function fetchDanmaku(options = {}) {
 
   // Offsets refer to playback time. Allow a second of container rounding at the end.
   const timelineEndMs = durationSeconds === undefined ? null : Math.ceil(durationSeconds * 1000) + 1000;
+  const fullCapture = typeof options.checkpoint === 'function';
+  const resume = fullCapture ? options.resume : null;
   const cacheKey = `${seriesId}:${vid}:${timelineEndMs ?? 'unknown'}`;
   const hit = cache.get(cacheKey);
   // `fresh` 供界面上的"重试"使用：失败结果有 15 秒 TTL，不绕过的话用户点了重试
   // 只会再拿到同一条缓存失败，看起来像按钮没反应。
-  if (hit && hit.expires > now() && options.fresh !== true) return present(hit.result, hit.items, limit);
-  if (!signal && options.fresh !== true && pending.has(cacheKey)) {
+  if (!fullCapture && hit && hit.expires > now() && options.fresh !== true) return present(hit.result, hit.items, limit);
+  if (!fullCapture && !signal && options.fresh !== true && pending.has(cacheKey)) {
     const shared = await pending.get(cacheKey);
     return present(shared.result, shared.items, limit);
   }
 
   const task = (async () => {
-    const collected = [];
-    const seen = new Set();
-    let start = 0;
-    let duration = EFFECTIVE_DURATION_MS;
+    const collected = [...(resume?.items || [])];
+    const itemKey = item => item.id ? `id:${item.id}` : `${Number(item.time).toFixed(3)}|${item.text}`;
+    const seen = new Set(collected.map(itemKey));
+    let start = resume?.nextMs || 0;
+    let duration = Math.min(start + EFFECTIVE_DURATION_MS, MAX_DURATION_MS);
     let emptyPages = 0;
     let truncated = false;
     let failure = '';
-    let pages = 0;
-    let received = 0;
+    let pages = resume?.pages || 0;
+    let received = resume?.received || 0;
     let stopReason = 'page_limit';
 
     try {
@@ -574,16 +583,20 @@ async function fetchDanmaku(options = {}) {
           const text = cleanControl(item.text);
           if (!text || text.length > MAX_TEXT_LEN) continue;
           const { timeRaw, ...fields } = item;
-          const key = fields.id ? `id:${fields.id}` : `${seconds.toFixed(3)}|${text}`;
+          const key = itemKey({ id: fields.id, time: seconds, text });
           if (seen.has(key)) continue;
           seen.add(key);
           collected.push({ ...fields, time: seconds, text });
-          if (collected.length >= MAX_ITEMS) break;
+          if (!fullCapture && collected.length >= MAX_ITEMS) break;
         }
 
-        if (collected.length >= MAX_ITEMS) {
+        if (!fullCapture && collected.length >= MAX_ITEMS) {
           truncated = true;
           stopReason = 'item_limit';
+          break;
+        }
+        if (fullCapture && hasMore === false) {
+          stopReason = 'source_end';
           break;
         }
         if (nextMs === null) {
@@ -600,6 +613,9 @@ async function fetchDanmaku(options = {}) {
           break;
         }
         const emptyWithUnknownMore = hasMore !== true && emptyPages >= MAX_EMPTY_PAGES;
+        if (fullCapture && !stalled && !emptyWithUnknownMore) {
+          options.checkpoint({ items: collected, nextMs, pages, received, stop_reason: 'page_limit' });
+        }
         if (stalled || emptyWithUnknownMore || page === MAX_PAGES - 1) {
           truncated = true;
           stopReason = stalled ? 'cursor_stalled' : emptyWithUnknownMore ? 'empty_pages' : 'page_limit';
@@ -621,6 +637,10 @@ async function fetchDanmaku(options = {}) {
 
     // 缓存完整结果与完整列表；limit 只在呈现时裁剪，避免缓存被"半截"结果污染。
     const result = finalize({ seriesId, vid, items: collected, truncated, error: failure, pages, received, stopReason });
+    if (fullCapture) {
+      if (!result.truncated && !failure && ['source_end', 'timeline_end'].includes(stopReason)) options.checkpoint(result);
+      return { result, items: collected };
+    }
     cache.set(cacheKey, {
       expires: now() + (failure ? CACHE_TTL_FAIL : CACHE_TTL_OK),
       items: collected,
@@ -629,6 +649,7 @@ async function fetchDanmaku(options = {}) {
     while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
     return { result, items: collected };
   })();
+  if (fullCapture) return (await task).result;
 
   // Caller-owned cancellation must never attach to or delete a shared desktop request.
   if (!signal) pending.set(cacheKey, task);

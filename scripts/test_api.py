@@ -31,11 +31,13 @@ BATCH_TYPES = {"series": "整剧下载批次", "category": "分类下载批次"}
 SERIES_STATUSES = {"pending": "待处理", "submitted": "已处理", "failed": "核对失败"}
 MENU = """
 1. 检查服务        2. 按 ID 查剧
-3. 提交整剧下载    4. 进度与分集
+3. 批量提交任务    4. 查询任务状态
 5. 重试失败        6. 搜索短剧
-7. 分类浏览下载    8. 管理下载批次
+7. 分类浏览        8. 检查或执行更新
 9. 历史下载批次   10. 按剧目 ID 补录元数据
-0. 退出
+11. 红果榜单      12. 查询整剧元数据
+13. 查询单集资料  14. 查询就绪成品
+15. 读取就绪文件   0. 退出
 """
 
 
@@ -89,6 +91,33 @@ class Api:
                 return result
         finally:
             connection.close()
+
+
+    def download_file(self, route, destination, **query):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        connection = self.connection_type(self.host, self.port, timeout=60)
+        temporary = None
+        try:
+            connection.request("GET", f"{self.prefix}/{route}?{urlencode(query)}", headers=headers)
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    try:
+                        result = json.load(response)
+                    except ValueError:
+                        result = None
+                    error = result.get("error", response.reason) if isinstance(result, dict) else response.reason
+                    raise RuntimeError(f"HTTP {response.status} · {error}")
+                with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".api-download-", delete=False) as output:
+                    temporary = Path(output.name)
+                    shutil.copyfileobj(response, output)
+                length = response.getheader("Content-Length")
+                if length is not None and temporary.stat().st_size != int(length):
+                    raise RuntimeError("文件传输未完成。")
+                os.link(temporary, destination)
+        finally:
+            connection.close()
+            if temporary:
+                temporary.unlink(missing_ok=True)
 
 
 def read_api_token(api, token_file):
@@ -171,7 +200,7 @@ def ask_number(label, default, minimum=1):
 def job_label(job):
     return (
         job.get("title") or job.get("categoryName") or job.get("category")
-        or job.get("seriesId") or job["id"]
+        or job.get("seriesId") or job.get("jobId") or job["id"]
     )
 
 
@@ -189,6 +218,30 @@ def batch_heading(job):
 def format_progress(job, include_title=True):
     counts = job["counts"]
     status = job["status"]
+    if "jobId" in job:
+        lines = [f"{job['jobId']} · {STATUSES.get(status, status)}"] if include_title else []
+        lines.append(f"完成 {counts['completedSeries']}/{counts['totalSeries']} 部 · 有错误 {counts['seriesWithErrors']} 部")
+        for series in job.get("series", []):
+            lines.append(f"{SOURCES.get(series['source'], series['source'])} / {series['seriesId']}")
+            for key, label in (("media", "介质"), ("metadata", "元数据")):
+                if key not in series:
+                    continue
+                progress = series[key]
+                target = progress["targetEpisodes"] if progress["targetEpisodes"] is not None else "待核对"
+                progress_status = STATUSES.get(progress["status"], progress["status"])
+                detail = f"  {label} {progress['completedEpisodes']}/{target} 集 · {progress_status}"
+                if progress.get("seriesMetadataStatus"):
+                    detail += f" · 整剧 JSON {progress['seriesMetadataStatus']}"
+                if progress.get("retryAt"):
+                    retry = datetime.fromtimestamp(progress["retryAt"] / 1000).isoformat(timespec="seconds")
+                    detail += f" · 重试 {retry}"
+                if progress.get("error"):
+                    detail += f" · {progress['error']}"
+                lines.append(detail)
+        if job.get("preview"):
+            preview = job["preview"]
+            lines.append(f"更新核对 {preview['status']} · {preview['checked']}/{preview['seriesTotal']} 部")
+        return "\n".join(lines)
     lines = [
         f"视频已下载 {counts['completed']} · 下载中 {counts['downloading']} · 排队 {counts['queued']} · "
         f"自动重试 {counts['retrying']} · 失败 {counts['failed']} · 暂停 {counts['held']}",
@@ -263,6 +316,8 @@ class Console:
             "1": self.health, "2": self.series, "3": self.submit_series,
             "4": self.progress, "5": self.retry, "6": self.search,
             "7": self.category, "8": self.manage, "9": self.history, "10": self.refresh_metadata,
+            "11": self.rankings, "12": self.series_metadata, "13": self.episode_metadata,
+            "14": self.list_artifacts, "15": self.read_artifact,
         }
         while True:
             print(MENU)
@@ -270,7 +325,7 @@ class Console:
             if choice == "0":
                 return
             if choice not in actions:
-                print("请输入 0 到 10。")
+                print("请输入 0 到 15。")
                 continue
             try:
                 if choice != "10" and not self.api.token:
@@ -294,8 +349,52 @@ class Console:
                 print("请先查询或从列表选择一部短剧。")
         if not series_id:
             return None
+        return self.series_request(series_id)
+
+    @staticmethod
+    def series_request(series_id):
         prefix = series_id.split(":", 1)[0]
         return {"seriesId": series_id, "source": prefix if prefix in ("xifan", "hema") else "hongguo"}
+
+    def series_metadata(self):
+        query = self.ask_series()
+        if query:
+            print(json.dumps(self.api.get("series/metadata", **query), ensure_ascii=False, indent=2))
+
+    def episode_metadata(self):
+        query = self.ask_series()
+        if not query:
+            return
+        episode_id = input("分集 ID · 回车返回 > ").strip()
+        if episode_id:
+            print(json.dumps(self.api.get("episode/metadata", **query, episodeId=episode_id), ensure_ascii=False, indent=2))
+
+    def list_artifacts(self):
+        query = self.ask_series()
+        if query:
+            print(json.dumps(self.api.get("artifacts", **query), ensure_ascii=False, indent=2))
+
+    def read_artifact(self):
+        series = self.ask_series()
+        if not series:
+            return
+        choice = input("1 单集视频 · 2 单集 JSON · 3 整剧 JSON · 回车返回 > ").strip()
+        if not choice:
+            return
+        if choice not in ("1", "2", "3"):
+            raise RuntimeError("请选择 1、2 或 3。")
+        series_id = series["seriesId"]
+        query = {"seriesId": series_id, "type": "media" if choice == "1" else "metadata"}
+        if choice != "3":
+            episode_id = input("分集 ID · 回车返回 > ").strip()
+            if not episode_id:
+                return
+            query["episodeId"] = episode_id
+        ext = ".mp4" if choice == "1" else ".json"
+        name = quote(query.get("episodeId", series_id), safe="") + ext
+        destination = Path(input(f"保存路径 [{name}] > ").strip() or name).expanduser()
+        self.api.download_file("artifacts/file", destination, **query)
+        print(f"已保存到 {destination}")
 
     def refresh_metadata(self):
         body = self.ask_series()
@@ -324,20 +423,41 @@ class Console:
             f"总计 {result['total']} 集 · 目录列出 {result['listed']} 集 · "
             f"可下载 {result['downloadable']} 集 · 锁定 {result['locked']} 集"
         )
+        for episode in result.get("episodes", []):
+            print(f"第 {episode['index']} 集 · {episode['title']}" + (" · 锁定" if episode["locked"] else ""))
 
     def submit(self, route, body):
         signature = (route, json.dumps(body, sort_keys=True))
         key = self.keys.setdefault(signature, uuid4().hex)
         result = self.api.post(route, body, key=key)
-        self.remember_job(result["id"])
+        job_id = result.get("jobId") or result["id"]
+        self.remember_job(job_id)
         print("沿用已有任务" if result.get("reused") else "任务已提交")
-        print(f"任务 ID {result['id']}")
+        print(f"任务 ID {job_id}")
+
+    def ask_outputs(self):
+        choice = input("1 介质 · 2 元数据 · 3 两者 · 回车返回 > ").strip()
+        if not choice:
+            return None
+        outputs = {"1": ["media"], "2": ["metadata"], "3": ["media", "metadata"]}
+        if choice not in outputs:
+            raise RuntimeError("请选择 1、2 或 3。")
+        return outputs[choice]
 
     def submit_series(self):
-        body = self.ask_series()
-        if body is not None and confirm("下载当前所有可下载分集"):
-            self.submit("download-jobs", body)
-            self.selected_series_id = body["seriesId"]
+        raw = input("剧目 ID（逗号或空格分隔） · s 用已选短剧 · 回车返回 > ").strip()
+        if raw.lower() == "s":
+            raw = self.selected_series_id or ""
+        ids = list(dict.fromkeys(raw.replace(",", " ").replace("，", " ").split()))
+        if not ids:
+            return
+        sources = {self.series_request(series_id)["source"] for series_id in ids}
+        if len(sources) != 1:
+            raise RuntimeError("同一批次请选择同一来源的剧目。")
+        outputs = self.ask_outputs()
+        if outputs:
+            self.submit("download-jobs", {"source": sources.pop(), "seriesIds": ids, "outputs": outputs})
+            self.selected_series_id = ids[0]
 
     def ask_job(self):
         default = f" [{self.last_job}]" if self.last_job else ""
@@ -366,6 +486,9 @@ class Console:
             else:
                 print(f"历史下载批次 · 第 {len(cursors)} 页")
             for number, job in enumerate(jobs, 1):
+                if "jobId" in job:
+                    print(f"{number}. {format_progress(job)}")
+                    continue
                 source = SOURCES.get(job["source"], job["source"])
                 counts = job["counts"]
                 print(f"{number}. {batch_heading(job)}")
@@ -390,17 +513,23 @@ class Console:
                 print("请选择当前页的批次序号或翻页。")
 
     def progress(self, job_id=None):
-        job = None
-        if job_id is None:
-            job_id = self.ask_job()
-        else:
-            job = self.job(job_id)
+        from_history = job_id is not None
+        job_id = job_id or self.ask_job()
+        job = self.job(job_id)
+        if "jobId" in job:
+            print(format_progress(job))
+            if job["status"] == "running" and input("w 观察 · 回车返回 > ").strip().lower() == "w":
+                self.watch(job_id)
+            return
+        if from_history:
             source = SOURCES.get(job["source"], job["source"])
             items = job["items"]
             print(f"批次详情 · {batch_heading(job)}")
             print(f"来源 {source} / {job_label(job)} · 批次 ID {job_id}")
             print(f"短剧已处理 {items['submitted']} 部 · 待处理 {items['pending']} 部 · 核对失败 {items['failed']} 部")
             print(format_progress(job, include_title=False))
+        else:
+            job = None
         default = "回车返回" if job else "回车查看摘要"
         choice = input(f"{default} · s 短剧清单 · f 失败分集 · a 全部分集 · w 观察 · r 重试 > ").strip().lower()
         if choice == "w":
@@ -511,7 +640,8 @@ class Console:
         print(f"第 {result['page']} 页" if category else f"找到 {len(rows)} 部短剧")
         for number, row in enumerate(rows, 1):
             total = f" · {row['total']} 集" if row.get("total") is not None else ""
-            print(f"{number}. {row['title']}{total} · {row['seriesId']}")
+            rank = f" · 第 {row['rank']} 名" if row.get("rank") is not None else ""
+            print(f"{number}. {row['title']}{total}{rank} · {row['seriesId']}")
         if not rows:
             print("没有找到短剧。")
         if result.get("error"):
@@ -524,7 +654,7 @@ class Console:
             if 1 <= number <= len(rows):
                 row = rows[number - 1]
                 self.selected_series_id = row["seriesId"]
-                print(f"已选 {row['title']}，进入 2 查剧或 3 下载后输入 s 使用。")
+                print(f"已选 {row['title']}，在接受剧目 ID 的菜单中输入 s 使用。")
                 return ""
         if category and choice == "n" and result.get("nextPage"):
             return choice
@@ -544,7 +674,14 @@ class Console:
 
     def category(self):
         source = self.ask_source()
-        categories = self.api.get("categories", source=source)["categories"]
+        if source == "hongguo":
+            categories = [
+                {"slug": "real-drama", "label": "真人剧"},
+                {"slug": "comic-drama", "label": "漫剧"},
+                {"slug": "ai-drama", "label": "AI 剧"},
+            ] + [{**row, "group": "rank"} for row in self.api.get("rankings")["rankings"]]
+        else:
+            categories = self.api.get("categories", source=source)["categories"]
         if not categories:
             print("没有可用分类。")
             return
@@ -558,14 +695,20 @@ class Console:
             raise RuntimeError("分类序号无效。")
         category = categories[int(choice) - 1]
         query = {"source": source, "category": category["slug"], "page": ask_number("起始页", 1)}
-        result = self.api.get("category-page", **query)
+        def browse():
+            if category.get("group") == "rank":
+                return self.api.get("category-page", **query)
+            if source == "hongguo":
+                return self.api.get("categories", **query)
+            return self.api.get("categories", source=source, genre=query["category"], page=query["page"])
+        result = browse()
         genres = result.get("genres") or []
         if source == "hongguo" and category.get("group") != "rank" and genres:
             print("可选题材  " + " · ".join(f"{genre['label']} [{genre['slug']}]" for genre in genres))
             genre = input("题材编号 · 回车看全部 > ").strip()
             if genre:
                 query["genre"] = genre
-                result = self.api.get("category-page", **query)
+                result = browse()
         while True:
             action = self.browse_results(result, category=True)
             if action == "d":
@@ -579,7 +722,19 @@ class Console:
             if action != "n":
                 return
             query["page"] = result["nextPage"]
-            result = self.api.get("category-page", **query)
+            result = browse()
+
+    def rankings(self):
+        listings = self.api.get("rankings")["rankings"]
+        for number, ranking in enumerate(listings, 1):
+            print(f"{number}. {ranking['label']}")
+        choice = input("榜单序号 · 回车返回 > ").strip()
+        if not choice:
+            return
+        if not choice.isascii() or not choice.isdecimal() or len(choice) > 2 or not 1 <= int(choice) <= len(listings):
+            raise RuntimeError("榜单序号无效。")
+        result = self.api.get("rankings", ranking=listings[int(choice) - 1]["slug"])
+        self.browse_results(result)
 
     def category_limits(self):
         pages = ask_number("最多扫描页数，0 不限", 1, minimum=0)
@@ -594,6 +749,9 @@ class Console:
         route = f"download-jobs/{quote(job_id, safe='')}"
         job = self.job(job_id)
         print(format_progress(job))
+        if "jobId" in job:
+            self.manage_outputs(route, job)
+            return
         choice = input("1 暂停 · 2 恢复 · 3 取消 · 4 继续扫分类 · 5 核对更新 · 6 确认补全 > ").strip()
         controls = {"1": "pause", "2": "resume", "3": "cancel", "5": "check-update"}
         if choice in controls:
@@ -621,6 +779,40 @@ class Console:
                 print("已提交补全。")
         elif choice:
             print("请输入 1 到 6，或回车返回。")
+
+
+    def manage_outputs(self, route, job):
+        choice = input("1 检查更新 · 2 执行已核对的更新 · 回车返回 > ").strip()
+        if choice == "1":
+            outputs = self.ask_outputs()
+            if not outputs:
+                return
+            body = {"outputs": outputs}
+            if "metadata" in outputs:
+                body["refreshSeriesMetadata"] = confirm("刷新现有整剧 JSON")
+                body["refreshEpisodeMetadata"] = confirm("刷新现有分集 JSON")
+            result = self.api.post(f"{route}/check-update", body)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif choice == "2":
+            preview = job.get("preview") or {}
+            if preview.get("status") != "ready":
+                print("请先完成更新检查。")
+                return
+            print(json.dumps(preview, ensure_ascii=False, indent=2))
+            if confirm("按这份清单执行更新"):
+                body = {"previewId": preview["id"]}
+                planned = (preview.get("options") or {}).get("outputs") or []
+                if len(planned) > 1:
+                    print("可限定本次更新的类型。直接回车使用核对时的范围。")
+                    outputs = self.ask_outputs()
+                    if outputs:
+                        body["outputs"] = outputs
+                result = self.api.post(f"{route}/apply-update", body)
+                if result.get("jobId"):
+                    self.remember_job(result["jobId"])
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif choice:
+            raise RuntimeError("请选择 1 或 2。")
 
 
 def main():

@@ -1,14 +1,18 @@
 import json
+import sqlite3
 import sys
+import tempfile
 import unittest
 from argparse import Namespace
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from socket import create_connection, socket, socketpair
 from threading import Event, Thread
 from unittest.mock import patch
 
+from local_artifacts import LocalArtifacts
 from python_service import Worker, create_server, wait_for_lookup
 from scripts import test_api
 
@@ -107,6 +111,9 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(request("GET", "/internal")[0], 404)
                 self.assertEqual(request("GET", "http://example.invalid/v1/categories")[0], 400)
                 for route in ("/v1/health", "/v1/search?q=test&limit=100", "/v1/series?seriesId=1234567890123456789",
+                              "/v1/series/metadata?seriesId=1234567890123456789",
+                              "/v1/episode/metadata?seriesId=1234567890123456789&episodeId=1234567890123456790",
+                              "/v1/rankings?ranking=hot-real-drama",
                               "/v1/categories?source=xifan", "/v1/category-page?category=hot-real-drama",
                               "/v1/download-jobs?limit=10&before=18", f"/v1/download-jobs/{JOB}/series?offset=10&limit=5"):
                     status, _, body = request("GET", route)
@@ -121,7 +128,11 @@ class ServiceTest(unittest.TestCase):
                     self.assertEqual(headers["Location"], f"/v1/download-jobs/{JOB}")
                     self.assertEqual(json.loads(body)["body"], payload)
                     self.assertEqual(json.loads(body)["key"], "test-key")
-                self.assertEqual(request("POST", "/v1/download-jobs", body="x" * 4097)[0], 413)
+                self.assertEqual(request("POST", "/v1/category-download-jobs", body="x" * 4097)[0], 413)
+                ids = [str(7609630308928867352 + number) for number in range(300)]
+                payload = json.dumps({"source": "hongguo", "seriesIds": ids, "outputs": ["media"]})
+                self.assertEqual(request("POST", "/v1/download-jobs", body=payload)[0], 202)
+                self.assertEqual(request("POST", "/v1/download-jobs", body="x" * (256 * 1024 + 1))[0], 413)
                 self.assertEqual(request("POST", f"/v1/download-jobs/{JOB}/series", body="{}")[0], 404)
                 status, headers, body = request("GET", FILE)
                 self.assertEqual(status, 200)
@@ -139,6 +150,51 @@ class ServiceTest(unittest.TestCase):
                     self.assertIn("error", json.load(response))
             finally:
                 connection.close()
+
+    def test_ready_artifacts_use_sqlite_and_stream_without_the_worker(self):
+        sid, episode_id = "7609630308928867352", "7609630308928867353"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "state.sqlite"
+            media = root / sid / f"1_{episode_id}.mp4"
+            media.parent.mkdir()
+            media.write_bytes(VIDEO)
+            info = media.stat()
+            identity = json.dumps({"device": str(info.st_dev), "inode": str(info.st_ino), "mtimeNs": str(info.st_mtime_ns)})
+            with sqlite3.connect(database) as db:
+                db.execute("""CREATE TABLE artifacts (
+                    source TEXT, series_id TEXT, episode_id TEXT, kind TEXT, episode_index INTEGER,
+                    relative_path TEXT, size INTEGER, identity TEXT, status TEXT
+                )""")
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, episode_id, "media", 1, str(media.relative_to(root)), len(VIDEO), identity, "ready"))
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, episode_id, "metadata", 1, "pending.json", 0, "{}", "deleting"))
+                db.commit()
+                artifacts = LocalArtifacts(database, root)
+                with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
+                    api = test_api.Api(f"http://127.0.0.1:{port}")
+                    api.token = "front-test"
+                    console = test_api.Console(api, Namespace(token_file=None))
+                    downloaded = root / "saved.mp4"
+                    with patch("builtins.input", side_effect=["14", sid, "15", sid, "1", episode_id, str(downloaded), "0"]), \
+                            patch("builtins.print") as printed:
+                        console.run()
+                    result = json.loads(next(call.args[0] for call in printed.call_args_list if call.args[0].startswith("{")))
+                    self.assertEqual(result["episodes"], [
+                        {"index": 1, "episodeId": episode_id, "mediaReady": True, "metadataReady": False},
+                    ])
+                    self.assertEqual(downloaded.read_bytes(), VIDEO)
+                    query = {"seriesId": sid, "episodeId": episode_id, "type": "media"}
+                    with self.assertRaises(FileExistsError):
+                        api.download_file("artifacts/file", downloaded, **query)
+                    media.unlink()
+                    media.symlink_to(downloaded)
+                    with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                        api.download_file("artifacts/file", root / "bad-copy.mp4", **query)
+                    db.execute("UPDATE artifacts SET status='deleted' WHERE kind='media'")
+                    db.commit()
+                    self.assertEqual(api.get("artifacts", source="hongguo", seriesId=sid)["episodes"], [])
 
 
 class MetadataConsoleTest(unittest.TestCase):

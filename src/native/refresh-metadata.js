@@ -12,6 +12,7 @@ const { safeErrorText } = require('./error-text');
 const { createRequestScheduler, installRequestScheduler, requestSettings, managedRequestOperation, RATE_LIMITED }
   = require('./hongguo-request-scheduler');
 const { requestTime } = require('./request-signal');
+const { currentArtifact } = require('./artifact-files');
 
 const repo = path.resolve(__dirname, '../..');
 const availableSources = new Set(['hongguo', 'xifan', 'hema']);
@@ -66,7 +67,7 @@ function updatedSeries(previous, detail, total) {
     episodes: [...detail.episodes, ...previousOnly].sort((a, b) => a.vid_index - b.vid_index) };
 }
 
-async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats, saveMetadata }) {
+async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats, saveMetadata, preservesArtifact }) {
   process.env.HG_DOWNLOAD_SERVICE_DATA = dataDir;
   const proxy = createProxyConfig();
   const network = proxy.normalizeSettings({ proxy_enabled: true, proxy_mode: 'system', ...settings });
@@ -135,6 +136,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
           () => exportDownloadMetadata({ savePath: task.savePath, episode, series: current, refresh: true,
             quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
             probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
+            preserveMetadata: episodeId => preservesArtifact?.(source, seriesId, episodeId),
           }));
         saveMetadata(task.id, result?.complete ? 'completed' : 'pending');
         const directory = path.dirname(task.savePath);
@@ -208,6 +210,7 @@ async function main() {
       episodeErrors: 0, catalogErrors: 0, seriesErrors: 0 };
     await refreshLibrary({ files: files.map(file => ({ ...file, root })), series: state.series, settings, dataDir,
       outputDir, signal: controller.signal, stats,
+      preservesArtifact: (source, id, episodeId) => currentArtifact(root, downloadState.getArtifact(source, id, episodeId, 'metadata')),
       saveMetadata(id, status) {
         downloadState.tasks.update([{ ...records.get(id), metadata: { status } }]);
       },

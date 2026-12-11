@@ -9,7 +9,10 @@ const { normalizeDownloadQuality } = require('./download-quality');
 const { selectionSource } = require('./selection-model.mjs');
 const { withAbort } = require('./request-signal');
 
+const HONGGUO_CATEGORIES = new Set(['real-drama', 'comic-drama', 'ai-drama']);
 const MAX_CATALOG_PAGE = Math.floor(Number.MAX_SAFE_INTEGER / 30);
+const MAX_DOWNLOAD_BODY = 256 * 1024;
+const MAX_BATCH_SERIES = 500;
 
 function downloadServiceOptions(env, appData) {
   const token = env.HG_DOWNLOAD_SERVICE_TOKEN;
@@ -34,17 +37,18 @@ function json(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
-async function readJson(req) {
+async function readJson(req, optional = false, limit = 4096) {
   const chunks = [];
   let bytes = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > 4096) {
+    if (bytes > limit) {
       req.resume();
       throw new RequestError(413, '请求体过大');
     }
     chunks.push(chunk);
   }
+  if (!bytes && optional) return {};
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw new RequestError(400, '请求体必须是有效的 JSON'); }
 }
@@ -59,6 +63,22 @@ function seriesRequest(source, seriesId) {
   if (selectionSource(seriesId) !== source || (source === 'hongguo' && seriesId.length < 6))
     throw new RequestError(400, '请提交与来源匹配的整剧 ID 字符串');
   return { source, seriesId };
+}
+
+function outputTypes(values) {
+  if (!Array.isArray(values) || !values.length || values.some(value => !['media', 'metadata'].includes(value)))
+    throw new RequestError(400, 'outputs 须指定 media 或 metadata');
+  return ['media', 'metadata'].filter(value => values.includes(value));
+}
+
+function batchRequest(body) {
+  if (body?.seriesIds === undefined && body?.outputs === undefined) return seriesRequest(body?.source, body?.seriesId);
+  if (body.seriesId !== undefined || !Array.isArray(body.seriesIds) || !body.seriesIds.length)
+    throw new RequestError(400, '请提交非空 seriesIds 数组');
+  if (body.seriesIds.length > MAX_BATCH_SERIES) throw new RequestError(400, '每批最多提交 500 个剧目 ID');
+  const source = sourceOf(body.source);
+  const seriesIds = [...new Set(body.seriesIds.map(id => seriesRequest(source, id).seriesId))];
+  return { source, seriesIds, outputs: outputTypes(body.outputs) };
 }
 
 function submissionOptions(body, key) {
@@ -98,6 +118,29 @@ function categoryRequest(source, category, genre = '') {
   return { source, category, genre };
 }
 
+function publicCategoryRequest(params) {
+  const source = sourceOf(params.get('source') ?? undefined);
+  const category = params.get('category');
+  const genre = params.get('genre') ?? '';
+  if (source === 'hongguo') {
+    if (!HONGGUO_CATEGORIES.has(category)) throw new RequestError(400, '红果分类须为 real-drama、comic-drama 或 ai-drama');
+    return categoryRequest(source, category, genre);
+  }
+  if (category !== null) throw new RequestError(400, 'category 仅用于红果');
+  return genre ? categoryRequest(source, genre) : { source };
+}
+
+function episodeRequest(params) {
+  const series = seriesRequest(params.get('source') ?? undefined, params.get('seriesId'));
+  const episodeId = params.get('episodeId');
+  const tail = episodeId?.slice(series.seriesId.length + 1);
+  const valid = series.source === 'hongguo' ? /^\d{6,30}$/.test(episodeId)
+    : episodeId?.startsWith(series.seriesId + ':') &&
+      (series.source === 'hema' ? /^\d{1,30}$/.test(tail) : /^[a-zA-Z0-9_-]{1,200}$/.test(tail));
+  if (!valid) throw new RequestError(400, '请提供与剧目匹配的分集 ID');
+  return { ...series, episodeId };
+}
+
 function searchOptions(params) {
   const source = sourceOf(params.get('source') ?? undefined);
   if (['page', 'cursor', 'channel'].some(name => params.has(name)))
@@ -134,14 +177,14 @@ async function sendFile(res, root, task) {
 
 async function startDownloadService({ token, port, root, interactiveTimeout = 35000 }, backend) {
   const expected = Buffer.from('Bearer ' + token);
-  async function lookup(res, operation) {
+  async function lookup(res, operation, unwrap = false) {
     const controller = new AbortController();
     const disconnect = () => controller.abort();
     const timer = setTimeout(() => controller.abort(new DOMException('Upstream lookup timed out', 'TimeoutError')), interactiveTimeout);
     res.once('close', disconnect);
     try {
       const result = await withAbort(operation(controller.signal), controller.signal);
-      if (!res.destroyed) return json(res, result.success ? 200 : result.invalid ? 400 : 502, result);
+      if (!res.destroyed) return json(res, result.success ? 200 : result.invalid ? 400 : result.notFound ? 404 : 502, result.success && unwrap ? result.document : result);
     } catch (error) {
       if (res.destroyed) return;
       if (controller.signal.reason?.name !== 'TimeoutError') throw error;
@@ -158,6 +201,17 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
     }
     try {
       const url = new URL(req.url, 'http://localhost');
+      if (req.method === 'POST' && url.pathname === '/internal/artifacts/delete') {
+        const body = await readJson(req);
+        const request = seriesRequest(body?.source ?? selectionSource(body?.seriesId), body?.seriesId);
+        const episodeId = body?.episodeId ?? '';
+        if (typeof episodeId !== 'string') throw new RequestError(400, '分集 ID 无效');
+        if (episodeId) episodeRequest(new URLSearchParams({ ...request, episodeId }));
+        if (!['media', 'metadata'].includes(body?.type) || (body.type === 'media' && !episodeId))
+          throw new RequestError(400, '成品类型或分集 ID 无效');
+        const result = backend.deleteArtifact({ ...request, episodeId, kind: body.type });
+        return json(res, result.success ? 200 : result.notFound ? 404 : 409, result);
+      }
       if (req.method === 'GET' && url.pathname === '/v1/health') {
         const health = backend.health();
         return json(res, health.success ? 200 : 503, health);
@@ -172,9 +226,26 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
         const request = seriesRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('seriesId'));
         return await lookup(res, signal => backend.getSeries(request, signal));
       }
+      if (req.method === 'GET' && url.pathname === '/v1/series/metadata') {
+        const request = seriesRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('seriesId'));
+        return await lookup(res, signal => backend.getSeriesMetadata(request, signal), true);
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/episode/metadata') {
+        const request = episodeRequest(url.searchParams);
+        return await lookup(res, signal => backend.getEpisodeMetadata(request, signal));
+      }
       if (req.method === 'GET' && url.pathname === '/v1/categories') {
-        const source = sourceOf(url.searchParams.get('source') ?? undefined);
-        return await lookup(res, signal => backend.listCategories(source, signal));
+        const request = publicCategoryRequest(url.searchParams);
+        if (!request.category) return await lookup(res, signal => backend.listCategories(request.source, signal));
+        const page = queryInteger(url.searchParams, 'page', 1, { max: MAX_CATALOG_PAGE });
+        return await lookup(res, signal => backend.getCategoryPage(request, page, signal));
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/rankings') {
+        const ranking = url.searchParams.get('ranking');
+        const source = url.searchParams.get('source');
+        if ((source && source !== 'hongguo') || url.searchParams.has('limit') || url.searchParams.has('page'))
+          throw new RequestError(400, '榜单固定为红果，返回前 100 部');
+        return await lookup(res, signal => backend.getRankings(ranking, signal));
       }
       if (req.method === 'GET' && url.pathname === '/v1/category-page') {
         const category = categoryRequest(url.searchParams.get('source') ?? undefined, url.searchParams.get('category'), url.searchParams.get('genre') ?? '');
@@ -187,14 +258,14 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
         return json(res, 200, backend.listJobs({ before, limit }));
       }
       if (req.method === 'POST' && ['/v1/download-jobs', '/v1/category-download-jobs'].includes(url.pathname)) {
-        const body = await readJson(req);
+        const body = await readJson(req, false, url.pathname === '/v1/download-jobs' ? MAX_DOWNLOAD_BODY : 4096);
         const options = submissionOptions(body, req.headers['idempotency-key']);
-        const result = url.pathname === '/v1/download-jobs' ? backend.submit({ ...seriesRequest(body?.source, body?.seriesId), ...options })
+        const result = url.pathname === '/v1/download-jobs' ? backend.submit({ ...batchRequest(body), ...options })
           : backend.submitCategory({ ...categoryRequest(body?.source, body?.category, body?.genre), ...categoryLimits(body), ...options,
             startPage: body?.startPage === undefined ? 1 : readInteger(body.startPage, 'startPage', { max: MAX_CATALOG_PAGE }) });
         if (result.invalid) throw new RequestError(400, result.error);
         if (result.conflict) throw new RequestError(409, '该 Idempotency-Key 已用于其他下载请求');
-        return json(res, result.reused ? 200 : 202, result, { Location: '/v1/download-jobs/' + result.id });
+        return json(res, result.reused ? 200 : 202, result, { Location: '/v1/download-jobs/' + (result.jobId || result.id) });
       }
       const route = /^\/v1\/download-jobs\/([a-f0-9-]{36}|[a-f0-9]{64})(?:\/(retry|continue|pause|resume|cancel|check-update|apply-update|series|files\/([a-z0-9_-]{1,80})))?$/.exec(url.pathname);
       if (route) {
@@ -212,18 +283,29 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
         }
         if (req.method === 'POST' && action && action !== 'series' && !fileId) {
           let result;
+          if (['pause', 'resume', 'cancel', 'retry', 'continue'].includes(action) && backend.modernJob?.(id))
+            throw new RequestError(404, '批次接口不存在');
           if (action === 'retry') result = await backend.retry(id);
           else if (action === 'continue') {
             const body = await readJson(req);
             result = backend.continueCategory(id, { ...categoryLimits(body), round: readInteger(body?.round, 'round', { min: 2 }) });
-          } else if (action === 'check-update') result = backend.checkUpdate(id);
-          else if (action === 'apply-update') {
-            const { previewId } = await readJson(req) || {};
+          } else if (action === 'check-update') {
+            const body = await readJson(req, true);
+            if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, '检查条件无效');
+            const options = {};
+            if (body.outputs !== undefined) options.outputs = outputTypes(body.outputs);
+            for (const field of ['refreshSeriesMetadata', 'refreshEpisodeMetadata']) {
+              if (body[field] !== undefined && typeof body[field] !== 'boolean') throw new RequestError(400, '刷新选项须为布尔值');
+              if (body[field] !== undefined) options[field] = body[field];
+            }
+            result = backend.checkUpdate(id, options);
+          } else if (action === 'apply-update') {
+            const { previewId, outputs } = await readJson(req) || {};
             if (typeof previewId !== 'string' || !/^[a-f0-9-]{36}$/.test(previewId)) throw new RequestError(400, '核对 ID 无效');
-            result = backend.applyUpdate(id, previewId);
+            result = backend.applyUpdate(id, previewId, outputs === undefined ? undefined : outputTypes(outputs));
           } else result = backend.control(id, action);
           if (!result.success) throw new RequestError(409, result.error);
-          return json(res, result.reused ? 200 : 202, result, { Location: '/v1/download-jobs/' + id });
+          return json(res, result.reused ? 200 : 202, result, { Location: '/v1/download-jobs/' + (result.jobId || id) });
         }
         if (req.method === 'GET' && fileId) return await sendFile(res, root, backend.getFile(id, fileId));
       }

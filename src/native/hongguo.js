@@ -1583,6 +1583,7 @@ module.exports = {
   fetchEpisodeList,
   fetchAppEpisodeDetails,
   fetchEpisodeListFromWeb,
+  parseEpisodeListHtml,
   resolvePublicPlayerEpisodeId,
   fetchPublicFallbackPlayUrl,
   fetchPlayUrlSingle,

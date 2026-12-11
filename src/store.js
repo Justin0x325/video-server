@@ -395,8 +395,8 @@ function saveTasks(tasks) {
   flush();
 }
 
-function saveTaskChanges(changed, removed) {
-  return persistDownloadRecords(() => downloadState.tasks.update(changed, removed));
+function saveTaskChanges(changed, removed, artifacts) {
+  return persistDownloadRecords(() => downloadState.tasks.update(changed, removed, artifacts));
 }
 
 // ===== 短剧档案（让播放页在没有下载任务时也能列出完整分集）=====

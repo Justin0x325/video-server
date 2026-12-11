@@ -12,14 +12,17 @@ from socket import MSG_PEEK
 from time import monotonic
 from urllib.parse import urlsplit
 
+from local_artifacts import ArtifactError, LocalArtifacts
 
-READ_ROUTES = {"/v1/health", "/v1/search", "/v1/series", "/v1/categories", "/v1/category-page", "/v1/download-jobs"}
+
+READ_ROUTES = {"/v1/health", "/v1/search", "/v1/series", "/v1/series/metadata", "/v1/episode/metadata", "/v1/rankings", "/v1/categories", "/v1/category-page", "/v1/download-jobs"}
 SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/category-download-jobs"}
-LOOKUP_ROUTES = {"/v1/search", "/v1/series", "/v1/categories", "/v1/category-page"}
+LOOKUP_ROUTES = {"/v1/search", "/v1/series", "/v1/series/metadata", "/v1/episode/metadata", "/v1/rankings", "/v1/categories", "/v1/category-page"}
 JOB_ACTIONS = {"retry", "continue", "pause", "resume", "cancel", "check-update", "apply-update"}
 JOB_ROUTE = re.compile(r"/v1/download-jobs/(?:[a-f0-9-]{36}|[a-f0-9]{64})(?:/([a-z-]+|files/[a-z0-9_-]{1,80}))?")
 RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "Cache-Control", "Location")
 MAX_BODY = 4096
+MAX_DOWNLOAD_BODY = 256 * 1024
 WORKER_TIMEOUT = 45
 
 
@@ -77,10 +80,35 @@ class ServiceError(Exception):
         self.status = status
 
 
-def create_server(bind, token, worker):
+def create_server(bind, token, worker, artifacts=None):
     expected = f"Bearer {token}".encode("ascii")
 
     class Handler(BaseHTTPRequestHandler):
+        def respond_artifact(self, url):
+            if artifacts is None:
+                raise ServiceError(503, "成品台账暂不可用")
+            if url.path == "/v1/artifacts":
+                body = json.dumps(artifacts.list(url.query), ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            with artifacts.file(url.query) as (stream, size, content_type):
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers()
+                try:
+                    while chunk := stream.read(64 * 1024):
+                        self.wfile.write(chunk)
+                except OSError:
+                    self.close_connection = True
+
+
         def setup(self):
             self.request.settimeout(45)
             super().setup()
@@ -99,7 +127,7 @@ def create_server(bind, token, worker):
             self.end_headers()
             self.wfile.write(body)
 
-        def read_body(self):
+        def read_body(self, limit):
             lengths = self.headers.get_all("Content-Length", [])
             if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
                 raise ServiceError(400, "请求体长度无效")
@@ -107,7 +135,7 @@ def create_server(bind, token, worker):
             if not re.fullmatch(r"[0-9]+", length):
                 raise ServiceError(400, "请求体长度无效")
             length = length.lstrip("0") or "0"
-            if len(length) > 4 or int(length) > MAX_BODY:
+            if len(length) > len(str(limit)) or int(length) > limit:
                 raise ServiceError(413, "请求体过大")
             body = self.rfile.read(int(length))
             if len(body) != int(length):
@@ -123,6 +151,8 @@ def create_server(bind, token, worker):
                 url = urlsplit(self.path)
                 if url.scheme or url.netloc or url.fragment or not url.path.startswith("/"):
                     raise ServiceError(400, "请求路径无效")
+                if self.command == "GET" and url.path in {"/v1/artifacts", "/v1/artifacts/file"}:
+                    return self.respond_artifact(url)
                 match = JOB_ROUTE.fullmatch(url.path)
                 action = match[1] if match else None
                 video = action is not None and action.startswith("files/")
@@ -135,7 +165,8 @@ def create_server(bind, token, worker):
                 if video:
                     request = open_completed_video(worker, url.path)
                 else:
-                    body = self.read_body() if self.command == "POST" else None
+                    limit = MAX_DOWNLOAD_BODY if url.path == "/v1/download-jobs" else MAX_BODY
+                    body = self.read_body(limit) if self.command == "POST" else None
                     headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key") if name in self.headers}
                     client_socket = self.connection if self.command == "GET" and url.path in LOOKUP_ROUTES else None
                     request = worker.request(self.command, self.path, body, headers, client_socket)
@@ -153,7 +184,7 @@ def create_server(bind, token, worker):
                         self.wfile.write(chunk)
             except ClientDisconnected:
                 self.close_connection = True
-            except ServiceError as error:
+            except (ServiceError, ArtifactError) as error:
                 self.send_json(error.status, str(error))
             except (ValueError, UnicodeError):
                 if not started:
@@ -175,7 +206,11 @@ def main():
         raise SystemExit("请配置有效的服务密钥")
     worker = Worker(int(os.environ.get("HG_DOWNLOAD_SERVICE_PORT", "8787")), worker_token)
     bind = (os.environ.get("HG_PYTHON_SERVICE_HOST", "127.0.0.1"), int(os.environ.get("HG_PYTHON_SERVICE_PORT", "8080")))
-    with create_server(bind, token, worker) as server:
+    data_dir = os.environ.get("HG_DOWNLOAD_SERVICE_DATA")
+    output = os.environ.get("HG_DOWNLOAD_SERVICE_OUTPUT")
+    artifacts = LocalArtifacts(os.path.join(data_dir, "download-state.sqlite"),
+                               output or os.path.join(data_dir, "downloads")) if data_dir else None
+    with create_server(bind, token, worker, artifacts) as server:
         print(f"红果 Python 服务已启动，监听 {server.server_address}", flush=True)
         try:
             server.serve_forever()

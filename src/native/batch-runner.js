@@ -45,7 +45,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
     if (closed || !canWork()) return false;
     const slots = capacity();
     const jobs = state.listBatches().filter(batch => !batch.paused && !batch.cancelledAt && batch.phase !== 'settled'
-      && !(batch.retryAt > now()) && (batch.phase !== 'submit' || slots > 0));
+      && !(batch.retryAt > now()) && (batch.phase !== 'submit' || slots > 0 || (batch.origin?.type === 'outputs' && !batch.origin.outputs.includes('media'))));
     if (!jobs.length) return false;
     const last = jobs.findIndex(batch => batch.id === lastBatchId);
     const job = jobs[(last + 1) % jobs.length];
@@ -134,10 +134,10 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
         skipped = entry.confirmed.episodes.filter(([vid, index]) => current.get(vid) !== index);
         available = available.filter(episode => confirmed.get(String(episode.vid)) === Number(episode.vid_index));
       }
-      const limit = capacity();
+      const limit = available.length ? capacity() : 1;
       if (limit < 1 || !stillCurrent()) return false;
       const episodes = available.slice(entry.offset, entry.offset + limit);
-      const { taskIds, count, admissions } = episodes.length ? await admit(job, entry, episodes, stillCurrent) : { taskIds: [], count: 0 };
+      const { taskIds, count, admissions, artifacts } = episodes.length ? await admit(job, entry, episodes, stillCurrent) : { taskIds: [], count: 0 };
       const current = state.getBatch(job.id);
       if (!current || current.run !== job.run) return false;
       const offset = entry.offset + episodes.length;
@@ -145,16 +145,17 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
       // Tasks are written first. Replaying an interrupted checkpoint only attaches their stable task IDs.
       state.commitItem(job.id, { ...entry, offset, detail: done ? null : entry.detail,
         status: done ? 'submitted' : 'pending' }, taskIds, count, admissions,
-        done ? available.map(episode => Number(episode.vid_index)) : undefined, done ? skipped : undefined);
+        done ? available.map(episode => Number(episode.vid_index)) : undefined, done ? skipped : undefined, artifacts);
       onAdmitted?.(job, taskIds);
     } catch (error) {
       if (!ownsCheckpoint()) return false;
       if (error?.code === RATE_LIMITED) return deferBatch(job, error);
-      if (error?.code === 'BATCH_STORAGE_ERROR' || error?.code === 'ENOSPC') {
+      const storageFailure = error?.code === 'BATCH_STORAGE_ERROR' || error?.code === 'ENOSPC';
+      if (storageFailure && job.origin?.type !== 'outputs') {
         state.saveBatch({ ...job, paused: true, error: safeErrorText(error?.message || error) });
       } else if (!canWork()) {
         return false;
-      } else if ((!entry.detail || job.retrySeries === entry.item.seriesId) && isTemporary(error)
+      } else if ((storageFailure || (!entry.detail || job.retrySeries === entry.item.seriesId) && isTemporary(error))
         && (job.retrySeries !== entry.item.seriesId || job.seriesAttempts < 3)) {
         const attempts = job.retrySeries === entry.item.seriesId ? job.seriesAttempts + 1 : 1;
         state.saveBatch({ ...job, retrySeries: entry.item.seriesId, seriesAttempts: attempts,

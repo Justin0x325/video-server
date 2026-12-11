@@ -203,10 +203,8 @@ async function writeSidecar(file, snapshot, data, check) {
   }
 }
 
-async function exportSeries(file, options) {
-  const { series, seriesId, source, check, fetchers, fetchSeries, refresh, catalogRefreshed } = options;
-  const snapshot = await readSeriesSidecar(file, seriesId, source);
-  const previous = snapshot.data;
+async function buildSeriesMetadata(options, previous) {
+  const { series, seriesId, source, fetchers, fetchSeries, refresh, catalogRefreshed } = options;
   const catalogSupported = ['xifan', 'hema'].includes(source);
   const registeredCatalog = Array.isArray(series?.tags) && typeof series?.completion_status === 'string';
   const catalog = catalogSupported && !registeredCatalog && previous?.catalog_status !== 'available' && fetchSeries
@@ -231,14 +229,14 @@ async function exportSeries(file, options) {
       favorite_count: value.favorite_count,
       reviews: publicReviews(value.reviews),
     })) : unsupported();
-  if (!refresh && refreshed.status === 'error' && complete(previous?.public)) return { public: 'error' };
+  if (!refresh && refreshed.status === 'error' && complete(previous?.public)) return { report: { public: 'error' } };
   const publicInfo = refresh ? keepSuccessful(previous?.public, refreshed) : refreshed;
   const tags = publicInfo.tags ?? (catalogReady ? catalog.tags : previous?.tags) ?? [];
   const completion = publicInfo.completion_status ?? (catalogReady ? catalog.completion_status : previous?.completion_status) ?? 'unknown';
   const catalogStatus = catalogSupported ? (catalogReady ? 'available' : previous?.catalog_status || 'error') : undefined;
   const document = {
     kind: 'series', schema_version: VERSION, series_id: seriesId, source,
-    title: publicInfo.title || series?.series_title || catalog?.series_title || previous?.title || options.episode.series_title,
+    title: publicInfo.title || series?.series_title || catalog?.series_title || previous?.title || options.episode?.series_title || '',
     cover_url: publicInfo.cover_url ?? coverUrl(series?.cover || catalog?.cover) ?? previous?.cover_url ?? null,
     total_episodes: catalogRefreshed && series?.total != null ? series.total
       : publicInfo.total_episodes ?? series?.total ?? catalog?.episode_count ?? previous?.total_episodes ?? null,
@@ -247,8 +245,16 @@ async function exportSeries(file, options) {
     episodes: episodes.length ? episodes : previous?.episodes || [], public: publicInfo,
   };
   const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
-  if (publicCurrent && Object.entries(document).every(([key, value]) => JSON.stringify(previous[key]) === JSON.stringify(value))) return report;
-  await writeSidecar(file, snapshot, { ...document, fetched_at: new Date().toISOString() }, check);
+  const unchanged = publicCurrent && Object.entries(document).every(([key, value]) =>
+    JSON.stringify(previous[key]) === JSON.stringify(value));
+  return { document: { ...document, fetched_at: new Date().toISOString() }, report, unchanged };
+}
+
+async function exportSeries(file, options) {
+  if (options.preserveMetadata?.('')) return {};
+  const snapshot = await readSeriesSidecar(file, options.seriesId, options.source);
+  const { document, report, unchanged } = await buildSeriesMetadata(options, snapshot.data);
+  if (document && !unchanged) await writeSidecar(file, snapshot, document, options.check);
   return report;
 }
 
@@ -258,6 +264,7 @@ async function exportEpisode(file, options) {
   const writeBase = stage !== 'details';
   const writeDetails = stage !== 'base';
   const episodeId = String(episode.vid);
+  if (options.preserveMetadata?.(episodeId)) return { complete: true };
   const episodeIndex = Number(episode.vid_index);
   const snapshot = await readSidecar(file);
   const previous = snapshot.data;
@@ -357,7 +364,7 @@ async function exportDownloadMetadata(options) {
   const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   if (input.stage === 'details') {
     const result = await exportEpisode(episodeFile, input);
-    if (result.complete) {
+    if (result.complete && !input.preserveMetadata?.('')) {
       const { data } = await readSeriesSidecar(seriesFile, seriesId, source);
       if (!complete(data?.public)) return { episode: result.report, complete: false, needsBase: true };
     }
@@ -380,4 +387,5 @@ async function exportDownloadMetadata(options) {
   };
 }
 
-module.exports = { exportDownloadMetadata, supportsEpisodeDiscussion };
+module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
+  buildEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar };

@@ -49,6 +49,32 @@ function openDownloadState(file) {
         PRIMARY KEY (batch, run, task)
       );
       CREATE INDEX IF NOT EXISTS download_batch_admission_task ON download_batch_admissions (task, kind, batch, run);
+      CREATE TABLE IF NOT EXISTS artifacts (
+        source TEXT NOT NULL, series_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+        kind TEXT NOT NULL, episode_index INTEGER, relative_path TEXT NOT NULL,
+        size INTEGER NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ready',
+        PRIMARY KEY (source, series_id, episode_id, kind)
+      );
+      CREATE TABLE IF NOT EXISTS output_plans (
+        batch TEXT NOT NULL, series TEXT NOT NULL, directory TEXT NOT NULL,
+        PRIMARY KEY (batch, series)
+      );
+      CREATE TABLE IF NOT EXISTS output_metadata (
+        batch TEXT NOT NULL, series TEXT NOT NULL, episode TEXT NOT NULL,
+        payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+        retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
+        PRIMARY KEY (batch, series, episode)
+      );
+      CREATE TABLE IF NOT EXISTS output_previews (
+        preview TEXT NOT NULL, series TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (preview, series)
+      );
+      CREATE TABLE IF NOT EXISTS output_checkpoints (
+        batch TEXT NOT NULL, series TEXT NOT NULL, episode TEXT NOT NULL, part TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY (batch, series, episode, part)
+      );
+      CREATE INDEX IF NOT EXISTS output_metadata_due ON output_metadata(status, retry_at);
+      CREATE INDEX IF NOT EXISTS output_metadata_artifact ON output_metadata(series, episode, status);
       CREATE TABLE IF NOT EXISTS download_batch_catalog (
         batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL,
         PRIMARY KEY (batch, series)
@@ -120,9 +146,31 @@ function openDownloadState(file) {
       read: () => db.prepare(`SELECT payload FROM ${table} ORDER BY rowid`).all().map(row => JSON.parse(row.payload)),
       insert: rows => write(insert, rows),
       replace(rows) { transaction(() => { db.exec(`DELETE FROM ${table}`); write(insert, rows); }); },
-      update(rows, removed = []) { transaction(() => { for (const id of removed) erase.run(id); write(upsert, rows); }); },
+      update(rows, removed = [], artifacts = []) {
+        transaction(() => {
+          for (const id of removed) erase.run(id);
+          write(upsert, rows);
+          for (const artifact of artifacts) saveArtifact(artifact);
+        });
+      },
     };
   }
+  const putArtifact = db.prepare(`INSERT INTO artifacts
+    (source, series_id, episode_id, kind, episode_index, relative_path, size, identity, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready')
+    ON CONFLICT (source, series_id, episode_id, kind) DO UPDATE SET
+      episode_index=excluded.episode_index, relative_path=excluded.relative_path, size=excluded.size,
+      identity=excluded.identity, status='ready' WHERE artifacts.status != 'deleting'`);
+  function saveArtifact(row) {
+    if (!putArtifact.run(row.source, row.seriesId, row.episodeId, row.kind, row.index, row.relativePath,
+      row.size, JSON.stringify(row.identity)).changes) throw new Error('该成品正在删除');
+  }
+  const readArtifact = db.prepare(`SELECT * FROM artifacts WHERE source=? AND series_id=? AND episode_id=? AND kind=?`);
+  const writeOutputPlan = db.prepare('INSERT OR IGNORE INTO output_plans VALUES (?, ?, ?)');
+  const writeMetadataWork = db.prepare(`INSERT OR IGNORE INTO output_metadata
+    (batch,series,episode,payload) VALUES (?,?,?,?)`);
+  const finishMetadataWork = db.prepare(`UPDATE output_metadata SET status=?, retry_at=?, attempts=?, error=?
+    WHERE batch=? AND series=? AND episode=?`);
   const writeBatch = db.prepare('INSERT INTO download_batches VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload');
   const saveBatch = batch => writeBatch.run(batch.id, JSON.stringify(batch));
   const readBatch = db.prepare('SELECT payload FROM download_batches WHERE id=?');
@@ -236,6 +284,77 @@ function openDownloadState(file) {
   const listCooldowns = db.prepare('SELECT scope, until, attempts FROM upstream_cooldowns');
   const clearCooldown = db.prepare('DELETE FROM upstream_cooldowns WHERE scope=?');
   return {
+    needsArtifactImport() { return !db.prepare('SELECT 1 FROM initialized WHERE id=3').get(); },
+    importArtifacts(artifacts, complete) {
+      transaction(() => {
+        if (!this.needsArtifactImport()) return;
+        for (const row of artifacts) {
+          if (!readArtifact.get(row.source, row.seriesId, row.episodeId, row.kind)) saveArtifact(row);
+        }
+        if (complete) db.prepare('INSERT INTO initialized VALUES (3)').run();
+      });
+    },
+    getArtifact(source, seriesId, episodeId, kind) { return readArtifact.get(source, seriesId, episodeId, kind); },
+    markArtifactDeleting(source, seriesId, episodeId, kind) {
+      return db.prepare(`UPDATE artifacts SET status='deleting' WHERE source=? AND series_id=? AND episode_id=? AND kind=?
+        AND status IN ('ready','deleting') RETURNING *`).get(source, seriesId, episodeId, kind);
+    },
+    finishArtifactDeletion(row) {
+      db.prepare(`UPDATE artifacts SET status='deleted' WHERE source=? AND series_id=? AND episode_id=? AND kind=?
+        AND status='deleting'`).run(row.source, row.series_id, row.episode_id, row.kind);
+    },
+    deletingArtifacts() { return db.prepare("SELECT * FROM artifacts WHERE status='deleting'").all(); },
+    planOutputs(batch, series, directory, metadata) {
+      transaction(() => {
+        if (!writeOutputPlan.run(batch, series, JSON.stringify(directory)).changes) return;
+        for (const work of metadata) writeMetadataWork.run(batch, series, work.episodeId, JSON.stringify(work));
+      });
+    },
+    saveOutputPreview(preview, row) {
+      db.prepare(`INSERT INTO output_previews VALUES (?,?,?) ON CONFLICT(preview,series)
+        DO UPDATE SET payload=excluded.payload`).run(preview, row.seriesId, JSON.stringify(row));
+    },
+    outputPreviews(preview) {
+      return db.prepare('SELECT payload FROM output_previews WHERE preview=? ORDER BY rowid').all(preview)
+        .map(row => JSON.parse(row.payload));
+    },
+    hasPendingMetadataArtifact(series, episode) {
+      return !!db.prepare("SELECT 1 FROM output_metadata WHERE series=? AND episode=? AND status IN ('pending','retry') LIMIT 1")
+        .get(series, episode);
+    },
+    outputPlan(batch, series) {
+      const row = db.prepare('SELECT directory FROM output_plans WHERE batch=? AND series=?').get(batch, series);
+      return row ? JSON.parse(row.directory) : null;
+    },
+    metadataWork({ batch, series } = {}) {
+      return db.prepare(batch === undefined
+        ? `SELECT candidate.* FROM output_metadata AS candidate WHERE candidate.status IN ('pending','retry')
+            AND NOT EXISTS (SELECT 1 FROM output_metadata AS prior
+              WHERE prior.series=candidate.series AND prior.episode=candidate.episode AND prior.rowid<candidate.rowid
+              AND prior.status IN ('pending','retry'))
+            ORDER BY candidate.retry_at,candidate.rowid LIMIT 1`
+        : 'SELECT * FROM output_metadata WHERE batch=? AND series=? ORDER BY rowid')
+        .all(...(batch === undefined ? [] : [batch, series]));
+    },
+    metadataCheckpoint(row, part, data) {
+      if (data !== undefined) {
+        db.prepare(`INSERT INTO output_checkpoints VALUES (?,?,?,?,?) ON CONFLICT(batch,series,episode,part)
+          DO UPDATE SET payload=excluded.payload`).run(row.batch, row.series, row.episode, part, JSON.stringify(data));
+        return;
+      }
+      const found = db.prepare('SELECT payload FROM output_checkpoints WHERE batch=? AND series=? AND episode=? AND part=?')
+        .get(row.batch, row.series, row.episode, part);
+      return found ? JSON.parse(found.payload) : null;
+    },
+    saveMetadataWork(row, result, artifact) {
+      transaction(() => {
+        finishMetadataWork.run(result.status, result.retryAt || 0, result.attempts || 0, result.error || null,
+          row.batch, row.series, row.episode);
+        if (artifact) saveArtifact(artifact);
+        if (result.status === 'completed')
+          db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?').run(row.batch, row.series, row.episode);
+      });
+    },
     listUpstreamCooldowns() { return listCooldowns.all(); },
     saveUpstreamCooldown(scope, { until, attempts }) { setCooldown.run(scope, until, attempts); },
     clearUpstreamCooldown(scope) { clearCooldown.run(scope); },
@@ -264,6 +383,8 @@ function openDownloadState(file) {
         clearAdmissions.run(id);
         eraseCatalog.run(id);
         eraseCheck.run(id);
+        for (const table of ['output_plans', 'output_metadata', 'output_checkpoints'])
+          db.prepare(`DELETE FROM ${table} WHERE batch=?`).run(id);
         return true;
       });
     },
@@ -315,10 +436,11 @@ function openDownloadState(file) {
       return row?.confirmed ? JSON.parse(row.confirmed) : null;
     },
     saveItem,
-    commitItem(id, entry, taskIds, count, admissions = [], episodeNumbers, skipped = []) {
+    commitItem(id, entry, taskIds, count, admissions = [], episodeNumbers, skipped = [], artifacts = []) {
       transaction(() => {
         saveItem(id, entry);
         linkTasks(id, taskIds);
+        for (const artifact of artifacts) saveArtifact(artifact);
         const current = readBatch.get(id);
         const batch = JSON.parse(current.payload);
         const confirmedUpdate = !!entry.confirmed?.id && entry.confirmed.id === batch.preview?.id;

@@ -108,3 +108,27 @@ test('stops episode comment pagination when the cursor stops changing', async ()
   assert.equal(result.stop_reason, 'cursor_stalled');
   assert.equal(result.pages.length, 2);
 });
+
+test('full captures resume saved positions and keep more items than the legacy presentation cap', async () => {
+  const page = { data_list: [comment('1')], common_list_info: { has_more: true, cursor: 'saved' } };
+  const updates = [];
+  const comments = await fetchEpisodeComments({ seriesId, vid, resume: { cursor: 'saved', pages: [page] },
+    checkpoint: value => updates.push(value), transport: async (_url, body) => {
+      assert.equal(JSON.parse(body).cursor, 'saved');
+      return { data: { code: 0, data: { data_list: [], common_list_info: { has_more: false } } } };
+    },
+  });
+  assert.equal(comments.stop_reason, 'source_end');
+  assert.equal(updates[0].pages.length, 2);
+
+  const items = Array.from({ length: 3000 }, (_, index) => ({ id: String(index + 2), time: 1, text: 'fixture' }));
+  const danmaku = await fetchDanmaku({ seriesId, vid, resume: { items, nextMs: 12000, pages: 1, received: 3000 },
+    checkpoint: value => updates.push(value), transport: async (_url, body) => {
+      assert.equal(JSON.parse(body).business_param.start_offset_time, 12000);
+      return { data: { code: 0, data: { data_list: [comment('1')], common_list_info: { has_more: false } } } };
+    },
+  });
+  assert.equal(danmaku.stop_reason, 'source_end');
+  assert.equal(danmaku.truncated, false);
+  assert.equal(danmaku.items.length, 3001);
+});

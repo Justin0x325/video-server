@@ -94,8 +94,8 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
   const reviewsLimit = Number.isInteger(options.reviewsLimit) && options.reviewsLimit > 0 ? options.reviewsLimit : 50;
   if (!/^\d{6,30}$/.test(seriesId) || (vid && !/^\d{6,30}$/.test(vid))) return { success: false, error: '仅支持有效的红果剧集和分集编号' };
   const url = vid ? `${SITE}/player/${seriesId}/${vid}` : `${SITE}/detail?series_id=${seriesId}`;
-  const cacheKey = `${url}#r${reviewsLimit}`;
-  if (cache.get(cacheKey)?.expires > Date.now()) return cache.get(cacheKey).data;
+  const cacheKey = `${url}#r${reviewsLimit}${options.withDirectory ? ':directory' : ''}`;
+  if (!options.fresh && cache.get(cacheKey)?.expires > Date.now()) return cache.get(cacheKey).data;
   if (pending.has(cacheKey)) return pending.get(cacheKey);
   const request = (async () => {
     let playerId = vid;
@@ -120,6 +120,10 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
         response = await fetchPage(sourceUrl, true);
       }
       const data = parsePublicDetails(response.data, seriesId, vid, { reviewsLimit, playerId });
+      if (!vid && options.withDirectory) {
+        try { data.directory = require('./hongguo').parseEpisodeListHtml(response.data, seriesId); }
+        catch { data.directory = null; }
+      }
       cache.set(cacheKey, { expires: Date.now() + 30000, data });
       if (cache.size > 64) cache.delete(cache.keys().next().value);
       return data;

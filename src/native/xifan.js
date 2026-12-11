@@ -154,4 +154,4 @@ async function fetchPlayUrlSingle(vid, sid) {
   } catch (error) { return { url: null, spadeA: null, codec: null, source: 'xifan', error: error.message }; }
 }
 
-module.exports = { browseList, search, fetchEpisodeList, fetchPlayUrlSingle, episodeDisplayTitle };
+module.exports = { listGenres: genres, browseList, search, fetchEpisodeList, fetchPlayUrlSingle, episodeDisplayTitle };
