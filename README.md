@@ -14,9 +14,9 @@ bash setup.sh
 
 仓库自带 Linux x86_64 和 ARM64 的 Node.js（含 npm）、Python 3.12.16、FFmpeg 和 FFprobe，以及锁文件对应的 npm 依赖包。源码拉取完成后，脚本可从本地安装这些依赖。搜索和下载视频仍需要连接对应片源。
 
-运行 `python3 scripts/test_api.py`。可按数字检查服务、搜索查剧、提交下载、查看分集和重试失败。选择 `9` 可查看历史下载批次，按序号进入批次详情，再按 `s` 查看批次内短剧。接口测试功能通过 HTTP 调用服务，支持 Python 3.7 及以上，也可以指定远端 HTTP 或 HTTPS 地址。 [接口测试用法](docs/linux-download-worker.md#交互式接口测试)
+运行 `python3 scripts/test_api.py`，按接口测试查询、任务提交与更新，以及本地成品读取。使用 `--list` 查看接口名称，使用 `--endpoint` 单独复现一个请求。客户端支持 Python 3.7 及以上、本地或远端 HTTP 和 HTTPS 地址。 [接口测试用法](docs/linux-download-worker.md#交互式接口测试)
 
-元数据补录使用同一个 Python 脚本。选择 `10`，输入剧目 ID 后按 `p` 预览。正式补录时先停止 Worker，再在该菜单输入剧目 ID 并按回车。[按 ID 补录用法](docs/linux-download-worker.md#手动刷新已下载视频的元数据)
+设置剧目 ID 后，可用 `node src/native/refresh-metadata.js --series-id="$SERIES_ID" --dry-run` 预览本地元数据补录。 [按 ID 补录用法](docs/linux-download-worker.md#手动刷新已下载视频的元数据)
 
 ## 贡献
 

@@ -1,840 +1,440 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import argparse
-import hashlib
 import json
 import os
-import platform
-import shutil
-import subprocess
 import tempfile
-import time
-from datetime import datetime
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from time import perf_counter
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
 
-ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / ".runtime"
-SOURCES = {"hongguo": "红果", "xifan": "西饭", "hema": "河马"}
-STATUSES = {
-    "running": "进行中", "completed": "已完成", "completed_with_errors": "已完成，有失败",
-    "pending": "排队", "downloading": "下载中", "failed": "失败", "stopped": "已停止",
-    "paused": "已暂停", "resumed": "已恢复", "cancelled": "已取消", "checking": "核对中",
-    "ready": "已核对", "applying": "正在补全", "applied": "已提交补全",
-}
-METADATA_STATUSES = {"pending": "待采", "retry": "待重试", "completed": "已完成", "failed": "失败",
-                     "unknown": "无采集记录", "skipped": "已跳过"}
-PHASES = {"catalog": "扫描目录", "submit": "核对并入队", "check": "核对更新", "settled": "已完成入队"}
-BATCH_TYPES = {"series": "整剧下载批次", "category": "分类下载批次"}
-SERIES_STATUSES = {"pending": "待处理", "submitted": "已处理", "failed": "核对失败"}
-MENU = """
-1. 检查服务        2. 按 ID 查剧
-3. 批量提交任务    4. 查询任务状态
-5. 重试失败        6. 搜索短剧
-7. 分类浏览        8. 检查或执行更新
-9. 历史下载批次   10. 按剧目 ID 补录元数据
-11. 红果榜单      12. 查询整剧元数据
-13. 查询单集资料  14. 查询就绪成品
-15. 读取就绪文件   0. 退出
-"""
+TOKEN_PATH = Path(__file__).resolve().parents[1] / ".runtime" / "api-token"
 
 
-class Api:
-    def __init__(self, address):
-        url = urlsplit(address)
-        if (
-            url.scheme not in ("http", "https") or not url.hostname
-            or url.username is not None or url.query or url.fragment
-            or url.port == 0
-        ):
-            raise ValueError("接口地址必须是 HTTP 或 HTTPS 基地址。")
-        self.host = url.hostname
-        self.port = url.port
-        path = url.path.rstrip("/")
-        if path.endswith("/v1"):
-            path = path[:-3]
-        self.prefix = f"{path}/v1"
-        self.address = urlunsplit((url.scheme, url.netloc, path, "", ""))
-        self.connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
-        self.token = ""
-
-    def get(self, route, **query):
-        if query:
-            route = f"{route}?{urlencode(query)}"
-        return self.request("GET", route)
-
-    def post(self, route, body=None, key=None):
-        return self.request("POST", route, body, key)
-
-    def request(self, method, route, body=None, key=None):
-        headers = {"Authorization": f"Bearer {self.token}"}
-        data = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(body).encode("utf-8")
-        if key:
-            headers["Idempotency-Key"] = key
-        connection = self.connection_type(self.host, self.port, timeout=60)
-        try:
-            connection.request(method, f"{self.prefix}/{route}", data, headers)
-            with connection.getresponse() as response:
-                try:
-                    result = json.loads(response.read())
-                except ValueError:
-                    raise RuntimeError(f"HTTP {response.status} · 接口未返回有效 JSON") from None
-                if not isinstance(result, dict):
-                    raise RuntimeError(f"HTTP {response.status} · 接口返回格式不符合预期")
-                if not 200 <= response.status < 300:
-                    raise RuntimeError(f"HTTP {response.status} · {result.get('error') or response.reason}")
-                return result
-        finally:
-            connection.close()
+def words(value):
+    return value.replace(",", " ").replace("，", " ").split()
 
 
-    def download_file(self, route, destination, **query):
-        headers = {"Authorization": f"Bearer {self.token}"}
-        connection = self.connection_type(self.host, self.port, timeout=60)
-        temporary = None
-        try:
-            connection.request("GET", f"{self.prefix}/{route}?{urlencode(query)}", headers=headers)
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    try:
-                        result = json.load(response)
-                    except ValueError:
-                        result = None
-                    error = result.get("error", response.reason) if isinstance(result, dict) else response.reason
-                    raise RuntimeError(f"HTTP {response.status} · {error}")
-                with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".api-download-", delete=False) as output:
-                    temporary = Path(output.name)
-                    shutil.copyfileobj(response, output)
-                length = response.getheader("Content-Length")
-                if length is not None and temporary.stat().st_size != int(length):
-                    raise RuntimeError("文件传输未完成。")
-                os.link(temporary, destination)
-        finally:
-            connection.close()
-            if temporary:
-                temporary.unlink(missing_ok=True)
+def boolean(value):
+    if value.lower() not in ("true", "false"):
+        raise ValueError("请输入 true 或 false。")
+    return value.lower() == "true"
 
 
-def read_api_token(api, token_file):
-    token = "" if token_file else os.environ.get("HG_PYTHON_SERVICE_TOKEN", "")
-    if not token_file and api.host in ("127.0.0.1", "localhost", "::1"):
-        token_file = RUNTIME / "api-token"
-    if not token:
-        if not token_file:
-            raise RuntimeError("远端接口请用 --token-file 或 HG_PYTHON_SERVICE_TOKEN 提供 API 密钥。")
+@dataclass(frozen=True)
+class Field:
+    name: str
+    label: str
+    parse: object = str
+    required: bool = False
+    choices: tuple = ()
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    name: str
+    label: str
+    method: str
+    path: str
+    fields: tuple = ()
+    statuses: tuple = (200,)
+    key: bool = False
+    artifact: str = ""
+
+
+SOURCE = Field("source", "来源", choices=("hongguo", "xifan", "hema"))
+SERIES_ID = Field("seriesId", "剧目 ID", required=True)
+EPISODE_ID = Field("episodeId", "分集 ID，可从整剧元数据的 episodes 取得", required=True)
+OUTPUTS = Field("outputs", "产物类型，可用逗号分隔", words, choices=("media", "metadata"))
+JOB = "download-jobs/{jobId}"
+ENDPOINTS = (
+    Endpoint("health", "健康检查", "GET", "health"),
+    Endpoint("search", "搜索剧目", "GET", "search", (Field("q", "关键词", required=True), SOURCE, Field("limit", "最多返回数 1–100"))),
+    Endpoint("series", "分集目录", "GET", "series", (SERIES_ID, SOURCE)),
+    Endpoint("series-metadata", "整剧元数据", "GET", "series/metadata", (SERIES_ID, SOURCE)),
+    Endpoint("episode-metadata", "单集基础资料", "GET", "episode/metadata", (SERIES_ID, EPISODE_ID, SOURCE)),
+    Endpoint("categories", "分类与题材", "GET", "categories", (
+        SOURCE, Field("category", "红果剧种", choices=("real-drama", "comic-drama", "ai-drama")),
+        Field("genre", "题材编号"), Field("page", "页号"),
+    )),
+    Endpoint("rankings", "红果榜单列表或单榜前 100", "GET", "rankings", (
+        Field("ranking", "榜单编号，留空查列表", choices=("hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama")),
+    )),
+    Endpoint("submit-job", "批量提交介质或元数据", "POST", "download-jobs", (
+        Field("seriesIds", "剧目 ID，可用逗号分隔", words, required=True), SOURCE,
+        Field("outputs", OUTPUTS.label, words, required=True, choices=OUTPUTS.choices),
+        Field("quality", "清晰度，默认 auto", choices=("auto", "1080p", "720p")),
+    ), (200, 202), key=True),
+    Endpoint("job", "查询任务状态", "GET", JOB),
+    Endpoint("job-history", "查询任务历史", "GET", "download-jobs", (
+        Field("limit", "最多返回数 1–100"), Field("before", "历史游标 nextBefore"),
+    )),
+    Endpoint("check-update", "检查更新", "POST", JOB + "/check-update", (
+        OUTPUTS, Field("refreshSeriesMetadata", "刷新整剧元数据", boolean), Field("refreshEpisodeMetadata", "刷新分集元数据", boolean),
+    ), (200, 202)),
+    Endpoint("apply-update", "执行已核对的更新", "POST", JOB + "/apply-update", (
+        Field("previewId", "核对结果 ID", required=True), OUTPUTS,
+    ), (200, 202)),
+    Endpoint("artifacts", "查询就绪成品", "GET", "artifacts", (SERIES_ID, SOURCE)),
+    Endpoint("artifact-media", "读取单集 MP4", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="media"),
+    Endpoint("artifact-episode", "读取单集 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="episode"),
+    Endpoint("artifact-series", "读取整剧 JSON", "GET", "artifacts/file", (SERIES_ID,), artifact="series"),
+)
+BY_NAME = {endpoint.name: endpoint for endpoint in ENDPOINTS}
+BY_NUMBER = {str(index): endpoint for index, endpoint in enumerate(ENDPOINTS, 1)}
+
+
+def pretty(value):
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def show_endpoints():
+    for index, endpoint in enumerate(ENDPOINTS, 1):
+        print(f"{index:2}. {endpoint.label} · {endpoint.method} /v1/{endpoint.path} · {endpoint.name}")
+
+
+def read_token(host, token_file):
+    if token_file is None:
+        token = os.environ.get("HG_PYTHON_SERVICE_TOKEN", "")
+        if not token and host in ("127.0.0.1", "localhost", "::1"):
+            token_file = TOKEN_PATH
+    if token_file is not None:
         try:
             token = token_file.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
-            raise RuntimeError(f"无法读取 API 密钥 {token_file}。") from None
+            raise ValueError(f"无法读取 API 密钥文件 {token_file}。") from None
     if not token or any(not "!" <= char <= "~" for char in token):
-        raise RuntimeError("API 密钥格式无效。")
+        raise ValueError("请通过 --token-file 或 HG_PYTHON_SERVICE_TOKEN 提供有效 API 密钥。")
     return token
 
 
-def metadata_runtime(operation="补录"):
-    env = os.environ.copy()
-    system_node = shutil.which("node")
-    candidates = [system_node] if system_node else []
-    linux_runtime = {"x86_64": ("x64", "linux64"), "aarch64": ("arm64", "linuxarm64"),
-                     "arm64": ("arm64", "linuxarm64")}.get(platform.machine())
-    if platform.system() == "Linux" and linux_runtime:
-        node_arch, ffmpeg_arch = linux_runtime
-        candidates.extend(str(file) for file in sorted(RUNTIME.glob(f"node-v*-linux-{node_arch}/bin/node"), reverse=True))
-        if not shutil.which("ffprobe"):
-            probes = sorted(RUNTIME.glob(f"ffmpeg-*-{ffmpeg_arch}-gpl*-8.1/bin/ffprobe"), reverse=True)
-            for probe in probes:
-                if os.access(probe, os.X_OK):
-                    env["PATH"] = str(probe.parent) + os.pathsep + env.get("PATH", "")
-                    break
-    for executable in candidates:
+def build_target(endpoint, query, job_id):
+    if "{jobId}" in endpoint.path and not job_id:
+        raise ValueError("该接口需要任务 ID。")
+    query = list(query)
+    if endpoint.artifact and not any(name == "type" for name, _ in query):
+        query.append(("type", "media" if endpoint.artifact == "media" else "metadata"))
+    path = endpoint.path.format(jobId=quote(job_id or "", safe=""))
+    return "/" + path + ("?" + urlencode(query) if query else "")
+
+
+def receive_file(response, destination):
+    temporary = None
+    size = 0
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".api-", delete=False) as out:
+            temporary = Path(out.name)
+            for chunk in iter(lambda: response.read(65536), b""):
+                size += len(chunk)
+                out.write(chunk)
+        check_length(response, size)
+        if not size:
+            raise ValueError("MP4 响应为空。")
+        os.link(str(temporary), str(destination))
+        return size
+    finally:
+        if temporary is not None:
+            temporary.unlink()
+
+
+def check_length(response, size):
+    length = response.getheader("Content-Length")
+    if length is not None and int(length) != size:
+        raise ValueError(f"响应不完整，收到 {size} 字节，声明 {length} 字节。")
+
+
+def json_checks(endpoint, data, query, submitted):
+    def require(condition, message):
+        if not condition:
+            raise ValueError("响应校验失败 · " + message)
+
+    require(isinstance(data, dict), "应返回 JSON 对象")
+    params = dict(query)
+    if endpoint.name == "health":
+        require(data.get("worker") == "ready", "Worker 未就绪")
+    elif endpoint.name in ("search", "rankings", "categories"):
+        if endpoint.name == "rankings" and "ranking" not in params:
+            require(isinstance(data.get("rankings"), list), "缺少榜单列表")
+        elif endpoint.name == "categories" and params.get("source", "hongguo") != "hongguo" and not params.get("genre"):
+            require(isinstance(data.get("categories"), list), "缺少题材列表")
+        else:
+            rows = data.get("results")
+            require(isinstance(rows, list), "缺少 results")
+            ids = [row.get("seriesId") for row in rows if isinstance(row, dict)]
+            require(len(ids) == len(rows) and all(isinstance(id_, str) for id_ in ids), "剧目 ID 必须是字符串")
+            if endpoint.name in ("rankings", "search"):
+                require(len(ids) == len(set(ids)), "剧目 ID 重复")
+                cap = 100 if endpoint.name == "rankings" else int(params.get("limit", 20))
+                require(len(ids) <= cap, f"结果超过 {cap} 部")
+                if endpoint.name == "rankings":
+                    require(all(type(row.get("rank")) is int for row in rows), "缺少上游名次")
+    elif endpoint.name in ("series", "artifacts"):
+        require(data.get("seriesId") == params.get("seriesId"), "剧目 ID 不匹配")
+        require(isinstance(data.get("episodes"), list), "缺少分集列表")
+        flag = "seriesMetadataReady" if endpoint.name == "artifacts" else "listed"
+        require(type(data.get(flag)) is (bool if endpoint.name == "artifacts" else int), f"缺少或无效的 {flag}")
+        if endpoint.name == "artifacts":
+            require(all(isinstance(row, dict) and isinstance(row.get("episodeId"), str)
+                        and all(type(row.get(key)) is bool for key in ("mediaReady", "metadataReady"))
+                        and (row["mediaReady"] or row["metadataReady"]) for row in data["episodes"]), "分集就绪状态无效")
+    elif endpoint.name == "episode-metadata":
+        require(data.get("episodeId") == params.get("episodeId") and data.get("seriesId") == params.get("seriesId"), "剧目或分集 ID 不匹配")
+        require(not {"comments", "danmaku"}.intersection(data), "单集基础资料包含评论或弹幕")
+    elif endpoint.name == "series-metadata" or endpoint.artifact:
+        kind = endpoint.artifact or "series"
+        require(data.get("kind") == kind and data.get("series_id") == params.get("seriesId"), "JSON 类型或剧目 ID 不匹配")
+        require(type(data.get("schema_version")) is int, "缺少 JSON 版本")
+        if kind == "series":
+            require(isinstance(data.get("episodes"), list), "缺少分集列表")
+        else:
+            require(data.get("episode_id") == params.get("episodeId"), "分集 ID 不匹配")
+            require(all(isinstance(data.get(part), dict) for part in ("public", "comments", "danmaku")), "分集成品缺少采集项")
+            require(data["public"].get("status") == "available"
+                    and data["comments"].get("stop_reason") == "source_end"
+                    and data["danmaku"].get("stop_reason") in ("source_end", "timeline_end")
+                    and not data["danmaku"].get("truncated"), "分集成品尚未采全")
+    elif endpoint.name == "job":
+        require(data.get("jobId") == submitted and isinstance(data.get("series"), list)
+                and isinstance(data.get("counts"), dict), "缺少新版任务 ID、剧目清单或计数")
+    elif endpoint.name == "job-history":
+        require(isinstance(data.get("jobs"), list) and "nextBefore" in data, "缺少任务列表或历史游标")
+    elif endpoint.name == "check-update":
+        require(isinstance(data.get("previewId"), str), "缺少核对结果 ID")
+    else:
+        require(isinstance(data.get("jobId"), str) or (endpoint.name == "apply-update" and data.get("selectedSeries") == 0),
+                "缺少任务 ID")
+
+
+class Client:
+    def __init__(self, options):
+        self.options = options
+        address = options.url or os.environ.get("HG_API_URL") or "http://127.0.0.1:" + os.environ.get("HG_PYTHON_SERVICE_PORT", "8080")
+        url = urlsplit(address)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.query or url.fragment or url.port == 0):
+            raise ValueError("API 地址须为 HTTP 或 HTTPS 基地址。")
+        self.host, self.port = url.hostname, url.port
+        self.connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
+        path = url.path.rstrip("/")
+        self.prefix = path if path.endswith("/v1") else path + "/v1"
+        self.address = f"{url.scheme}://{url.netloc}"
+        self.token = None
+
+    def send(self, endpoint, query, body=None, job_id=None, key=None, expected=None, output=None):
+        target = self.prefix + build_target(endpoint, query, job_id)
+        headers = {}
+        if not self.options.without_token:
+            if self.token is None:
+                self.token = read_token(self.host, self.options.token_file)
+            headers["Authorization"] = "Bearer " + self.token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if key:
+            headers["Idempotency-Key"] = key
+        print(f"> {endpoint.method} {self.address}{target}")
+        if key:
+            print(f"> Idempotency-Key: {key}")
+        if body is not None:
+            print(body)
+        started = perf_counter()
+        connection = self.connection_type(self.host, self.port, timeout=self.options.timeout)
         try:
-            result = subprocess.run(
-                [executable, "-e", 'process.exit(Number(process.versions.node.split(".")[0]) < 24 ? 1 : 0)'],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if result.returncode == 0:
-            return executable, env
-    raise RuntimeError(f"{operation}需要 Node.js 24+。Linux 可先运行 bash setup.sh --install-only。")
+            connection.request(endpoint.method, target, None if body is None else body.encode("utf-8"), headers)
+            with connection.getresponse() as response:
+                return self.show_response(response, endpoint, query, job_id, expected, output, started)
+        finally:
+            connection.close()
 
-
-def refresh_metadata(series_id, options, *, preview=False):
-    series_id = series_id.strip()
-    if not series_id:
-        raise RuntimeError("请输入要补录的剧目 ID。")
-    node, env = metadata_runtime()
-    command = [node, str(ROOT / "src/native/refresh-metadata.js"), f"--series-id={series_id}"]
-    if options.data_dir:
-        command.extend(["--data-dir", str(options.data_dir.resolve())])
-    if options.output_dir:
-        command.extend(["--output-dir", str(options.output_dir.resolve())])
-    if preview:
-        command.append("--dry-run")
-    return subprocess.run(command, env=env).returncode
-
-
-def confirm(prompt):
-    if input(f"{prompt}？输入 y 确认 > ").strip().lower() == "y":
-        return True
-    print("已取消操作。")
-    return False
-
-
-def ask_number(label, default, minimum=1):
-    value = input(f"{label} [{default}] > ").strip()
-    if not value:
-        return default
-    if value.isascii() and value.isdecimal() and len(value) <= 16:
-        number = int(value)
-        if minimum <= number <= 2**53 - 1:
-            return number
-    raise RuntimeError(f"{label}请输入有效整数。")
-
-
-def job_label(job):
-    return (
-        job.get("title") or job.get("categoryName") or job.get("category")
-        or job.get("seriesId") or job.get("jobId") or job["id"]
-    )
-
-
-def batch_heading(job):
-    created_at = job.get("createdAt")
-    date = (
-        datetime.fromtimestamp(created_at / 1000).strftime("%Y-%m-%d %H:%M:%S")
-        if created_at else "时间未知"
-    )
-    batch_type = BATCH_TYPES[job["type"]]
-    status = STATUSES.get(job["status"], job["status"])
-    return f"{date} · {batch_type} · {job['seriesTotal']} 部短剧 · {status}"
-
-
-def format_progress(job, include_title=True):
-    counts = job["counts"]
-    status = job["status"]
-    if "jobId" in job:
-        lines = [f"{job['jobId']} · {STATUSES.get(status, status)}"] if include_title else []
-        lines.append(f"完成 {counts['completedSeries']}/{counts['totalSeries']} 部 · 有错误 {counts['seriesWithErrors']} 部")
-        for series in job.get("series", []):
-            lines.append(f"{SOURCES.get(series['source'], series['source'])} / {series['seriesId']}")
-            for key, label in (("media", "介质"), ("metadata", "元数据")):
-                if key not in series:
-                    continue
-                progress = series[key]
-                target = progress["targetEpisodes"] if progress["targetEpisodes"] is not None else "待核对"
-                progress_status = STATUSES.get(progress["status"], progress["status"])
-                detail = f"  {label} {progress['completedEpisodes']}/{target} 集 · {progress_status}"
-                if progress.get("seriesMetadataStatus"):
-                    detail += f" · 整剧 JSON {progress['seriesMetadataStatus']}"
-                if progress.get("retryAt"):
-                    retry = datetime.fromtimestamp(progress["retryAt"] / 1000).isoformat(timespec="seconds")
-                    detail += f" · 重试 {retry}"
-                if progress.get("error"):
-                    detail += f" · {progress['error']}"
-                lines.append(detail)
-        if job.get("preview"):
-            preview = job["preview"]
-            lines.append(f"更新核对 {preview['status']} · {preview['checked']}/{preview['seriesTotal']} 部")
-        return "\n".join(lines)
-    lines = [
-        f"视频已下载 {counts['completed']} · 下载中 {counts['downloading']} · 排队 {counts['queued']} · "
-        f"自动重试 {counts['retrying']} · 失败 {counts['failed']} · 暂停 {counts['held']}",
-    ]
-    if include_title:
-        lines.insert(0, f"{job_label(job)} · {STATUSES.get(status, status)}")
-    phase = PHASES.get(job.get("phase"))
-    if phase:
-        lines.append(phase)
-    metadata = job.get("metadataCounts")
-    if metadata:
-        lines.append(f"元数据已完成 {metadata['completed']} · 待采 {metadata['pending']} · 失败 {metadata['failed']}")
-        if metadata.get("skipped"):
-            lines[-1] += f" · 跳过 {metadata['skipped']}"
-    admission = job.get("admission") or {}
-    if admission.get("downloaded") is not None:
-        lines.append(
-            f"本轮下载 {admission['downloaded']}/{admission['required']} · "
-            f"本地已有 {admission['existing']} · 沿用队列 {admission['shared']}"
-        )
-    if job.get("scan"):
-        scan = job["scan"]
-        lines.append(f"分类第 {scan['round']} 轮 · 已扫 {scan['pagesScanned']} 页 · 已选 {scan['selected']} 部")
-    if job.get("preview"):
-        preview = job["preview"]
-        state = preview["status"]
-        lines.append(
-            f"增量{STATUSES.get(state, state)} · 已核对 {preview['checked']}/{preview['seriesTotal']} 部 · "
-            f"可补 {preview['counts']['pending']} 集"
-        )
-    if job.get("error"):
-        lines.append(f"批次提示 · {job['error']}")
-    return "\n".join(lines)
+    def show_response(self, response, endpoint, query, job_id, expected, output, started):
+        status = response.status
+        print(f"< HTTP {status} {response.reason} · {(perf_counter() - started) * 1000:.0f} ms")
+        for header in ("Content-Type", "Content-Length", "Location", "Retry-After", "WWW-Authenticate"):
+            value = response.getheader(header)
+            if value is not None:
+                print(f"< {header}: {value}")
+        statuses = endpoint.statuses if expected is None else (expected,)
+        kind = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+        ok = status in statuses
+        body = None
+        if endpoint.artifact == "media" and status == 200 and kind == "video/mp4":
+            if not ok:
+                raise ValueError(f"HTTP 状态未达预期，预期 {expected}。")
+            if output is not None:
+                size = receive_file(response, output)
+                print(f"已保存 {size} 字节到 {output}")
+            else:
+                size = 0
+                for chunk in iter(lambda: response.read(65536), b""):
+                    size += len(chunk)
+                check_length(response, size)
+                print(f"已读取 {size} 字节 MP4")
+            if not size:
+                raise ValueError("MP4 响应为空。")
+        else:
+            raw = response.read()
+            check_length(response, len(raw))
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                print(raw[:4096].decode("utf-8", errors="replace"))
+            else:
+                print(pretty(body))
+            if ok and 200 <= status < 300:
+                if endpoint.artifact == "media" or kind != "application/json":
+                    raise ValueError("响应类型与接口契约不符。")
+                json_checks(endpoint, body, query, job_id)
+                if output is not None:
+                    with output.open("xb") as file:
+                        file.write(raw)
+                    print(f"已保存 {len(raw)} 字节到 {output}")
+        if not ok:
+            raise ValueError("HTTP 状态未达预期，预期 " + " 或 ".join(map(str, statuses)) + "。")
+        if isinstance(body, dict) and body.get("partial") is True:
+            print("通过 · 上游仅返回部分结果")
+        else:
+            print("通过")
+        return body
 
 
 class Console:
-    def __init__(self, api, options):
-        self.api = api
-        self.options = options
-        self.selected_series_id = ""
-        self.keys = {}
-        address_id = hashlib.sha256(api.address.encode("utf-8")).hexdigest()[:16]
-        self.job_path = RUNTIME / f"test-api-{address_id}.last-job"
-        try:
-            self.last_job = self.job_path.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            self.last_job = ""
+    def __init__(self, client):
+        self.client = client
+        self.recent = {}
 
-    def remember_job(self, job_id):
-        if self.last_job == job_id:
+    def ask(self, endpoint):
+        job_id = self.prompt(Field("jobId", "任务 ID", required=True), self.recent.get("jobId")) if "{jobId}" in endpoint.path else None
+        values = {}
+        for field in endpoint.fields:
+            if field.name == "source":
+                series_id = values.get("seriesId") or (values.get("seriesIds") or [""])[0]
+                prefix = series_id.partition(":")[0]
+                default = prefix if prefix in ("xifan", "hema") else "hongguo"
+            elif field.name == "category" and endpoint.name == "categories":
+                if values["source"] != "hongguo":
+                    continue
+                default = "real-drama"
+            else:
+                default = self.recent.get(field.name)
+                if field.name == "episodeId" and values.get("seriesId") != self.recent.get("seriesId"):
+                    default = None
+                if field.name == "previewId" and job_id != self.recent.get("jobId"):
+                    default = None
+            value = self.prompt(field, default)
+            if value is not None:
+                values[field.name] = value
+        query = list(values.items()) if endpoint.method == "GET" else []
+        body = pretty(values) if endpoint.method == "POST" else None
+        if endpoint.method == "POST" and input("发送这次 POST 请求？输入 y 确认 > ").strip().lower() != "y":
+            print("已取消。")
             return
-        self.last_job = job_id
-        temporary = None
-        try:
-            self.job_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.job_path.parent, delete=False
-            ) as file:
-                temporary = Path(file.name)
-                file.write(job_id + "\n")
-            temporary.replace(self.job_path)
-        except OSError:
-            print("最近任务只记在本次会话中。")
-            if temporary:
-                try:
-                    temporary.unlink()
-                except OSError:
-                    pass
-
-    def run(self):
-        actions = {
-            "1": self.health, "2": self.series, "3": self.submit_series,
-            "4": self.progress, "5": self.retry, "6": self.search,
-            "7": self.category, "8": self.manage, "9": self.history, "10": self.refresh_metadata,
-            "11": self.rankings, "12": self.series_metadata, "13": self.episode_metadata,
-            "14": self.list_artifacts, "15": self.read_artifact,
-        }
-        while True:
-            print(MENU)
-            choice = input("选择步骤 > ").strip()
-            if choice == "0":
-                return
-            if choice not in actions:
-                print("请输入 0 到 15。")
-                continue
-            try:
-                if choice != "10" and not self.api.token:
-                    self.api.token = read_api_token(self.api, self.options.token_file)
-                actions[choice]()
-            except KeyError as error:
-                print(f"接口响应缺少字段 {error}。")
-            except (OSError, HTTPException, RuntimeError) as error:
-                print(f"操作失败 · {error}")
-
-    def health(self):
-        result = self.api.get("health")
-        print(f"Worker 状态 {result.get('worker', '未知')}")
-
-    def ask_series(self):
-        shortcut = " · s 使用已选短剧" if self.selected_series_id else ""
-        series_id = input(f"剧目 ID{shortcut} · 回车返回 > ").strip()
-        if series_id.lower() == "s":
-            series_id = self.selected_series_id
-            if not series_id:
-                print("请先查询或从列表选择一部短剧。")
-        if not series_id:
-            return None
-        return self.series_request(series_id)
+        key = (input("Idempotency-Key，留空生成新键 > ").strip() or uuid4().hex) if endpoint.key else None
+        path = input("保存路径，留空只测试读取 > ").strip() if endpoint.artifact else ""
+        result = self.client.send(endpoint, query, body, job_id, key, output=Path(path).expanduser() if path else None)
+        self.remember(values, job_id, result)
 
     @staticmethod
-    def series_request(series_id):
-        prefix = series_id.split(":", 1)[0]
-        return {"seriesId": series_id, "source": prefix if prefix in ("xifan", "hema") else "hongguo"}
-
-    def series_metadata(self):
-        query = self.ask_series()
-        if query:
-            print(json.dumps(self.api.get("series/metadata", **query), ensure_ascii=False, indent=2))
-
-    def episode_metadata(self):
-        query = self.ask_series()
-        if not query:
-            return
-        episode_id = input("分集 ID · 回车返回 > ").strip()
-        if episode_id:
-            print(json.dumps(self.api.get("episode/metadata", **query, episodeId=episode_id), ensure_ascii=False, indent=2))
-
-    def list_artifacts(self):
-        query = self.ask_series()
-        if query:
-            print(json.dumps(self.api.get("artifacts", **query), ensure_ascii=False, indent=2))
-
-    def read_artifact(self):
-        series = self.ask_series()
-        if not series:
-            return
-        choice = input("1 单集视频 · 2 单集 JSON · 3 整剧 JSON · 回车返回 > ").strip()
-        if not choice:
-            return
-        if choice not in ("1", "2", "3"):
-            raise RuntimeError("请选择 1、2 或 3。")
-        series_id = series["seriesId"]
-        query = {"seriesId": series_id, "type": "media" if choice == "1" else "metadata"}
-        if choice != "3":
-            episode_id = input("分集 ID · 回车返回 > ").strip()
-            if not episode_id:
-                return
-            query["episodeId"] = episode_id
-        ext = ".mp4" if choice == "1" else ".json"
-        name = quote(query.get("episodeId", series_id), safe="") + ext
-        destination = Path(input(f"保存路径 [{name}] > ").strip() or name).expanduser()
-        self.api.download_file("artifacts/file", destination, **query)
-        print(f"已保存到 {destination}")
-
-    def refresh_metadata(self):
-        body = self.ask_series()
-        if body is None:
-            return
-        action = input("回车补录，输入 p 预览本地分集，输入 q 返回 > ").strip().lower()
-        if action == "q":
-            return
-        if action not in ("", "p"):
-            print("请输入 p、q 或直接回车。")
-            return
-        if action == "":
-            print("补录读取本机下载目录，请先停止使用同一资料目录的 Worker。", flush=True)
-        result = refresh_metadata(body["seriesId"], self.options, preview=(action == "p"))
-        if result != 0:
-            print(f"补录结束，退出码 {result}。请查看上方的分集结果。")
-
-    def series(self):
-        body = self.ask_series()
-        if body is None:
-            return
-        result = self.api.get("series", **body)
-        self.selected_series_id = body["seriesId"]
-        print(result["title"])
-        print(
-            f"总计 {result['total']} 集 · 目录列出 {result['listed']} 集 · "
-            f"可下载 {result['downloadable']} 集 · 锁定 {result['locked']} 集"
-        )
-        for episode in result.get("episodes", []):
-            print(f"第 {episode['index']} 集 · {episode['title']}" + (" · 锁定" if episode["locked"] else ""))
-
-    def submit(self, route, body):
-        signature = (route, json.dumps(body, sort_keys=True))
-        key = self.keys.setdefault(signature, uuid4().hex)
-        result = self.api.post(route, body, key=key)
-        job_id = result.get("jobId") or result["id"]
-        self.remember_job(job_id)
-        print("沿用已有任务" if result.get("reused") else "任务已提交")
-        print(f"任务 ID {job_id}")
-
-    def ask_outputs(self):
-        choice = input("1 介质 · 2 元数据 · 3 两者 · 回车返回 > ").strip()
-        if not choice:
+    def prompt(field, default):
+        choices = f" ({'/'.join(field.choices)})" if field.choices else ""
+        hint = f" [{default}]" if default else ""
+        value = input(f"{field.label}{choices}{hint} > ").strip() or default
+        if not value:
+            if field.required:
+                raise ValueError(f"需要填写{field.label}。")
             return None
-        outputs = {"1": ["media"], "2": ["metadata"], "3": ["media", "metadata"]}
-        if choice not in outputs:
-            raise RuntimeError("请选择 1、2 或 3。")
-        return outputs[choice]
+        parsed = field.parse(value)
+        if field.required and not parsed:
+            raise ValueError(f"需要填写{field.label}。")
+        if field.choices and any(part not in field.choices for part in (parsed if isinstance(parsed, list) else [parsed])):
+            raise ValueError(f"{field.label}取值无效。")
+        return parsed
 
-    def submit_series(self):
-        raw = input("剧目 ID（逗号或空格分隔） · s 用已选短剧 · 回车返回 > ").strip()
-        if raw.lower() == "s":
-            raw = self.selected_series_id or ""
-        ids = list(dict.fromkeys(raw.replace(",", " ").replace("，", " ").split()))
-        if not ids:
-            return
-        sources = {self.series_request(series_id)["source"] for series_id in ids}
-        if len(sources) != 1:
-            raise RuntimeError("同一批次请选择同一来源的剧目。")
-        outputs = self.ask_outputs()
-        if outputs:
-            self.submit("download-jobs", {"source": sources.pop(), "seriesIds": ids, "outputs": outputs})
-            self.selected_series_id = ids[0]
+    def remember(self, values, job_id, result):
+        result = result if isinstance(result, dict) else {}
+        series_id = values.get("seriesId") or (values.get("seriesIds") or [None])[0]
+        if series_id and series_id != self.recent.get("seriesId"):
+            self.recent["seriesId"] = series_id
+            self.recent.pop("episodeId", None)
+        if values.get("episodeId"):
+            self.recent["episodeId"] = values["episodeId"]
+        next_job = result.get("jobId") or job_id
+        if next_job and next_job != self.recent.get("jobId"):
+            self.recent["jobId"] = next_job
+            self.recent.pop("previewId", None)
+        preview_id = result.get("previewId") or (result.get("preview") or {}).get("id")
+        if preview_id and (not result.get("jobId") or result["jobId"] == job_id):
+            self.recent["previewId"] = preview_id
 
-    def ask_job(self):
-        default = f" [{self.last_job}]" if self.last_job else ""
-        job_id = input(f"任务 ID{default} > ").strip() or self.last_job
-        if not job_id:
-            raise RuntimeError("请输入任务 ID。")
-        return job_id
-
-    def job(self, job_id, **query):
-        if not query:
-            query = {"limit": 1}
-        job = self.api.get(f"download-jobs/{quote(job_id, safe='')}", **query)
-        self.remember_job(job_id)
-        return job
-
-    def history(self):
-        cursors = [None]
+    def run(self):
+        show_endpoints()
+        print(" 0. 退出 · ? 重显菜单")
         while True:
-            query = {"limit": 10}
-            if cursors[-1] is not None:
-                query["before"] = cursors[-1]
-            page = self.api.get("download-jobs", **query)
-            jobs = page["jobs"]
-            if not jobs:
-                print("这一页没有下载批次。")
-            else:
-                print(f"历史下载批次 · 第 {len(cursors)} 页")
-            for number, job in enumerate(jobs, 1):
-                if "jobId" in job:
-                    print(f"{number}. {format_progress(job)}")
-                    continue
-                source = SOURCES.get(job["source"], job["source"])
-                counts = job["counts"]
-                print(f"{number}. {batch_heading(job)}")
-                print(
-                    f"   {source} / {job_label(job)} · 已完成 {counts['completed']}/{job['episodeTotal']} 集 · "
-                    f"下载中 {counts['downloading']} · 排队 {counts['queued']} · 失败 {counts['failed']}"
-                )
-            previous = " · p 上一页" if len(cursors) > 1 else ""
-            following = " · n 下一页" if page["nextBefore"] is not None else ""
-            choice = input(f"序号看详情{previous}{following} · r 刷新到最新 · 回车返回 > ").strip().lower()
-            if not choice:
+            choice = input("选择接口 > ").strip()
+            if choice == "0":
                 return
-            if choice == "n" and page["nextBefore"] is not None:
-                cursors.append(page["nextBefore"])
-            elif choice == "p" and len(cursors) > 1:
-                cursors.pop()
-            elif choice == "r":
-                cursors = [None]
-            elif choice.isascii() and choice.isdecimal() and len(choice) <= 2 and 1 <= int(choice) <= len(jobs):
-                self.progress(jobs[int(choice) - 1]["id"])
-            else:
-                print("请选择当前页的批次序号或翻页。")
-
-    def progress(self, job_id=None):
-        from_history = job_id is not None
-        job_id = job_id or self.ask_job()
-        job = self.job(job_id)
-        if "jobId" in job:
-            print(format_progress(job))
-            if job["status"] == "running" and input("w 观察 · 回车返回 > ").strip().lower() == "w":
-                self.watch(job_id)
-            return
-        if from_history:
-            source = SOURCES.get(job["source"], job["source"])
-            items = job["items"]
-            print(f"批次详情 · {batch_heading(job)}")
-            print(f"来源 {source} / {job_label(job)} · 批次 ID {job_id}")
-            print(f"短剧已处理 {items['submitted']} 部 · 待处理 {items['pending']} 部 · 核对失败 {items['failed']} 部")
-            print(format_progress(job, include_title=False))
-        else:
-            job = None
-        default = "回车返回" if job else "回车查看摘要"
-        choice = input(f"{default} · s 短剧清单 · f 失败分集 · a 全部分集 · w 观察 · r 重试 > ").strip().lower()
-        if choice == "w":
-            self.watch(job_id)
-        elif choice in ("f", "a"):
-            self.episodes(job_id, failed_only=choice == "f")
-        elif choice == "r":
-            self.retry(job_id, job)
-        elif choice == "s":
-            self.batch_series(job_id)
-        elif not choice and job is None:
-            print(format_progress(self.job(job_id)))
-        elif choice:
-            print("可选回车、s、f、a、w 或 r。")
-
-    def batch_series(self, job_id):
-        offset = 0
-        route = f"download-jobs/{quote(job_id, safe='')}/series"
-        while True:
-            page = self.api.get(route, offset=offset, limit=10)
-            print("批次短剧清单")
-            if not page["series"]:
-                print("批次暂时没有短剧。")
-            for number, series in enumerate(page["series"], offset + 1):
-                title = series["title"]
-                status = SERIES_STATUSES.get(series["status"], series["status"])
-                print(f"{number}. {title} · {status}")
-                if series.get("error"):
-                    print(f"   {series['error']}")
-            offset = page["nextOffset"]
-            if offset is None or input("回车看下一页 · 0 返回 > ").strip():
-                return
-
-    def watch(self, job_id):
-        print("每 3 秒查询一次，按 Ctrl+C 返回菜单。")
-        last = None
-        try:
-            while True:
-                job = self.job(job_id)
-                summary = format_progress(job)
-                if summary != last:
-                    print(summary, flush=True)
-                    last = summary
-                metadata_pending = job.get("metadataCounts", {}).get("pending", 0)
-                if job["status"] != "running" and (not metadata_pending or job["status"] in ("paused", "cancelled")):
-                    return
-                time.sleep(3)
-        except KeyboardInterrupt:
-            print("\n已停止观察。")
-
-    def episodes(self, job_id, failed_only):
-        offset = 0
-        displayed = 0
-        while True:
-            job = self.job(job_id, offset=offset, limit=100 if failed_only else 20)
-            failed_count = job["counts"]["failed"] + job.get("metadataCounts", {}).get("failed", 0)
-            if offset == 0:
-                print(format_progress(job))
-                if failed_only and not failed_count:
-                    print("当前没有失败分集。")
-                    return
-            for episode in job["episodes"]:
-                status = episode["status"]
-                metadata_status = episode.get("metadataStatus")
-                if failed_only and metadata_status != "failed" and (status not in ("failed", "stopped") or episode.get("retryAt")):
-                    continue
-                detail = "自动重试" if episode.get("retryAt") else STATUSES.get(status, status)
-                if metadata_status:
-                    detail = f"视频已下载 · 元数据{METADATA_STATUSES.get(metadata_status, metadata_status)}"
-                    if episode.get("metadataStage") == "details":
-                        detail = f"视频与基础资料已就绪 · 评论弹幕{METADATA_STATUSES.get(metadata_status, metadata_status)}"
-                    if episode.get("metadataSkipReason") == "video_missing":
-                        detail = "视频已从原路径移除 · 元数据已跳过"
-                title = f"{episode['title']} · " if episode.get("title") else ""
-                print(f"{title}第 {episode.get('index', '未知')} 集 · {detail}")
-                if episode.get("error"):
-                    print(f"  {episode['error']}")
-                if episode.get("metadataError"):
-                    print(f"  {episode['metadataError']}")
-                displayed += 1
-            offset = job.get("nextOffset")
-            if offset is None or (failed_only and displayed >= failed_count):
-                if not displayed:
-                    print("未找到分集明细。")
-                return
-            if not failed_only and input("回车看下一页 · 0 返回 > ").strip():
-                return
-
-    def retry(self, job_id=None, job=None):
-        job_id = job_id or self.ask_job()
-        if job is None:
-            print(format_progress(self.job(job_id)))
-        if confirm("重试此批次需要处理的失败项"):
-            result = self.api.post(f"download-jobs/{quote(job_id, safe='')}/retry")
-            print(f"重新入队 {result['count']} 集 · 重试元数据 {result.get('metadataCount', 0)} 集 · 重新核对 {result['seriesCount']} 部")
-            if result.get("catalog"):
-                print("已恢复失败的目录扫描。")
-
-    def ask_source(self):
-        choice = input("1 红果 · 2 西饭 · 3 河马 [1] > ").strip() or "1"
-        sources = {"1": "hongguo", "2": "xifan", "3": "hema"}
-        if choice not in sources:
-            raise RuntimeError("来源可选 1、2 或 3。")
-        return sources[choice]
-
-    def browse_results(self, result, category=False):
-        rows = result["results"]
-        print(f"第 {result['page']} 页" if category else f"找到 {len(rows)} 部短剧")
-        for number, row in enumerate(rows, 1):
-            total = f" · {row['total']} 集" if row.get("total") is not None else ""
-            rank = f" · 第 {row['rank']} 名" if row.get("rank") is not None else ""
-            print(f"{number}. {row['title']}{total}{rank} · {row['seriesId']}")
-        if not rows:
-            print("没有找到短剧。")
-        if result.get("error"):
-            print(result["error"])
-        next_hint = " · n 下一页" if category and result.get("nextPage") else ""
-        download_hint = " · d 下载该分类" if category else ""
-        choice = input(f"输入序号选剧{next_hint}{download_hint} · 回车返回 > ").strip().lower()
-        if choice.isascii() and choice.isdecimal() and len(choice) <= len(str(len(rows))):
-            number = int(choice)
-            if 1 <= number <= len(rows):
-                row = rows[number - 1]
-                self.selected_series_id = row["seriesId"]
-                print(f"已选 {row['title']}，在接受剧目 ID 的菜单中输入 s 使用。")
-                return ""
-        if category and choice == "n" and result.get("nextPage"):
-            return choice
-        if category and choice == "d":
-            return choice
-        return ""
-
-    def search(self):
-        source = self.ask_source()
-        keyword = input("搜索关键词 > ").strip()
-        if not keyword:
-            return
-        limit = ask_number("最多返回剧目数（1 至 100）", 20)
-        if limit > 100:
-            raise RuntimeError("最多返回 100 部短剧。")
-        self.browse_results(self.api.get("search", source=source, q=keyword, limit=limit))
-
-    def category(self):
-        source = self.ask_source()
-        if source == "hongguo":
-            categories = [
-                {"slug": "real-drama", "label": "真人剧"},
-                {"slug": "comic-drama", "label": "漫剧"},
-                {"slug": "ai-drama", "label": "AI 剧"},
-            ] + [{**row, "group": "rank"} for row in self.api.get("rankings")["rankings"]]
-        else:
-            categories = self.api.get("categories", source=source)["categories"]
-        if not categories:
-            print("没有可用分类。")
-            return
-        for number, category in enumerate(categories, 1):
-            print(f"{number}. {category['label']}")
-        choice = input("分类序号 · 回车返回 > ").strip()
-        if not choice:
-            return
-        if (not choice.isascii() or not choice.isdecimal() or len(choice) > len(str(len(categories)))
-                or not 1 <= int(choice) <= len(categories)):
-            raise RuntimeError("分类序号无效。")
-        category = categories[int(choice) - 1]
-        query = {"source": source, "category": category["slug"], "page": ask_number("起始页", 1)}
-        def browse():
-            if category.get("group") == "rank":
-                return self.api.get("category-page", **query)
-            if source == "hongguo":
-                return self.api.get("categories", **query)
-            return self.api.get("categories", source=source, genre=query["category"], page=query["page"])
-        result = browse()
-        genres = result.get("genres") or []
-        if source == "hongguo" and category.get("group") != "rank" and genres:
-            print("可选题材  " + " · ".join(f"{genre['label']} [{genre['slug']}]" for genre in genres))
-            genre = input("题材编号 · 回车看全部 > ").strip()
-            if genre:
-                query["genre"] = genre
-                result = browse()
-        while True:
-            action = self.browse_results(result, category=True)
-            if action == "d":
-                limits = self.category_limits()
-                body = {"source": source, "category": category["slug"], "startPage": query["page"], **limits}
-                if query.get("genre"):
-                    body["genre"] = query["genre"]
-                if confirm(f"从第 {query['page']} 页下载{SOURCES[source]}「{category['label']}」"):
-                    self.submit("category-download-jobs", body)
-                return
-            if action != "n":
-                return
-            query["page"] = result["nextPage"]
-            result = browse()
-
-    def rankings(self):
-        listings = self.api.get("rankings")["rankings"]
-        for number, ranking in enumerate(listings, 1):
-            print(f"{number}. {ranking['label']}")
-        choice = input("榜单序号 · 回车返回 > ").strip()
-        if not choice:
-            return
-        if not choice.isascii() or not choice.isdecimal() or len(choice) > 2 or not 1 <= int(choice) <= len(listings):
-            raise RuntimeError("榜单序号无效。")
-        result = self.api.get("rankings", ranking=listings[int(choice) - 1]["slug"])
-        self.browse_results(result)
-
-    def category_limits(self):
-        pages = ask_number("最多扫描页数，0 不限", 1, minimum=0)
-        series = ask_number("最多短剧数，0 不限", 5, minimum=0)
-        limits = {key: value for key, value in (("maxPages", pages), ("maxSeries", series)) if value}
-        if not limits:
-            raise RuntimeError("请至少设置一个扫描上限。")
-        return limits
-
-    def manage(self):
-        job_id = self.ask_job()
-        route = f"download-jobs/{quote(job_id, safe='')}"
-        job = self.job(job_id)
-        print(format_progress(job))
-        if "jobId" in job:
-            self.manage_outputs(route, job)
-            return
-        choice = input("1 暂停 · 2 恢复 · 3 取消 · 4 继续扫分类 · 5 核对更新 · 6 确认补全 > ").strip()
-        controls = {"1": "pause", "2": "resume", "3": "cancel", "5": "check-update"}
-        if choice in controls:
-            if choice == "3" and not confirm("取消本批次后续下载"):
-                return
-            result = self.api.post(f"{route}/{controls[choice]}")
-            status = result["status"]
-            print(f"已提交 · {STATUSES.get(status, status)}")
-        elif choice == "4":
-            scan = job.get("scan") or {}
-            if not scan.get("canContinue"):
-                print("这个批次当前没有可继续扫描的位置。")
-                return
-            body = {"round": scan["round"] + 1, **self.category_limits()}
-            if confirm(f"从已保存的位置开始第 {body['round']} 轮扫描"):
-                self.api.post(f"{route}/continue", body)
-                print("已提交下一轮扫描。")
-        elif choice == "6":
-            preview = job.get("preview") or {}
-            if preview.get("status") != "ready":
-                print("请先核对更新，等状态显示已核对后再确认。")
-                return
-            if confirm(f"提交补全核对中的 {preview['counts']['pending']} 集"):
-                self.api.post(f"{route}/apply-update", {"previewId": preview["id"]})
-                print("已提交补全。")
-        elif choice:
-            print("请输入 1 到 6，或回车返回。")
+            if choice == "?":
+                show_endpoints()
+                continue
+            try:
+                if choice not in BY_NUMBER:
+                    raise ValueError("请输入接口序号，或输入 ? 重显菜单。")
+                self.ask(BY_NUMBER[choice])
+            except (ValueError, OSError, HTTPException) as error:
+                print(f"失败 · {error}")
+            except KeyboardInterrupt:
+                print("\n当前请求已中断。")
 
 
-    def manage_outputs(self, route, job):
-        choice = input("1 检查更新 · 2 执行已核对的更新 · 回车返回 > ").strip()
-        if choice == "1":
-            outputs = self.ask_outputs()
-            if not outputs:
-                return
-            body = {"outputs": outputs}
-            if "metadata" in outputs:
-                body["refreshSeriesMetadata"] = confirm("刷新现有整剧 JSON")
-                body["refreshEpisodeMetadata"] = confirm("刷新现有分集 JSON")
-            result = self.api.post(f"{route}/check-update", body)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        elif choice == "2":
-            preview = job.get("preview") or {}
-            if preview.get("status") != "ready":
-                print("请先完成更新检查。")
-                return
-            print(json.dumps(preview, ensure_ascii=False, indent=2))
-            if confirm("按这份清单执行更新"):
-                body = {"previewId": preview["id"]}
-                planned = (preview.get("options") or {}).get("outputs") or []
-                if len(planned) > 1:
-                    print("可限定本次更新的类型。直接回车使用核对时的范围。")
-                    outputs = self.ask_outputs()
-                    if outputs:
-                        body["outputs"] = outputs
-                result = self.api.post(f"{route}/apply-update", body)
-                if result.get("jobId"):
-                    self.remember_job(result["jobId"])
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-        elif choice:
-            raise RuntimeError("请选择 1 或 2。")
+def query_pair(value):
+    key, sep, val = value.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError("用 NAME=VALUE 指定查询参数。")
+    return key, val
 
 
-def main():
-    parser = argparse.ArgumentParser(description="红果下载服务接口测试与本地元数据补录")
-    parser.add_argument("--url", help="API 基地址，支持 HTTP、HTTPS 和反代路径前缀")
-    parser.add_argument("--token-file", type=Path, help="保存 API 密钥的文件")
-    parser.add_argument("--data-dir", type=Path, help="元数据补录用的 Worker 资料目录")
-    parser.add_argument("--output-dir", type=Path, help="元数据补录用的视频根目录")
-    args = parser.parse_args()
-    port = os.environ.get("HG_PYTHON_SERVICE_PORT", "8080")
-    address = args.url or os.environ.get("HG_API_URL") or f"http://127.0.0.1:{port}"
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="逐项测试与调试 Python /v1 接口")
+    parser.add_argument("--url", help="API 基地址，允许反向代理前缀")
+    parser.add_argument("--token-file", type=Path, help="API 密钥文件")
+    parser.add_argument("--without-token", action="store_true", help="省略鉴权头，用于测试 401")
+    parser.add_argument("--timeout", type=float, default=60, help="请求超时秒数，默认 60")
+    parser.add_argument("--list", action="store_true", help="列出所有可测接口")
+    parser.add_argument("--endpoint", choices=tuple(BY_NAME), help="单次调用指定接口")
+    parser.add_argument("--query", action="append", type=query_pair, default=[], metavar="NAME=VALUE", help="可重复传入查询参数")
+    parser.add_argument("--job-id", help="任务路由中的 ID")
+    parser.add_argument("--body", metavar="JSON", help="POST 原始请求体")
+    parser.add_argument("--idempotency-key", help="提交任务时可重复使用的请求键")
+    parser.add_argument("--expect", type=int, metavar="STATUS", help="期望 HTTP 状态码，例如 400")
+    parser.add_argument("--output", type=Path, help="保存响应，目标文件须不存在")
+    args = parser.parse_args(argv)
+    if args.list:
+        show_endpoints()
+        return 0
+    if args.endpoint is None and (args.query or args.job_id or args.body is not None or args.output is not None
+                                  or args.idempotency_key or args.expect is not None):
+        parser.error("单次请求参数需要 --endpoint。")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout 需要有限正数。")
+    if args.expect is not None and not 100 <= args.expect <= 599:
+        parser.error("--expect 须为 HTTP 状态码。")
     try:
-        api = Api(address)
-    except ValueError:
-        print("接口地址无效，请检查 --url、HG_API_URL 或本地端口。")
+        client = Client(args)
+        if args.endpoint is not None:
+            endpoint = BY_NAME[args.endpoint]
+            if args.body is not None and endpoint.method != "POST":
+                parser.error("--body 仅用于 POST。")
+            client.send(endpoint, args.query, args.body, args.job_id, args.idempotency_key, args.expect,
+                        args.output.expanduser() if args.output is not None else None)
+        else:
+            Console(client).run()
+    except (ValueError, OSError, HTTPException) as error:
+        print(f"失败 · {error}")
         return 1
-
-    print(f"红果下载服务接口测试 · {api.address}")
-    try:
-        Console(api, args).run()
     except (EOFError, KeyboardInterrupt):
         print()
+        return 130 if args.endpoint else 0
     return 0
 
 

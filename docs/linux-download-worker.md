@@ -128,21 +128,27 @@ curl --fail-with-body -sS -H "Authorization: Bearer $HG_PYTHON_SERVICE_TOKEN" ht
 
 ## 交互式接口测试
 
-运行 `python3 scripts/test_api.py`。使用 HTTP 项时保持服务运行。本机默认连接 `http://127.0.0.1:8080` 并读取 `.runtime/api-token`。脚本会按接口地址记住最近一次查询或提交的任务。选择 `4` 后可看摘要、输入 `f` 查看失败分集及错误，或输入 `w` 持续跟踪。选择 `5` 并确认，会请求服务端重试该批次里需要处理的失败项。
+启动服务后运行 `python3 scripts/test_api.py`。菜单每一项测试一个接口或一种文件读取组合，显示请求、HTTP 状态、响应头、耗时和响应内容。POST 需要确认。查询任务状态可取得检查更新的进度和计划，确认后再调用执行更新。
 
-选择 `9` 可查看历史下载批次。每条记录显示提交时间、批次类型、短剧数、分集进度和状态，最新提交排在最前。输入序号进入批次详情，按 `s` 看批次内短剧，或查看分集、失败原因和重试。通过 `n` 和 `p` 翻页，按 `r` 刷新到最新提交。服务重启后仍可读取已经保存的批次。
+| 菜单 | 验收范围 |
+| --- | --- |
+| 1–7 | 健康检查、搜索、分集目录、整剧元数据、单集基础资料、分类和红果榜单。 |
+| 8–12 | 按节目批量提交、任务状态、历史记录、检查更新和执行更新。 |
+| 13–16 | 就绪成品、单集 MP4、单集 JSON 和整剧 JSON。文件可直接读完用于验收，也可保存到指定文件。 |
 
-选择 `10` 可按剧目 ID 补录本机元数据。该项直接读取本地下载记录，单独执行时无需 API 密钥。[按 ID 补录用法](#手动刷新已下载视频的元数据)
-
-搜索和分类列表支持翻页，输入序号可选剧。按 ID 查询或提交整剧时，可手动输入 ID，也可输入 `s` 使用本次会话已选或已查的短剧。直接回车返回菜单。按分类提交时可限制扫描页数和短剧数。批次管理支持暂停、恢复、取消、继续扫分类和增量核对。完成核对后可选择确认补全。
-
-接口对外部署后，可从其他机器指定 API 基地址和对应密钥文件。地址可包含反向代理的路径前缀。
+默认连接 `http://127.0.0.1:8080`，密钥从 `HG_PYTHON_SERVICE_TOKEN` 或本地 `.runtime/api-token` 获取，也可以传 `--token-file`。远端地址可含反向代理前缀。使用 HTTPS 时会验证服务端证书。
 
 ```bash
+python3 scripts/test_api.py --list
 python3 scripts/test_api.py --url https://api.example.com/hg --token-file ./api-token
+python3 scripts/test_api.py --endpoint search --query q=短剧 --query source=hongguo --query limit=5
+python3 scripts/test_api.py --endpoint rankings --query page=2 --expect 400
+python3 scripts/test_api.py --endpoint health --without-token --expect 401
+python3 scripts/test_api.py --endpoint submit-job --body '{"source":"hongguo","seriesIds":["7609630308928867352"],"outputs":["metadata"]}' --idempotency-key sample-metadata --expect 202
+python3 scripts/test_api.py --endpoint job --job-id "$JOB_ID"
 ```
 
-也可通过 `HG_API_URL` 和 `HG_PYTHON_SERVICE_TOKEN` 提供地址和密钥。脚本使用同一组 `/v1` HTTP 路由，并验证 HTTPS 证书。
+单次模式使用 `--expect` 验证指定状态码。调用失败、状态不符或响应校验失败时退出码为 1。重复提交同一幂等键时可将 `--expect` 改为 `200`。成品使用 `--output` 保存，目标文件须不存在。
 
 ## 下载四个红果热播榜
 
@@ -580,21 +586,11 @@ SQLite 保留每次提交的交付记录和正在处理的任务。启动时仅�
 
 分集评论每次通过单集评论接口最多采集 5 页，每页请求 20 条，遇到末页或游标停止变化时提前结束。评论的 `total` 是上游报告数，`captured_count` 是去重后实际保存数。页数达到上限且仍有更多评论时，记录 `limited: true` 和 `stop_reason: page_limit`。补采中途失败时，已保存的官方评论和本轮取得的官方评论合并去重。没有可用的官方评论时可使用官网预览。公开数据请求失败时，JSON 中会记录 `code`，以及可用的 `stage`、`http_status` 或 `network_failure`。服务重启后可以重试此前读取失败的公开资料，已经校验的视频和已采集的弹幕可继续复用。
 
-### 交互验收脚本
-
-启动 Python API 和 Node Worker 后运行 `python3 scripts/test_api.py --url http://127.0.0.1:8080`。脚本使用 `HG_PYTHON_SERVICE_TOKEN`，也支持从 `--token-file` 读取密钥。
-
-- 菜单 1、2、6、7、11、12、13 验收健康检查、分集目录、搜索、分类、榜单、整剧元数据和单集基础资料。
-- 菜单 3 可提交一部或多部剧，并选择仅介质、仅元数据或两者。菜单 4 查询进度，菜单 9 查询任务历史。
-- 菜单 8 先发起核对并预览更新，再确认执行。新版任务返回新的任务 ID。
-- 菜单 14 查询成品就绪列表，菜单 15 选择单集 MP4、单集 JSON 或整剧 JSON 并保存到本地。
-- 菜单 5 保留旧批次重试，菜单 10 保留本地补录与预览。
-
 ### 手动刷新已下载视频的元数据
 
-运行 `python3 scripts/test_api.py`，选择 `10` 并输入已下载短剧的完整剧目 ID。输入 `p` 预览、按回车补录，或输入 `q` 返回。补录只处理指定短剧。Python 直接调用本机元数据模块读取 SQLite，复用 Worker 的取数和校验逻辑。读取上游数据仍需要网络连接。已登记为就绪的 JSON 使用菜单 8 发起更新。
+在项目根目录设置 `SERIES_ID` 后，运行 `node src/native/refresh-metadata.js --series-id="$SERIES_ID" --dry-run` 预览，正式补录移除 `--dry-run`。命令只处理指定短剧，从本机 SQLite 查找下载记录。已在台账登记为就绪的 JSON 通过 API 检查和执行更新。 [接口测试用法](#交互式接口测试)
 
-使用服务的 `HG_DOWNLOAD_SERVICE_DATA` 和 `HG_DOWNLOAD_SERVICE_OUTPUT` 环境变量，或者显式传 `--data-dir` 和 `--output-dir`。默认使用项目下的 `state/` 和 `downloads/`。系统安装的 Node.js 24+ 和 FFprobe 可直接复用，Linux 也会查找一键脚本安装到 `.runtime/` 的工具。Windows 上可用 `python` 执行同一个脚本并传入相同参数。
+使用服务的 `HG_DOWNLOAD_SERVICE_DATA` 和 `HG_DOWNLOAD_SERVICE_OUTPUT` 环境变量，也可显式传 `--data-dir` 和 `--output-dir`。默认使用项目下的 `state/` 和 `downloads/`。运行时要求 Node.js 24+ 和 FFprobe。使用一键安装时可将 `setup.sh --install-only` 打印的工具目录加入 PATH。
 
 正式补录前停止使用同一资料目录的 Worker，保证只有一个进程写入元数据。预览只核对本地记录和文件，可在 Worker 运行时执行。正式补录复用 [红果请求限速](#红果请求限速) 和同一 SQLite 的 `429` 冷却。若部署使用自定义速率，从设置了相同限速变量的终端运行补录。脚本逐集打印进度，并更新 SQLite 分集任务的元数据状态。来源暂不可用时保留先前已成功取得的资料，弹幕与已存记录合并。统计单独显示限流延期、来源受限、部分采集、读取错误和写入失败。遇到冷却可按提示时间重新补录。
 

@@ -3,8 +3,8 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -173,62 +173,68 @@ class ServiceTest(unittest.TestCase):
                 db.commit()
                 artifacts = LocalArtifacts(database, root)
                 with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
-                    api = test_api.Api(f"http://127.0.0.1:{port}")
-                    api.token = "front-test"
-                    console = test_api.Console(api, Namespace(token_file=None))
+                    base = ["--url", f"http://127.0.0.1:{port}"]
                     downloaded = root / "saved.mp4"
-                    with patch("builtins.input", side_effect=["14", sid, "15", sid, "1", episode_id, str(downloaded), "0"]), \
-                            patch("builtins.print") as printed:
-                        console.run()
-                    result = json.loads(next(call.args[0] for call in printed.call_args_list if call.args[0].startswith("{")))
-                    self.assertEqual(result["episodes"], [
-                        {"index": 1, "episodeId": episode_id, "mediaReady": True, "metadataReady": False},
-                    ])
+                    with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), \
+                            patch("builtins.input", side_effect=["13", sid, "", "14", "", episode_id, str(downloaded), "0"]), \
+                            redirect_stdout(StringIO()) as output:
+                        self.assertEqual(test_api.main(base), 0)
+                    self.assertIn('"mediaReady": true', output.getvalue())
+                    self.assertIn('"metadataReady": false', output.getvalue())
+                    self.assertIn("已保存", output.getvalue())
+                    self.assertNotIn("front-test", output.getvalue())
                     self.assertEqual(downloaded.read_bytes(), VIDEO)
-                    query = {"seriesId": sid, "episodeId": episode_id, "type": "media"}
-                    with self.assertRaises(FileExistsError):
-                        api.download_file("artifacts/file", downloaded, **query)
+                    query = ["--query", f"seriesId={sid}", "--query", f"episodeId={episode_id}"]
+                    single = [*base, "--endpoint", "artifact-media", *query]
+                    with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
+                        self.assertEqual(test_api.main([*single, "--output", str(downloaded)]), 1)
                     media.unlink()
                     media.symlink_to(downloaded)
-                    with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
-                        api.download_file("artifacts/file", root / "bad-copy.mp4", **query)
+                    with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
+                        self.assertEqual(test_api.main([*single, "--expect", "404"]), 0)
+                        self.assertEqual(test_api.main(single), 1)
+                        self.assertEqual(test_api.main([*base, "--endpoint", "artifacts", "--expect", "400"]), 0)
                     db.execute("UPDATE artifacts SET status='deleted' WHERE kind='media'")
                     db.commit()
-                    self.assertEqual(api.get("artifacts", source="hongguo", seriesId=sid)["episodes"], [])
+                    with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()) as output:
+                        self.assertEqual(test_api.main([*base, "--endpoint", "artifacts", "--query", "source=hongguo",
+                                                       "--query", f"seriesId={sid}"]), 0)
+                    self.assertIn('"episodes": []', output.getvalue())
 
 
-class MetadataConsoleTest(unittest.TestCase):
-    def test_menu_preview_uses_the_supplied_id_without_an_api_request(self):
-        series_id = "7609630308928867352"
-        with patch("sys.argv", ["test_api.py", "--url", "http://127.0.0.1:1"]), \
-                patch("builtins.input", side_effect=["10", series_id, "p", "0"]), \
-                patch("builtins.print"), \
-                patch.object(test_api.Api, "request") as request, \
-                patch.object(test_api, "metadata_runtime", return_value=("node", {})), \
-                patch.object(test_api.subprocess, "run", return_value=Namespace(returncode=0)) as run:
-            self.assertEqual(test_api.main(), 0)
-        request.assert_not_called()
-        command = run.call_args[0][0]
-        self.assertEqual(command[0], "node")
-        self.assertTrue(command[1].endswith("refresh-metadata.js"))
-        self.assertEqual(command[2:], [f"--series-id={series_id}", "--dry-run"])
+class ApiConsoleTest(unittest.TestCase):
+    def test_single_command_shows_proxy_route_and_expected_auth_failure(self):
+        with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"))) as port:
+            with redirect_stdout(StringIO()) as output:
+                result = test_api.main(["--url", f"http://127.0.0.1:{port}/hg/v1", "--endpoint", "search",
+                                        "--query", "q=测试 剧", "--query", "limit=5", "--without-token", "--expect", "401"])
+        self.assertEqual(result, 0)
+        self.assertIn("/hg/v1/search?q=%E6%B5%8B%E8%AF%95+%E5%89%A7&limit=5", output.getvalue())
+        self.assertIn("HTTP 401", output.getvalue())
 
-    def test_menu_can_refresh_a_selected_series_without_loading_a_token(self):
-        api = test_api.Api("http://127.0.0.1:8080")
-        options = Namespace(token_file=None)
-        console = test_api.Console(api, options)
-        console.selected_series_id = "7609630308928867352"
-        with patch("builtins.input", side_effect=["10", "s", "", "0"]), \
-                patch("builtins.print"), \
-                patch.object(test_api, "read_api_token") as token, \
-                patch.object(test_api, "refresh_metadata", return_value=0) as refresh:
-            console.run()
-        token.assert_not_called()
-        refresh.assert_called_once_with(console.selected_series_id, options, preview=False)
+    def test_menu_submits_only_selected_endpoint_and_requires_confirmation(self):
+        sid = "7609630308928867352"
+        prompts = ["8", f"{sid},7609630308928867353", "", "media,metadata", ""]
+        with patch("builtins.input", side_effect=[*prompts, "n", *prompts, "y", "test-key", "0"]), \
+                patch.object(test_api.Client, "send", return_value={"jobId": JOB}) as send, redirect_stdout(StringIO()):
+            self.assertEqual(test_api.main(["--url", "http://127.0.0.1:1"]), 0)
+        endpoint, query, body, job_id, key = send.call_args.args
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(endpoint.name, "submit-job")
+        self.assertEqual(query, [])
+        self.assertEqual(json.loads(body), {"source": "hongguo", "seriesIds": [sid, "7609630308928867353"],
+                                           "outputs": ["media", "metadata"]})
+        self.assertIsNone(job_id)
+        self.assertEqual(key, "test-key")
 
-    def test_cancel_returns_to_menu_without_refreshing(self):
-        console = test_api.Console(test_api.Api("http://127.0.0.1:8080"), Namespace(token_file=None))
-        with patch("builtins.input", side_effect=["10", "7609630308928867352", "q", "0"]), \
-                patch("builtins.print"), patch.object(test_api, "refresh_metadata") as refresh:
-            console.run()
-        refresh.assert_not_called()
+    def test_check_and_apply_are_independent_requests_with_saved_preview_id(self):
+        preview = "3c555eea-c58a-4ec3-9419-431feee91296"
+        prompts = ["11", JOB, "metadata", "true", "false", "y", "12", "", "", "metadata", "y", "0"]
+        with patch("builtins.input", side_effect=prompts), redirect_stdout(StringIO()), \
+                patch.object(test_api.Client, "send", side_effect=[{"previewId": preview}, {"jobId": "b" * 64}]) as send:
+            self.assertEqual(test_api.main([]), 0)
+        check, apply = [call.args for call in send.call_args_list]
+        self.assertEqual((check[0].name, check[3]), ("check-update", JOB))
+        self.assertEqual(json.loads(check[2]), {"outputs": ["metadata"], "refreshSeriesMetadata": True, "refreshEpisodeMetadata": False})
+        self.assertEqual((apply[0].name, apply[3]), ("apply-update", JOB))
+        self.assertEqual(json.loads(apply[2]), {"previewId": preview, "outputs": ["metadata"]})
