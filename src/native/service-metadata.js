@@ -3,6 +3,7 @@ const hongguo = require('./hongguo');
 const { readEpisodeDirectory } = require('./selection-batch');
 const { fetchPublicDetails } = require('./public-details');
 const { buildSeriesMetadata } = require('./download-metadata');
+const { RATE_LIMITED, throwIfAborted } = require('./request-signal');
 
 async function readSeriesMetadata({ source, seriesId, directory, refresh = false }) {
   const details = source === 'hongguo'
@@ -18,10 +19,21 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
 }
 
 async function readEpisodeMetadata({ source, seriesId, episodeId, signal }) {
-  const directory = source === 'hongguo'
-    ? await hongguo.fetchAppEpisodeDetails(seriesId, { signal })
-    : await hongguo.fetchEpisodeList(seriesId);
-  readEpisodeDirectory(directory, seriesId);
+  let directory;
+  if (source === 'hongguo') {
+    try {
+      const details = await hongguo.fetchAppEpisodeDetails(seriesId, { signal });
+      readEpisodeDirectory(details, seriesId);
+      directory = details;
+    } catch (error) {
+      throwIfAborted(signal);
+      if ([RATE_LIMITED, 'ERR_CANCELED', 'SECURITY_BLOCKED'].includes(error?.code)) throw error;
+    }
+  }
+  if (!directory) {
+    directory = await hongguo.fetchEpisodeList(seriesId);
+    readEpisodeDirectory(directory, seriesId);
+  }
   const episode = directory.episodes.find(row => String(row.vid) === episodeId);
   if (!episode) throw Object.assign(new Error('该剧目录中未找到指定分集'), { code: 'EPISODE_NOT_FOUND' });
   return {

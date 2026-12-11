@@ -48,6 +48,8 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
   const seen = new Set(), results = [];
   const playableSeries = item => {
     const contentType = item?.content_type == null ? 1004 : Number(item.content_type);
+    // The short-drama tab can label regular series as 1 instead of 1004.
+    if (contentType === 1) return /^[1-9]\d{5,29}$/.test(String(item?.series_id || ''));
     if (![1003, 1004].includes(contentType)) return false;
     if (contentType === 1003) {
       const albumId = String(item?.album_info?.album_id_str || item?.album_info?.album_id || '');
@@ -60,7 +62,7 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
     const video = (Array.isArray(cell?.video_data) ? cell.video_data : []).find(playableSeries);
     // Header/ad/search-suggestion cells have no video_data; their book_id is not a drama.
     if (!video) continue;
-    const contentType = String(video.content_type ?? 1004);
+    const contentType = Number(video.content_type) === 1003 ? '1003' : '1004';
     const album = contentType === '1003' ? video.album_info || {} : {};
     const seriesId = String(contentType === '1003' ? album.album_id_str || album.album_id : video.series_id);
     const title = cleanTitle(cell?.search_high_light?.title?.text || album.title || video.title || cell?.cell_name || '');

@@ -2561,12 +2561,19 @@ function serviceDownloadBackend(state) {
       const channel = source === 'hongguo' && getCurrentSettings().search_app_enabled === true ? 'app' : 'web';
       const scope = { source, limit };
       try {
-        const result = await managedRequestOperation({ operation: 'search', signal }, () => {
+        const result = await managedRequestOperation({ operation: 'search', signal }, async () => {
           const deadline = requestTime() + 20000;
-          return seriesSearch.searchTopSeries(
-            (page, cursor) => searchAtSource(keyword, { source, page, channel, cursor, deadline }),
+          const searchChannel = selected => seriesSearch.searchTopSeries(
+            (page, cursor) => searchAtSource(keyword, { source, page, channel: selected, cursor, deadline }),
             { limit, deadline, signal },
           );
+          try { return await searchChannel(channel); }
+          catch (error) {
+            throwIfAborted(signal);
+            if (source !== 'hongguo' || [RATE_LIMITED, 'ERR_CANCELED', 'SECURITY_BLOCKED'].includes(error?.code)
+              || requestTime() >= deadline) throw error;
+            return searchChannel(channel === 'web' ? 'app' : 'web');
+          }
         });
         return { ...scope, success: true, partial: result.partial, total: result.total,
           results: result.results.map(row => ({

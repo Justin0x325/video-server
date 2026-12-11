@@ -95,6 +95,17 @@ test('short-drama results remain visible while episode count is not filled yet',
   assert.equal(result.results[0].episode_count, 0);
 });
 
+test('accepts current regular dramas marked as type 1 without accepting standalone clips', () => {
+  const result = parseSearchPayload({ ...payload, search_tabs: [{ ...payload.search_tabs[0], data: [
+    { video_data: [{ vid: '7710505458045291545', series_id: '7710503618658454553', title: '初见玫瑰',
+      content_type: 1, episode_cnt: 78 }] },
+    { video_data: [{ vid: '7710505458045291546', series_id: '0', title: '独立视频', content_type: 1 }] },
+  ] }] });
+  assert.deepEqual(result.results.map(row => [row.series_id, row.content_type, row.episode_count]), [
+    ['7710503618658454553', '1004', 78],
+  ]);
+});
+
 test('the signed request uses branch-0 search headers and carries the keyword', async () => {
   let captured;
   const result = await searchApp('测试短剧', { request: async (signed, deadline) => {

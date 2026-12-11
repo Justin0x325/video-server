@@ -57,6 +57,72 @@ test('top search stops on upstream exhaustion and reports later failures as part
   }, options), { results, total: 1, partial: true, error: '来源重复返回同一页搜索结果' });
 });
 
+test('Hongguo search starts the fallback at page one and keeps partial results and cooldowns on their original channel', async t => {
+  const { managedRequestOperation, RATE_LIMITED, requestTime, throwIfAborted } = require('./request-signal');
+  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
+  const calls = [];
+  const cursor = { next_offset: 1 };
+  const backend = vm.runInNewContext(source.slice(source.indexOf('function serviceDownloadBackend('),
+    source.indexOf('const batchActions =')) + '; serviceDownloadBackend({});', {
+    getCurrentSettings: () => ({}), managedRequestOperation, RATE_LIMITED, requestTime, throwIfAborted,
+    safeErrorText: String, seriesSearch: require('./series-search'),
+    async searchAtSource(keyword, { channel, page, cursor: token }) {
+      calls.push([channel, page, token]);
+      if (keyword === 'cooldown') throw Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED, retryAt: 2000000000000 });
+      if (channel === 'web' && (keyword === 'fallback' || page === 2)) throw new Error('HTTP 444');
+      return { success: true, results: [{ series_id: String(page), series_title: `Fixture ${page}` }], hasMore: page === 1, cursor };
+    },
+  });
+  const token = 'search-fallback-test';
+  const server = await startDownloadService({ token, port: 0, root: os.tmpdir() }, backend);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const search = keyword => fetch(`http://127.0.0.1:${server.address().port}/v1/search?source=hongguo&q=${keyword}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  let response = await search('fallback');
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).results.map(row => row.seriesId), ['1', '2']);
+  assert.deepEqual(calls.splice(0), [['web', 1, null], ['app', 1, null], ['app', 2, cursor]]);
+
+  response = await search('partial');
+  assert.equal(response.status, 200);
+  const partial = await response.json();
+  assert.equal(partial.partial, true);
+  assert.deepEqual(partial.results.map(row => row.seriesId), ['1']);
+  assert.deepEqual(calls.splice(0), [['web', 1, null], ['web', 2, cursor]]);
+
+  response = await search('cooldown');
+  assert.equal(response.status, 502);
+  assert.equal((await response.json()).retryAt, 2000000000000);
+  assert.deepEqual(calls, [['web', 1, null]]);
+});
+
+test('Hongguo episode basics use the directory when App details are rejected and preserve the App count when available', async t => {
+  const hongguo = require('./hongguo');
+  const { readEpisodeMetadata } = require('./service-metadata');
+  const { RATE_LIMITED } = require('./request-signal');
+  const seriesId = '7609630308928867352', episodeId = '7609630308928867353';
+  const episode = { vid: episodeId, vid_index: 2, title: 'Fixture', locked: true };
+  let appError = Object.assign(new Error('fixture business refusal'), { code: 'BUSINESS_REJECTED' });
+  let fallbackCalls = 0;
+  t.mock.method(hongguo, 'fetchAppEpisodeDetails', async () => {
+    if (appError) throw appError;
+    return { series_id: seriesId, episodes: [{ ...episode, like_count: 12 }] };
+  });
+  t.mock.method(hongguo, 'fetchEpisodeList', async () => {
+    fallbackCalls++;
+    return { series_id: seriesId, episodes: [episode] };
+  });
+  const request = { source: 'hongguo', seriesId, episodeId };
+  assert.deepEqual(await readEpisodeMetadata(request), { ...request, index: 2, title: 'Fixture', locked: true, likeCount: null });
+  await assert.rejects(readEpisodeMetadata({ ...request, episodeId: '7609630308928867354' }), { code: 'EPISODE_NOT_FOUND' });
+  appError = null;
+  assert.equal((await readEpisodeMetadata(request)).likeCount, 12);
+  appError = Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED });
+  await assert.rejects(readEpisodeMetadata(request), { code: RATE_LIMITED });
+  assert.equal(fallbackCalls, 2);
+});
+
 test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
   const axios = require('axios');
   const { createRequestScheduler, installRequestScheduler, managedRequestOperation } = require('./hongguo-request-scheduler');

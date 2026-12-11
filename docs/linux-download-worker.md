@@ -250,13 +250,13 @@ curl --get 'http://127.0.0.1:8080/v1/search' \
 | `502` | 查询失败或 Worker 不可用。若响应含 `code: "UPSTREAM_RATE_LIMITED"`，按 `retryAt` 所示的 Unix 毫秒时间戳安排重试。 |
 | `503` | 请求等待超时，返回 `code: "UPSTREAM_REQUEST_TIMEOUT"`。 |
 
-页码、游标和搜索通道由 Worker 管理。红果默认使用官网搜索，服务设置 `search_app_enabled` 为 `true` 时使用 App 搜索。该查询直接使用选定的关键词和通道。
+页码、游标和搜索通道由 Worker 管理。红果默认先使用官网搜索，服务设置 `search_app_enabled` 为 `true` 时先使用 App 搜索。首选通道失败且尚未取得结果时，可以在剩余预算内切换一次，并从第一页重新搜索。已有结果后发生分页失败时返回部分结果。收到限流或安全校验错误时按原错误返回。
 
 **`GET /v1/search` 的上游映射**
 
 | `source` | Worker 的上游请求 |
 | --- | --- |
-| `hongguo` | 官网默认使用 `GET https://hongguoduanju.com/api/search/result`。启用 App 搜索后使用 `GET https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v`。 |
+| `hongguo` | 官网使用 `GET https://hongguoduanju.com/api/search/result`。App 使用 `GET https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v`。 |
 | `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/search/getSearchList` |
 | `hema` | `POST https://www.kuaikaw.cn/seo/video/6007` |
 
@@ -312,7 +312,7 @@ curl --get 'http://127.0.0.1:8080/v1/series' \
 
 | `source` | 单集基础资料对应的上游请求 |
 | --- | --- |
-| `hongguo` | `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/`，从返回的分集中按 ID 取指定一集。 |
+| `hongguo` | 优先请求 `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/`。App 详情不可用时复用现有分集目录，从中按 ID 取指定一集。目录未提供点赞数时返回 `likeCount: null`。 |
 | `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo`，从 `episodeList` 取指定一集的目录字段。 |
 | `hema` | `GET https://www.kuaikaw.cn/drama/{bookId}`，从页面的 `chapterList` 取指定一集的目录字段。 |
 
