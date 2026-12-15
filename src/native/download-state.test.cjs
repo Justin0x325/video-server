@@ -8,35 +8,20 @@ const { DOWNLOAD_STATE_FILE, openDownloadState } = require('./download-state');
 const { createBatchRunner } = require('./batch-runner');
 const { readEpisodeDirectory } = require('./selection-batch');
 
-test('service history paginates persisted batches without shifting when new jobs arrive', t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-history-'));
-  const file = path.join(directory, DOWNLOAD_STATE_FILE);
-  let state = openDownloadState(file);
-  t.after(() => { state.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const batch = (id, kind = 'service') => ({ id, origin: { kind }, phase: 'settled' });
-  const first = batch('first'), second = batch('second'), third = batch('third');
-  state.createBatch(first, []);
-  state.createBatch(batch('desktop', 'desktop'), []);
-  state.createBatch(second, []);
-  const processed = { seriesId: '111', title: '已处理' };
-  const failed = { seriesId: '222', title: '核对失败' };
-  state.createBatch(third, [{ item: processed }, { item: failed }]);
-  state.saveItem(third.id, { item: processed, offset: 0, status: 'submitted' });
-  state.saveItem(third.id, { item: failed, offset: 0, status: 'failed', error: '目录暂不可用' });
-  const page = state.listServiceBatches({ limit: 2 });
-  assert.deepEqual(page.batches, [third, second]);
-  const newest = batch('newest');
-  state.createBatch(newest, []);
-  state.saveBatch({ ...first, paused: true });
-  state.close();
-  state = openDownloadState(file);
-  assert.deepEqual(state.listServiceBatches({ limit: 2, before: page.nextBefore }), {
-    batches: [{ ...first, paused: true }], nextBefore: null,
-  });
-  assert.deepEqual(state.listServiceBatches({ limit: 2 }).batches, [newest, third]);
-  assert.deepEqual(state.listServiceBatches({ limit: 2, before: 1 }), { batches: [], nextBefore: null });
-  assert.deepEqual(state.listBatchItems(third.id, 1, 1), [{ item: failed, status: 'failed', error: '目录暂不可用' }]);
-  assert.deepEqual(state.listItems(third.id, 1, 0), [processed]);
+test('service batches use offset paging and keep persisted programme membership', () => {
+  const state = openDownloadState(':memory:');
+  try {
+    const first = { id: 'first', origin: { kind: 'service' } };
+    const second = { id: 'second', origin: { kind: 'service' } };
+    const item = { seriesId: '123', source: 'hongguo' };
+    state.createBatch(first, []);
+    state.createBatch(second, [{ item }]);
+    state.createBatch({ id: 'internal', origin: { kind: 'automatic' } }, []);
+    assert.deepEqual(state.serviceBatchPage(0, 1), [second]);
+    assert.deepEqual(state.serviceBatchPage(1, 1), [first]);
+    assert.deepEqual(state.serviceBatchPage(2, 1), []);
+    assert.deepEqual(state.listBatchItems(second.id, 1, 0)[0].item, item);
+  } finally { state.close(); }
 });
 
 test('a new attempt excludes historical memberships and retains current sharing across restart', t => {
@@ -142,110 +127,6 @@ test('migrates delivered metadata and keeps it with the original batch across ne
   state = openDownloadState(file);
   assert.deepEqual(state.completedTaskMetadata('new').get(task.id), failure);
   assert.deepEqual(state.completedTaskMetadata('failed').get(task.id), failure);
-  state.tasks.update([{ ...task, metadata: { status: 'pending', stage: 'details' } }]);
-  assert.equal(state.retryTaskMetadata('new', task.id), true);
-  assert.equal(state.completedTaskMetadata('new').has(task.id), false);
-  state.tasks.update([{ ...task, metadata: { status: 'completed' } }]);
-  assert.deepEqual(state.completedTaskMetadata('new').get(task.id), { status: 'completed' });
-  assert.deepEqual(state.completedTaskMetadata('failed').get(task.id), failure);
-});
-
-test('retry preserves the confirmed scope and reports changes to confirmed episodes once', async t => {
-  const state = openDownloadState(':memory:');
-  t.after(() => state.close());
-  const item = { seriesId: '111' };
-  const historical = { seriesId: '222' };
-  const preview = { id: 'p', status: 'applying', counts: { pending: 2 } };
-  const job = { id: 'batch', run: 'apply', phase: 'submit', preview, trackEpisodes: true };
-  state.createBatch(job, [{ item }, { item: historical }]);
-  state.saveItem(job.id, { item: historical, status: 'failed', offset: 0 });
-  state.commitCheck(job, item, [['e2', 2], ['old-e3', 3]]);
-  state.applyCheck(job);
-  const episode = (vid, vid_index) => ({ vid, vid_index });
-  const offered = [];
-  let offline = true;
-  const worker = createBatchRunner({ state, canWork: () => true, capacity: () => 5, episodeDirectory: readEpisodeDirectory,
-    async readDetail() {
-      if (offline) throw new Error('simulated directory failure');
-      return { series_id: item.seriesId, episodes: [episode('e1', 1), episode('e2', 2), episode('new-e3', 3), episode('e4', 4)] };
-    },
-    async admit(_job, _entry, episodes) {
-      offered.push(...episodes.map(ep => ep.vid));
-      return { taskIds: ['cached-e2'], count: 0, admissions: [{ taskId: 'cached-e2', kind: 'existing' }] };
-    }, onChange() {}, onFailure: assert.fail });
-  while (await worker.step()) {}
-  assert.equal(state.getBatch(job.id).preview.status, 'applied');
-  assert.equal(state.countItems(job.id).failed, 2);
-  assert.equal(state.beginUpdate({ ...state.getBatch(job.id), phase: 'submit' }, true, preview.id), 1);
-  offline = false;
-  while (await worker.step()) {}
-  assert.deepEqual(offered, ['e2']);
-  assert.equal(state.countItems(job.id).failed, 1);
-  assert.equal(state.episodeCounts(state.getBatch(job.id)).existing, 1);
-  assert.equal(state.getBatch(job.id).preview.skipped, 1);
-  assert.deepEqual(state.getBatch(job.id).preview.skippedEpisodes, [{ seriesId: '111', vid: 'old-e3', index: 3 }]);
-});
-
-test('resumes a persisted update check and applies only the episode identity confirmed by that check', async t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-update-check-'));
-  const file = path.join(directory, DOWNLOAD_STATE_FILE);
-  let state = openDownloadState(file);
-  t.after(() => { state.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const id = 'update';
-  const preview = { id: 'check', status: 'checking', checked: 0, seriesFailed: 0, counts: { existing: 0, pending: 0 } };
-  const first = { seriesId: '111', title: 'Existing' };
-  const second = { seriesId: '222', title: 'Missing' };
-  const job = { id, run: 'original', phase: 'check', preview, paused: false, trackEpisodes: true };
-  state.createBatch(job, [{ item: first }, { item: second }]);
-  for (const item of [first, second]) state.commitItem(id, { item, offset: 1, status: 'submitted' }, [], 0, [], [1]);
-  state.beginCheck(job);
-  const inspected = [], accepted = [];
-  let capacity = 0;
-  let checkpointStarted, finishInspection;
-  const inspectionStarted = new Promise(resolve => { checkpointStarted = resolve; });
-  const runner = () => createBatchRunner({ state, canWork: () => true, capacity: () => capacity,
-    episodeDirectory: readEpisodeDirectory,
-    async inspect(_job, item) {
-      inspected.push(item.seriesId);
-      if (item.seriesId === second.seriesId && inspected.length === 2) {
-        checkpointStarted();
-        await new Promise(resolve => { finishInspection = resolve; });
-      }
-      return item.seriesId === first.seriesId ? { counts: { existing: 1, pending: 0 }, pending: [] }
-        : { counts: { existing: 1, pending: 1 }, pending: [['222:2', 2]] };
-    },
-    async readDetail(item) {
-      return { series_id: item.seriesId, episodes: [1, 2, 3].map(i => ({ vid: `${item.seriesId}:${i}`, vid_index: i })) };
-    },
-    async admit(_job, entry, episodes) {
-      accepted.push([entry.item.seriesId, episodes.map(episode => episode.vid)]);
-      return { taskIds: episodes.map(episode => episode.vid), count: episodes.length };
-    }, onChange() {}, onFailure: assert.fail });
-  await runner().step();
-  assert.equal(state.getBatch(id).preview.checked, 1);
-  state.close();
-  state = openDownloadState(file);
-  const continued = runner();
-  const interrupted = continued.step();
-  await inspectionStarted;
-  state.saveBatch({ ...state.getBatch(id), paused: true, controlRevision: 1 });
-  state.saveBatch({ ...state.getBatch(id), paused: false, controlRevision: 2 });
-  finishInspection();
-  assert.equal(await interrupted, false);
-  assert.equal(state.getBatch(id).preview.checked, 1);
-  while (await continued.step()) {}
-  const checked = state.getBatch(id);
-  assert.deepEqual(inspected, ['111', '222', '222']);
-  assert.deepEqual(checked.preview.counts, { existing: 2, pending: 1 });
-  assert.equal(checked.preview.status, 'ready');
-  assert.deepEqual(state.taskIds(id), []);
-  assert.equal(state.applyCheck({ ...checked, run: 'apply', phase: 'submit', preview: { ...checked.preview, status: 'applying' } }), 1);
-  capacity = 10;
-  while (await continued.step()) {}
-  assert.deepEqual(accepted, [['222', ['222:2']]]);
-  assert.equal(state.getBatch(id).preview.status, 'applied');
-  assert.deepEqual(state.taskBatches('222:2'), [id]);
-  assert.deepEqual(state.knownEpisodes(id, '222'), [1, 2]);
 });
 
 test('preserves a partially selected category page after restart and never counts the same show twice', async t => {
@@ -288,7 +169,7 @@ test('preserves a partially selected category page after restart and never count
   assert.equal(finished.scan.stopReason, 'repeated_pages');
   assert.equal(finished.scan.nextPage, null);
   assert.equal(finished.scan.selected, 3);
-  assert.deepEqual(state.listItems(id, 10, 0).map(item => item.seriesId), ['1', '2', '3']);
+  assert.deepEqual(state.listBatchItems(id, 10, 0).map(({ item }) => item.seriesId), ['1', '2', '3']);
 });
 
 test('retains category items and a retriable position if a later page stays unavailable', async t => {
@@ -339,7 +220,7 @@ test('migrates legacy downloads once and saves a batch of tasks larger than the 
   assert.equal(store.getTasks().some(row => row.id === 'episode-1'), false);
 });
 
-test('resumes a staged batch after its tasks commit but before its checkpoint, and checks the remote update', async t => {
+test('resumes a staged batch after its tasks commit but before its checkpoint, and finishes submission', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-batch-run-'));
   const file = path.join(directory, DOWNLOAD_STATE_FILE);
   let state = openDownloadState(file);
@@ -405,20 +286,6 @@ test('resumes a staged batch after its tasks commit but before its checkpoint, a
   assert.equal(state.getBatch('id').phase, 'settled');
   assert.equal(state.taskIds('id').length, 470);
   assert.equal(recorded.size, 470);
-  count = 471;
-  state.beginUpdate({ ...state.getBatch('id'), run: 'second', phase: 'catalog', page: 1, admitted: 0,
-    update: { run: 'second', newSeries: 0, newEpisodes: 0, untrackedSeries: 0 } }, false);
-  await run.step();
-  assert.equal(state.getBatch('id').page, 2);
-  await run.step();
-  while (await run.step()) {}
-  assert.equal(state.countItems('id').submitted, 2);
-  assert.equal(state.taskIds('id').length, 473);
-  assert.equal(state.getBatch('id').admitted, 3);
-  assert.deepEqual(state.getBatch('id').lastUpdate, {
-    run: 'second', newSeries: 1, newEpisodes: 3, untrackedSeries: 0,
-    checkedAt: state.getBatch('id').finishedAt, failedSeries: 0,
-  });
 });
 
 test('records distinct reused and downloaded episodes across checkpoint replay and update rounds', t => {
@@ -449,7 +316,7 @@ test('records distinct reused and downloaded episodes across checkpoint replay a
   assert.equal(state.taskIds(job.id).length, 4);
 
   const next = { ...state.getBatch(job.id), run: 'second', admitted: 0 };
-  state.beginUpdate(next, false);
+  state.saveBatch(next);
   state.tasks.update([finish('fresh', 'downloaded')]);
   assert.deepEqual(state.episodeCounts(next), { existing: 0, shared: 0, required: 0, downloaded: 0, repaired: 0, repairPending: 0 });
   assert.equal(state.getBatch(job.id).createdAt, 123);
@@ -470,7 +337,7 @@ test('first update of an older batch establishes a baseline and completed repair
   state.createBatch(job, [{ item }]);
   const next = { ...job, run: 'updated', phase: 'submit',
     update: { run: 'updated', newSeries: 0, newEpisodes: 0, untrackedSeries: 0 } };
-  state.beginUpdate(next, false);
+  state.saveBatch(next);
   const repair = { id: 'repair', status: 'pending', desktopBatchId: job.id, desktopBatchRun: next.run, desktopBatchAdmission: 'repair' };
   const foundLocal = { ...repair, id: 'found-local' };
   const admissions = [repair, foundLocal].map(task => ({ taskId: task.id, kind: 'repair' }));
@@ -522,14 +389,14 @@ test('deleting a running batch preserves shared tasks and lets the next batch pr
   const deadline = new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('runner did not advance')), 1500); });
   runner.wake();
   await Promise.race([entered, deadline]);
-  assert.deepEqual(state.listItems(removed.id, 1, 0), [item]);
+  assert.deepEqual(state.listBatchItems(removed.id, 1, 0).map(({ item }) => item), [item]);
   assert.equal(state.deleteBatch(removed.id), true);
   assert.equal(state.deleteBatch(removed.id), false);
   runner.wake();
   releaseRead();
   await Promise.race([finished, deadline]);
   assert.equal(state.getBatch(removed.id), null);
-  assert.deepEqual(state.listItems(removed.id, 1, 0), []);
+  assert.deepEqual(state.listBatchItems(removed.id, 1, 0).map(({ item }) => item), []);
   assert.deepEqual(state.taskIds(removed.id), []);
   assert.equal(state.episodeCounts(removed).shared, 0);
   assert.deepEqual(state.taskIds(other.id), [task.id]);

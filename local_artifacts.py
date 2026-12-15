@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import stat
+from datetime import datetime, timezone
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -33,6 +34,19 @@ def read_query(query):
     return {key: values[0] for key, values in fields.items()}
 
 
+KINDS = ("media", "metadata", "comments", "danmaku")
+
+
+def availability(available=False, collected_at=None):
+    if collected_at:
+        try:
+            parsed = datetime.fromisoformat(collected_at.replace("Z", "+00:00"))
+            collected_at = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if parsed.tzinfo else None
+        except (ValueError, OverflowError):
+            collected_at = None
+    return {"available": available, "collectedAt": collected_at}
+
+
 class LocalArtifacts:
     def __init__(self, database, root):
         self.database_uri = Path(database).resolve().as_uri() + "?mode=ro"
@@ -55,9 +69,7 @@ class LocalArtifacts:
             raise ArtifactError(400, "请提供匹配的来源和剧目 ID")
         source, series_id = params["source"], params["seriesId"]
         episodes = {}
-        series_ready = False
-        series_collected_at = None
-        flags = {"media": "mediaReady", "metadata": "metadataReady", "comments": "commentsReady", "danmaku": "danmakuReady"}
+        series_metadata = availability()
         for row in self.read_rows(source, series_id):
             try:
                 descriptor = self.open_verified(row)
@@ -68,28 +80,24 @@ class LocalArtifacts:
                 collected_at = row["collected_at"] if "collected_at" in row.keys() else None
                 if not vid:
                     if kind == "metadata":
-                        series_ready = True
-                        series_collected_at = collected_at
+                        series_metadata = availability(True, collected_at)
                     continue
-                if kind == "metadata" and not self.is_episode_metadata(stream, row):
-                    continue
-                if kind not in flags:
+                if kind not in KINDS or (kind == "metadata" and not self.is_episode_metadata(stream, row)):
                     continue
                 episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
-                                                     **dict.fromkeys(flags.values(), False),
-                                                     "collectedAt": dict.fromkeys(flags)})
-                episode[flags[kind]] = True
-                episode["collectedAt"][kind] = collected_at
-        return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready,
-                "seriesCollectedAt": {"metadata": series_collected_at}, "episodes": list(episodes.values())}
+                                                    **{key: availability() for key in KINDS}})
+                episode[kind] = availability(True, collected_at)
+        return {"source": source, "seriesId": series_id, "metadata": series_metadata, "episodes": list(episodes.values())}
 
     @contextmanager
     def file(self, query):
         params = read_query(query)
-        if set(params) - {"seriesId", "episodeId", "type"}:
+        if set(params) - {"source", "seriesId", "episodeId", "type"}:
             raise ArtifactError(400, "成品参数无效")
         series_id, vid, kind = params.get("seriesId", ""), params.get("episodeId", ""), params.get("type")
         source = source_from_id(series_id)
+        if params.get("source") != source:
+            raise ArtifactError(400, "请提供匹配的来源和剧目 ID")
         if kind not in {"media", "metadata", "comments", "danmaku"} or (not vid and (kind != "metadata" or "episodeId" in params)):
             raise ArtifactError(400, "成品类型或分集 ID 无效")
         if vid:

@@ -2,10 +2,9 @@
 const fs = require('node:fs/promises');
 const { realpathSync } = require('node:fs');
 const path = require('node:path');
-const { readSeriesMetadata } = require('./service-metadata');
-const { fetchAppEpisodeDetails } = require('./hongguo');
+const { readSeriesMetadata, readEpisodeMetadata } = require('./service-metadata');
 const { fetchEpisodeComments, fetchDanmaku } = require('./danmaku');
-const { buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
+const { buildEpisodeComments, mergeEpisodeComments, buildDanmaku, readSidecar, writeSidecar, episodePartPath,
   episodePartDocument, validateEpisodeSidecar, discussionComplete, legacyComments } = require('./download-metadata');
 const { downloadIdName, idEpisodeFilename } = require('./download-names');
 const { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact } = require('./artifact-files');
@@ -69,9 +68,10 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   }
 
   async function publishSeries(row, input, check) {
-    const { source, refresh } = input;
+    const { source } = input;
+    const refresh = Boolean(row.refresh);
     const ready = state.checkedArtifact(root, source, row.series, '', 'metadata');
-    if (!refresh && ready) return { artifacts: [] };
+    if (ready && (!refresh || state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
     const record = state.getArtifact(source, row.series, '', 'metadata');
     const basename = downloadIdName(row.series);
     const file = ['ready', 'invalid', 'partial'].includes(record?.status) ? path.join(root, record.relative_path)
@@ -99,12 +99,12 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   }
 
   async function publishEpisode(row, input, part, check, attemptSignal) {
-    const { source, episode, refresh } = input;
-    const refreshPart = refresh && (!input.parts || input.parts.includes(part));
+    const { source, episode } = input;
+    const refreshPart = Boolean(row.refresh);
     const type = artifactKind(part);
     const index = Number(episode.vid_index);
     const ready = state.checkedArtifact(root, source, row.series, row.episode, type, index);
-    if (!refreshPart && ready) return { artifacts: [] };
+    if (ready && (!refreshPart || state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
     const kind = part === 'base' ? 'episode' : part;
@@ -140,17 +140,15 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         const saved = checkpoint('base');
         doc = saved?.kind === 'episode' ? saved : null;
         if (!doc) {
-          const request = { seriesId: row.series, vid: row.episode, signal: attemptSignal, index: ids.index, force };
-          const basic = oldDocument?.public || saved || (source === 'hongguo'
-            ? await loadEpisodePublic(fetchAppEpisodeDetails, request) : { status: 'unavailable', reason: '来源仅提供分集目录' });
-          if (source === 'hongguo' && basic.status !== 'available')
-            throw Object.assign(new Error(basic.reason || '分集基础资料不可用'), { retryable: basic.status !== 'unavailable' });
+          const basic = await readEpisodeMetadata({ source, seriesId: row.series, episodeId: row.episode,
+            episode, signal: attemptSignal, force, basic: oldDocument?.public || saved });
+          if (source === 'hongguo' && basic.public.status !== 'available')
+            throw Object.assign(new Error(basic.public.reason || '分集基础资料不可用'), { retryable: basic.public.status !== 'unavailable' });
           const media = state.getArtifact(source, row.series, row.episode, 'media');
           const video = currentArtifact(root, media) ? path.join(root, media.relative_path) : null;
-          doc = { ...ids, kind: 'episode', schema_version: 2, title: episode.ep_title || episode.title || '',
-            video: video ? path.basename(video) : namedVideo, quality: input.quality || null, source_provider: input.sourceProvider || null,
-            media: video ? await probeDownloadedMedia(video).catch(() => null) : null,
-            public: basic, fetched_at: new Date().toISOString() };
+          doc = { ...basic, video: video ? path.basename(video) : namedVideo,
+            quality: input.quality || null, source_provider: input.sourceProvider || null,
+            media: video ? await probeDownloadedMedia(video).catch(() => null) : null };
           checkpoint('base', doc);
         }
       } else {

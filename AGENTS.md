@@ -27,7 +27,7 @@ flowchart LR
 | 下载与交付 | [`main.js`](main.js) 的 `pumpQueue`、`executeHongguoDownload` 和 [`src/native/download-publication.js`](src/native/download-publication.js) | 取源、传输、按需处理 MP4 或 HLS，验证成品后发布，更新任务状态。[`download-temporary.js`](src/native/download-temporary.js) 管理暂存归属，[`download-names.js`](src/native/download-names.js) 统一节目、分集和元数据命名。 |
 | 元数据 | [`src/native/download-metadata.js`](src/native/download-metadata.js)、[`src/native/public-details.js`](src/native/public-details.js)、[`src/native/danmaku.js`](src/native/danmaku.js) | 视频完成后后台写出剧目和分集 JSON。元数据各部分独立记录采集状态，并支持升级旧文件和补采截断的弹幕。 |
 
-一个资料目录由一个 Worker 实例持有。`HG_DOWNLOAD_SERVICE_DATA` 指定资料目录，`HG_DOWNLOAD_SERVICE_OUTPUT` 指定视频根目录。一键启动默认分别使用项目下的 `state/` 和 `downloads/`。调用方通过 `/v1/download-jobs/{id}/files/{fileId}` 流式读取已校验 MP4。JSON 保存在视频旁边。[部署及接口契约](docs/linux-download-worker.md)
+一个资料目录由一个 Worker 实例持有。`HG_DOWNLOAD_SERVICE_DATA` 指定资料目录，`HG_DOWNLOAD_SERVICE_OUTPUT` 指定视频根目录。一键启动默认分别使用项目下的 `state/` 和 `downloads/`。调用方通过 `/v1/artifacts/file` 按来源、节目和分集读取已校验 MP4。JSON 保存在视频旁边。[部署及接口契约](docs/linux-download-worker.md)
 
 ### 任务模型与两个 Python 入口
 
@@ -41,7 +41,7 @@ flowchart LR
 1. **沿现有入口实现。** 对外 HTTP 经 Python 转发，业务状态由 Node 管理。新增或修改 API 时同时核对 Worker 路由、Python 转发、HTTP 测试客户端和部署文档中的相应部分。批量操作快速返回任务 ID，由状态接口提供进度。目录、历史和详情继续使用分页和已有的请求限制。
 2. **保持调用契约兼容。** 剧目 ID 和分集 ID 保持字符串，页号与分页参数沿用接口声明的类型。提交保留 `Idempotency-Key` 的复用与冲突语义。对已有调用方使用的字段、HTTP 状态码和 JSON 结构优先做兼容扩展。需要调整契约时说明受影响的调用方和迁移方式。
 3. **改动落在负责该行为的层。** 先找现有适配器、队列、校验、持久化和重试机制。复用桌面版核心行为时沿用已验证的实现，避免在 Python 或其他入口重写一套。把重命名、格式调整和无关重构留在各自的改动中。
-4. **保留部署和交付边界。** `HG_PYTHON_SERVICE_TOKEN` 用于调用 Python，`HG_DOWNLOAD_SERVICE_TOKEN` 用于 Python 调用 Worker。Worker 的 HTTP 监听保持在回环接口。对外交付通过批次 ID 和 `fileId` 解析已校验文件。保留根目录、文件归属、符号链接、来源 URL 和重定向校验。日志与验收记录不得包含密钥、代理凭据、设备档案或带签名的媒体地址。
+4. **保留部署和交付边界。** `HG_PYTHON_SERVICE_TOKEN` 用于调用 Python，`HG_DOWNLOAD_SERVICE_TOKEN` 用于 Python 调用 Worker。Worker 的 HTTP 监听保持在回环接口。对外交付按来源、节目、分集与成果类型从 SQLite 解析已校验文件。保留根目录、文件归属、符号链接、来源 URL 和重定向校验。日志与验收记录不得包含密钥、代理凭据、设备档案或带签名的媒体地址。
 5. **对新增依赖和配置提供完整路径。** 新配置给出默认行为、示例和错误反馈。变更运行时、生产依赖或启动脚本时同步检查锁文件、离线包方案和 systemd 配置。临时目录、输出文件、运行数据和凭据按项目的忽略规则留在本地。
 
 ## 下载和数据的正确性标准

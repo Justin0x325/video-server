@@ -15,13 +15,13 @@ from urllib.parse import urlsplit
 from local_artifacts import ArtifactError, LocalArtifacts
 
 
-READ_ROUTES = {"/v1/health", "/v1/search", "/v1/series", "/v1/series/metadata", "/v1/episode/metadata", "/v1/rankings", "/v1/categories", "/v1/category-page", "/v1/download-jobs"}
-SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/category-download-jobs"}
-LOOKUP_ROUTES = {"/v1/search", "/v1/series", "/v1/series/metadata", "/v1/episode/metadata", "/v1/rankings", "/v1/categories", "/v1/category-page"}
-JOB_ACTIONS = {"retry", "continue", "pause", "resume", "cancel", "check-update", "apply-update"}
-JOB_ROUTE = re.compile(r"/v1/download-jobs/(?:[a-f0-9-]{36}|[a-f0-9]{64})(?:/([a-z-]+|files/[a-z0-9_-]{1,80}))?")
-RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "Cache-Control", "Location")
-MAX_BODY = 4096
+LOOKUP_ROUTES = {"/v1/search", "/v1/categories", "/v1/rankings", "/v1/series", "/v1/episode"}
+READ_ROUTES = LOOKUP_ROUTES | {"/v1/health", "/v1/download-jobs"}
+SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/update-jobs"}
+JOB_ROUTE = re.compile(r"/v1/download-jobs/(?:[a-f0-9-]{36}|[a-f0-9]{64})")
+ERROR_CODES = {400: "INVALID_REQUEST", 401: "UNAUTHORIZED", 404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED",
+               413: "REQUEST_TOO_LARGE", 502: "WORKER_UNAVAILABLE", 503: "ARTIFACTS_UNAVAILABLE"}
+RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "Cache-Control", "Location", "Retry-After")
 MAX_DOWNLOAD_BODY = 256 * 1024
 WORKER_TIMEOUT = 45
 
@@ -69,11 +69,6 @@ class Worker:
             connection.close()
 
 
-def open_completed_video(worker, route):
-    """Open a verified local video stream. An OBS uploader can consume this same stream after completion."""
-    return worker.request("GET", route)
-
-
 class ServiceError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -117,7 +112,7 @@ def create_server(bind, token, worker, artifacts=None):
             pass
 
         def send_json(self, status, message):
-            body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+            body = json.dumps({"code": ERROR_CODES[status], "message": message}, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -153,23 +148,16 @@ def create_server(bind, token, worker, artifacts=None):
                     raise ServiceError(400, "请求路径无效")
                 if self.command == "GET" and url.path in {"/v1/artifacts", "/v1/artifacts/file"}:
                     return self.respond_artifact(url)
-                match = JOB_ROUTE.fullmatch(url.path)
-                action = match[1] if match else None
-                video = action is not None and action.startswith("files/")
                 if self.command == "GET":
-                    allowed = url.path in READ_ROUTES or (match and (not action or action == "series" or video))
+                    allowed = url.path in READ_ROUTES or JOB_ROUTE.fullmatch(url.path)
                 else:
-                    allowed = url.path in SUBMIT_ROUTES or action in JOB_ACTIONS
+                    allowed = url.path in SUBMIT_ROUTES
                 if not allowed:
                     raise ServiceError(404, "接口不存在")
-                if video:
-                    request = open_completed_video(worker, url.path)
-                else:
-                    limit = MAX_DOWNLOAD_BODY if url.path == "/v1/download-jobs" else MAX_BODY
-                    body = self.read_body(limit) if self.command == "POST" else None
-                    headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key") if name in self.headers}
-                    client_socket = self.connection if self.command == "GET" and url.path in LOOKUP_ROUTES else None
-                    request = worker.request(self.command, self.path, body, headers, client_socket)
+                body = self.read_body(MAX_DOWNLOAD_BODY) if self.command == "POST" else None
+                headers = {name: self.headers[name] for name in ("Content-Type", "Idempotency-Key") if name in self.headers}
+                client_socket = self.connection if self.command == "GET" and url.path in LOOKUP_ROUTES else None
+                request = worker.request(self.command, self.path, body, headers, client_socket)
                 with request as response:
                     if response.status == 401:
                         raise ServiceError(502, "下载进程鉴权失败")
@@ -192,6 +180,9 @@ def create_server(bind, token, worker, artifacts=None):
             except (OSError, HTTPException):
                 if not started:
                     self.send_json(502, "下载进程暂时不可用")
+
+        def send_error(self, code, message=None, explain=None):
+            self.send_json(405 if code == 501 else 400, "不支持的请求方法" if code == 501 else "请求格式无效")
 
         do_GET = forward
         do_POST = forward

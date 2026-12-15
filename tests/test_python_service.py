@@ -19,7 +19,6 @@ from scripts import test_api
 
 
 JOB = "a" * 64
-FILE = f"/v1/download-jobs/{JOB}/files/video"
 VIDEO = bytes(range(256)) * 1024
 
 
@@ -40,22 +39,16 @@ class FakeWorker(BaseHTTPRequestHandler):
         pass
 
     def handle_request(self):
-        if self.path == FILE:
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Disposition", 'attachment; filename="test.mp4"')
-            body = VIDEO
-        else:
-            self.send_response(202 if self.command == "POST" else 200)
-            self.send_header("Content-Type", "application/json")
-            if self.command == "POST":
-                self.send_header("Location", f"/v1/download-jobs/{JOB}")
-            body = json.dumps({
-                "path": self.path,
-                "auth": self.headers.get("Authorization"),
-                "key": self.headers.get("Idempotency-Key"),
-                "body": self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(),
-            }).encode()
+        self.send_response(202 if self.command == "POST" else 200)
+        self.send_header("Content-Type", "application/json")
+        if self.command == "POST":
+            self.send_header("Location", f"/v1/download-jobs/{JOB}")
+        body = json.dumps({
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "key": self.headers.get("Idempotency-Key"),
+            "body": self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(),
+        }).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -96,7 +89,7 @@ class ServiceTest(unittest.TestCase):
                     self.assertTrue(arrived.wait(2))
                 self.assertTrue(left.wait(2))
 
-    def test_routes_use_internal_auth_and_stream_completed_video(self):
+    def test_routes_use_internal_auth_and_only_forward_supported_endpoints(self):
         with running(ThreadingHTTPServer(("127.0.0.1", 0), FakeWorker)) as port:
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(port, "worker-test"))) as frontend:
                 def request(method, path, token="front-test", body=None, extra=None):
@@ -111,35 +104,30 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(request("GET", "/v1/categories", token="worker-test")[0], 401)
                 self.assertEqual(request("GET", "/internal")[0], 404)
                 self.assertEqual(request("GET", "http://example.invalid/v1/categories")[0], 400)
-                for route in ("/v1/health", "/v1/search?q=test&limit=100", "/v1/series?seriesId=1234567890123456789",
-                              "/v1/series/metadata?seriesId=1234567890123456789",
-                              "/v1/episode/metadata?seriesId=1234567890123456789&episodeId=1234567890123456790",
-                              "/v1/rankings?ranking=hot-real-drama",
-                              "/v1/categories?source=xifan", "/v1/category-page?category=hot-real-drama",
-                              "/v1/download-jobs?limit=10&before=18", f"/v1/download-jobs/{JOB}/series?offset=10&limit=5"):
+                for route in ("/v1/health", "/v1/search?q=test&limit=100", "/v1/series?seriesId=123456",
+                              "/v1/episode?seriesId=123456&episodeId=123457",
+                              "/v1/rankings?ranking=hot-real-drama", "/v1/categories?source=xifan",
+                              "/v1/download-jobs?limit=10&offset=18", f"/v1/download-jobs/{JOB}?offset=10&limit=5"):
                     status, _, body = request("GET", route)
                     self.assertEqual(status, 200)
                     self.assertEqual(json.loads(body)["path"], route)
                     self.assertEqual(json.loads(body)["auth"], "Bearer worker-test")
-                actions = ("continue", "retry", "pause", "resume", "cancel", "check-update", "apply-update")
-                for route in ("/v1/download-jobs", "/v1/category-download-jobs", *(f"/v1/download-jobs/{JOB}/{action}" for action in actions)):
-                    payload = '{"maxSeries":1}'
+                for route in ("/v1/download-jobs", "/v1/update-jobs"):
+                    payload = '{"items":[{"source":"hongguo","seriesId":"123456","types":["media"]}]}'
                     status, headers, body = request("POST", route, body=payload, extra={"Idempotency-Key": "test-key"})
                     self.assertEqual(status, 202)
                     self.assertEqual(headers["Location"], f"/v1/download-jobs/{JOB}")
                     self.assertEqual(json.loads(body)["body"], payload)
                     self.assertEqual(json.loads(body)["key"], "test-key")
-                self.assertEqual(request("POST", "/v1/category-download-jobs", body="x" * 4097)[0], 413)
-                ids = [str(7609630308928867352 + number) for number in range(300)]
-                payload = json.dumps({"source": "hongguo", "seriesIds": ids, "outputs": ["media"]})
-                self.assertEqual(request("POST", "/v1/download-jobs", body=payload)[0], 202)
-                self.assertEqual(request("POST", "/v1/download-jobs", body="x" * (256 * 1024 + 1))[0], 413)
-                self.assertEqual(request("POST", f"/v1/download-jobs/{JOB}/series", body="{}")[0], 404)
-                status, headers, body = request("GET", FILE)
-                self.assertEqual(status, 200)
-                self.assertEqual(headers["Content-Type"], "video/mp4")
-                self.assertEqual(headers["Content-Disposition"], 'attachment; filename="test.mp4"')
-                self.assertEqual(body, VIDEO)
+                    self.assertEqual(request("POST", route, body="x" * (256 * 1024 + 1))[0], 413)
+                for route in ("/v1/series/metadata", "/v1/episode/metadata", "/v1/category-page",
+                              f"/v1/download-jobs/{JOB}/series", f"/v1/download-jobs/{JOB}/files/video"):
+                    self.assertEqual(request("GET", route)[0], 404)
+                for route in ("/v1/category-download-jobs", *(f"/v1/download-jobs/{JOB}/{action}" for action in
+                              ("continue", "retry", "pause", "resume", "cancel", "check-update", "apply-update"))):
+                    status, _, body = request("POST", route, body="{}")
+                    self.assertEqual(status, 404)
+                    self.assertEqual(set(json.loads(body)), {"code", "message"})
 
     def test_worker_unavailable_returns_json_502(self):
         with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"))) as port:
@@ -148,7 +136,7 @@ class ServiceTest(unittest.TestCase):
                 connection.request("GET", "/v1/categories", headers={"Authorization": "Bearer front-test"})
                 with connection.getresponse() as response:
                     self.assertEqual(response.status, 502)
-                    self.assertIn("error", json.load(response))
+                    self.assertEqual(json.load(response)["code"], "WORKER_UNAVAILABLE")
             finally:
                 connection.close()
 
@@ -183,22 +171,22 @@ class ServiceTest(unittest.TestCase):
                 db.commit()
                 artifacts = LocalArtifacts(database, root)
                 library = artifacts.list(f"source=hongguo&seriesId={sid}")
-                self.assertEqual(library["seriesCollectedAt"], {"metadata": "2026-12-15T08:10:00Z"})
-                self.assertEqual(library["episodes"][0]["collectedAt"],
-                                 {"media": "2026-12-15T08:00:00Z", "metadata": None, "comments": None, "danmaku": None})
+                self.assertEqual(library["metadata"], {"available": True, "collectedAt": "2026-12-15T08:10:00Z"})
+                self.assertEqual(library["episodes"][0]["media"], {"available": True, "collectedAt": "2026-12-15T08:00:00Z"})
+                self.assertEqual(library["episodes"][0]["metadata"], {"available": False, "collectedAt": None})
                 with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                     base = ["--url", f"http://127.0.0.1:{port}"]
                     downloaded = root / "saved.mp4"
                     with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), \
-                            patch("builtins.input", side_effect=["13", sid, "", "14", "", episode_id, str(downloaded), "0"]), \
+                            patch("builtins.input", side_effect=["11", sid, "", "12", "", episode_id, "", str(downloaded), "0"]), \
                             redirect_stdout(StringIO()) as output:
                         self.assertEqual(test_api.main(base), 0)
-                    self.assertIn('"mediaReady": true', output.getvalue())
-                    self.assertIn('"metadataReady": false', output.getvalue())
+                    self.assertIn('"available": true', output.getvalue())
+                    self.assertIn('"available": false', output.getvalue())
                     self.assertIn("已保存", output.getvalue())
                     self.assertNotIn("front-test", output.getvalue())
                     self.assertEqual(downloaded.read_bytes(), VIDEO)
-                    query = ["--query", f"seriesId={sid}", "--query", f"episodeId={episode_id}"]
+                    query = ["--query", "source=hongguo", "--query", f"seriesId={sid}", "--query", f"episodeId={episode_id}"]
                     single = [*base, "--endpoint", "artifact-media", *query]
                     with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
                         self.assertEqual(test_api.main([*single, "--output", str(downloaded)]), 1)
@@ -248,17 +236,17 @@ class ServiceTest(unittest.TestCase):
                 for endpoint in ("artifact-episode", "artifact-comments", "artifact-danmaku"):
                     with self.subTest(endpoint=endpoint), patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
                         self.assertEqual(test_api.main(["--url", f"http://127.0.0.1:{port}", "--endpoint", endpoint,
-                                                       "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
+                                                       "--query", "source=hongguo", "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
             self.assertEqual((root / ".metadata-migration-backup" / name).read_bytes(), content)
             self.assertNotIn("comments", json.loads(file.read_bytes()))
             episode = artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"][0]
-            self.assertTrue(episode["commentsReady"])
-            self.assertEqual(episode["collectedAt"], dict.fromkeys(("media", "metadata", "comments", "danmaku")))
+            self.assertTrue(episode["comments"]["available"])
+            self.assertTrue(all(episode[kind]["collectedAt"] is None for kind in ("media", "metadata", "comments", "danmaku")))
             file.write_bytes(b"broken JSON")
             remaining = artifacts.list(query)["episodes"][0]
-            self.assertFalse(remaining["metadataReady"])
-            self.assertTrue(remaining["commentsReady"])
-            self.assertTrue(remaining["danmakuReady"])
+            self.assertFalse(remaining["metadata"]["available"])
+            self.assertTrue(remaining["comments"]["available"])
+            self.assertTrue(remaining["danmaku"]["available"])
 
 
 class ApiConsoleTest(unittest.TestCase):
@@ -273,27 +261,58 @@ class ApiConsoleTest(unittest.TestCase):
 
     def test_menu_submits_only_selected_endpoint_and_requires_confirmation(self):
         sid = "7609630308928867352"
-        prompts = ["8", f"{sid},7609630308928867353", "", "media,metadata", ""]
+        items = [{"source": "hongguo", "seriesId": sid, "types": ["media"]},
+                 {"source": "xifan", "seriesId": "xifan:test:drama", "types": ["metadata"]}]
+        prompts = ["7", json.dumps(items)]
         with patch("builtins.input", side_effect=[*prompts, "n", *prompts, "y", "test-key", "0"]), \
-                patch.object(test_api.Client, "send", return_value={"jobId": JOB}) as send, redirect_stdout(StringIO()):
+                patch.object(test_api.Client, "send", return_value={"batchId": JOB}) as send, redirect_stdout(StringIO()):
             self.assertEqual(test_api.main(["--url", "http://127.0.0.1:1"]), 0)
         endpoint, query, body, job_id, key = send.call_args.args
         self.assertEqual(send.call_count, 1)
         self.assertEqual(endpoint.name, "submit-job")
         self.assertEqual(query, [])
-        self.assertEqual(json.loads(body), {"source": "hongguo", "seriesIds": [sid, "7609630308928867353"],
-                                           "outputs": ["media", "metadata"]})
+        self.assertEqual(json.loads(body), {"items": items})
         self.assertIsNone(job_id)
         self.assertEqual(key, "test-key")
 
-    def test_check_and_apply_are_independent_requests_with_saved_preview_id(self):
-        preview = "3c555eea-c58a-4ec3-9419-431feee91296"
-        prompts = ["11", JOB, "metadata", "comments", "true", "false", "y", "12", "", "", "metadata", "y", "0"]
+    def test_update_submission_uses_the_same_items_contract_and_remembers_the_batch(self):
+        items = [{"source": "hongguo", "seriesId": "123456", "types": ["comments"]}]
+        prompts = ["8", json.dumps(items), "y", "update-key", "9", "", "0", "5", "0"]
         with patch("builtins.input", side_effect=prompts), redirect_stdout(StringIO()), \
-                patch.object(test_api.Client, "send", side_effect=[{"previewId": preview}, {"jobId": "b" * 64}]) as send:
+                patch.object(test_api.Client, "send", side_effect=[{"batchId": JOB}, {"batchId": JOB}]) as send:
             self.assertEqual(test_api.main([]), 0)
-        check, apply = [call.args for call in send.call_args_list]
-        self.assertEqual((check[0].name, check[3]), ("check-update", JOB))
-        self.assertEqual(json.loads(check[2]), {"outputs": ["metadata"], "metadataParts": ["comments"], "refreshSeriesMetadata": True, "refreshEpisodeMetadata": False})
-        self.assertEqual((apply[0].name, apply[3]), ("apply-update", JOB))
-        self.assertEqual(json.loads(apply[2]), {"previewId": preview, "outputs": ["metadata"]})
+        update, job = [call.args for call in send.call_args_list]
+        self.assertEqual((update[0].name, update[4]), ("update-job", "update-key"))
+        self.assertEqual(json.loads(update[2]), {"items": items})
+        self.assertEqual((job[0].name, job[3]), ("job", JOB))
+        self.assertEqual(dict(job[1]), {"offset": "0", "limit": "5"})
+
+
+class RankScriptTest(unittest.TestCase):
+    def test_restart_reuses_frozen_ranking_items_and_key(self):
+        from scripts import download_hot_rankings as ranks
+
+        class Api:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, route, body=None, key=None, **query):
+                self.calls.append((method, route, body, key, query))
+                if method == "GET":
+                    sid = str(123456 + len(self.calls))
+                    return {"results": [{"source": "hongguo", "seriesId": sid, "title": "Fixture"}]}
+                return {"batchId": key.split(":")[-1], "operation": "download", "reused": True}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "subjects.json"
+            api = Api()
+            first = ranks.submit_rankings(api, "same", manifest)
+            previous = [call for call in api.calls if call[0] == "POST"]
+            api.calls.clear()
+            self.assertEqual(ranks.submit_rankings(api, "same", manifest), first)
+            self.assertEqual(api.calls, previous)
+            self.assertEqual(len(previous), 4)
+            for _, route, body, key, _ in previous:
+                self.assertEqual(route, "download-jobs")
+                self.assertTrue(key.startswith("hot-rank:v2:same:"))
+                self.assertEqual(set(body["items"][0]["types"]), {"media", "metadata", "comments", "danmaku"})

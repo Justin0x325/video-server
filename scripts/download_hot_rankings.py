@@ -2,6 +2,7 @@
 """Download the four Hongguo hot rankings through the local download Worker."""
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -10,17 +11,14 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
+from urllib.parse import urlencode
 from uuid import uuid4
 
-if __package__:
-    from .test_api import Api, ROOT, metadata_runtime
-else:
-    from test_api import Api, ROOT, metadata_runtime
-
+ROOT = Path(__file__).resolve().parents[1]
 
 RANKINGS = {
     "hot-drama": "综合热播榜",
@@ -29,8 +27,28 @@ RANKINGS = {
     "hot-ai-drama": "AI 热播榜",
 }
 LOG = logging.getLogger("hongguo.hot_rankings")
-# The category API requires a limit. Use its largest valid page limit so normal scans end at the source's last page.
-MAX_CATEGORY_PAGES = (2**53 - 1) // 30
+class LocalApi:
+    def __init__(self, port, token):
+        self.port = port
+        self.token = token
+
+    def request(self, method, route, body=None, key=None, **query):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if key:
+            headers["Idempotency-Key"] = key
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        target = "/v1/" + route + ("?" + urlencode(query) if query else "")
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=45)
+        try:
+            connection.request(method, target, json.dumps(body) if body is not None else None, headers)
+            with connection.getresponse() as response:
+                value = json.load(response)
+                if response.status not in (200, 202):
+                    raise RuntimeError(value.get("message", f"HTTP {response.status}"))
+                return value
+        finally:
+            connection.close()
 
 
 def configure_logging(log_file):
@@ -60,7 +78,15 @@ def read_worker_startup(output, ready):
 
 @contextmanager
 def local_worker(output_dir, state_dir):
-    node, env = metadata_runtime("榜单下载")
+    env = os.environ.copy()
+    runtime = ROOT / ".runtime"
+    for binary_dir in sorted(runtime.glob("ffmpeg-*/bin"), reverse=True):
+        env["PATH"] = str(binary_dir) + os.pathsep + env.get("PATH", "")
+    local_nodes = sorted(runtime.glob("node-v24*-linux-*/bin/node"), reverse=True)
+    node = str(local_nodes[0]) if local_nodes else shutil.which("node")
+    if node is None:
+        raise RuntimeError("需要 Node.js，请运行 bash setup.sh --install-only。")
+    env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
     if not all(shutil.which(tool, path=env.get("PATH")) for tool in ("ffmpeg", "ffprobe")):
         raise RuntimeError("榜单下载需要 FFmpeg 和 FFprobe。Linux 可先运行 bash setup.sh --install-only。")
     token = secrets.token_hex(32)
@@ -86,9 +112,8 @@ def local_worker(output_dir, state_dir):
                 raise RuntimeError("等待本地下载 Worker 启动超时。") from None
             if error:
                 raise RuntimeError(error)
-            api = Api(f"http://127.0.0.1:{port}")
-            api.token = token
-            api.get("health")
+            api = LocalApi(port, token)
+            api.request("GET", "health")
             yield api
         finally:
             worker.stdin.close()
@@ -114,25 +139,23 @@ def current_run(state_dir):
     return run_id, marker
 
 
-def submit_rankings(api, run_id):
+def submit_rankings(api, run_id, manifest):
+    if manifest.exists():
+        batches = json.loads(manifest.read_text(encoding="utf-8"))
+    else:
+        batches = {ranking: api.request("GET", "rankings", ranking=ranking)["results"] for ranking in RANKINGS}
+        if any(not rows for rows in batches.values()):
+            raise RuntimeError("榜单为空，请稍后重新查询。")
+        temporary = manifest.with_suffix(".tmp")
+        temporary.write_text(json.dumps(batches, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(manifest)
     jobs = {}
-    reused = []
     for category, label in RANKINGS.items():
-        result = api.post("category-download-jobs", {
-            "source": "hongguo", "category": category, "maxPages": MAX_CATEGORY_PAGES,
-        }, key=f"hot-rank:{run_id}:{category}")
-        route = f"download-jobs/{result['id']}"
-        jobs[route] = label
-        LOG.info("%s · %s · %s", label, "继续批次" if result["reused"] else "新建批次", result["id"])
-        if result["reused"]:
-            reused.append(route)
-    for route in reused:
-        job = api.get(route, limit=1)
-        if job["status"] == "paused":
-            api.post(f"{route}/resume")
-            job = api.get(route, limit=1)
-        if job["status"] == "completed_with_errors" or job["metadataCounts"]["failed"]:
-            api.post(f"{route}/retry")
+        items = [{"source": row["source"], "seriesId": row["seriesId"],
+                  "types": ["media", "metadata", "comments", "danmaku"]} for row in batches[category]]
+        result = api.request("POST", "download-jobs", {"items": items}, key=f"hot-rank:v2:{run_id}:{category}")
+        jobs[f"download-jobs/{result['batchId']}"] = label
+        LOG.info("%s · %s · %s", label, "继续批次" if result["reused"] else "新建批次", result["batchId"])
     return jobs
 
 
@@ -141,30 +164,26 @@ def wait_for_rankings(api, jobs):
     summaries = {}
     finished = {}
     while remaining:
-        api.get("health")
+        api.request("GET", "health")
         for route, label in list(remaining.items()):
-            job = api.get(route, limit=1)
-            counts, scan = job["counts"], job["scan"]
-            metadata = job["metadataCounts"]
+            job = api.request("GET", route, limit=100)
             status = job["status"]
-            summary = (
-                f"{job['phase']}/{status} · 已选 {job['seriesTotal']} 剧，扫描 {scan['pagesScanned']} 页"
-                f" · 分集完成 {counts['completed']}/{job['episodeTotal']}"
-                f"，下载中 {counts['downloading']}，重试 {counts['retrying']}，失败 {counts['failed']}"
-                f"，剧目核对失败 {job['items']['failed']}"
-                f" · 元数据完成 {metadata['completed']}，待采 {metadata['pending']}，失败 {metadata['failed']}"
-            )
-            if metadata.get("skipped"):
-                summary += f"，跳过 {metadata['skipped']}"
-            if scan["stopReason"]:
-                summary += f" · {scan['stopReason']}"
-            if job.get("error"):
-                summary += f" · {job['error']}"
+            items = job["items"]
+            while job["nextOffset"] is not None:
+                job = api.request("GET", route, limit=100, offset=job["nextOffset"])
+                items.extend(job["items"])
+            counts = {}
+            for item in items:
+                for kind, task in item["tasks"].items():
+                    total, completed, failed = counts.get(kind, (0, 0, 0))
+                    counts[kind] = (total + task["total"], completed + task["completed"], failed + task["failed"])
+            summary = f"{status} · 已选 {job['seriesTotal']} 剧" + "".join(
+                f" · {kind} {completed}/{total} 失败 {failed}" for kind, (total, completed, failed) in sorted(counts.items()))
             if summaries.get(route) != summary:
                 LOG.info("%s · %s", label, summary)
                 summaries[route] = summary
-            if status in ("paused", "cancelled") or (status != "running" and not metadata["pending"]):
-                finished[route] = status, scan["stopReason"], metadata["failed"]
+            if status not in ("running", "pending"):
+                finished[route] = status
                 del remaining[route]
         if remaining:
             time.sleep(5)
@@ -187,16 +206,14 @@ def main():
         state_dir = output_dir / ".hongguo-rank-state"
         with local_worker(output_dir, state_dir) as api:
             run_id, marker = current_run(state_dir)
-            finished = wait_for_rankings(api, submit_rankings(api, run_id))
-            if all(result == ("completed", "end_of_catalog", 0) for result in finished.values()):
-                marker.unlink()
-                LOG.info("四个榜单均已扫描到末页，视频和元数据已处理完成。")
+            manifest = state_dir / f"rank-items-{run_id}.json"
+            finished = wait_for_rankings(api, submit_rankings(api, run_id, manifest))
+            marker.unlink()
+            manifest.unlink()
+            if all(status in ("completed", "skipped") for status in finished.values()):
+                LOG.info("四个榜单的视频和元数据已处理完成。")
                 return 0
-            if any(status == "cancelled" or stop == "repeated_pages" for status, stop, _ in finished.values()):
-                marker.unlink()
-                LOG.error("部分榜单未处理到末页。下次运行会重新扫描，已校验文件可以复用。")
-            else:
-                LOG.error("本轮未完成。修复日志中的错误后，用同一目录重新运行可继续。")
+            LOG.error("部分批次有失败。下次运行创建补缺批次，已就绪文件会复用。")
             return 1
     except KeyboardInterrupt:
         LOG.warning("已停止。用同一目录重新运行可继续。")

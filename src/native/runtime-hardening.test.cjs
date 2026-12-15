@@ -64,37 +64,6 @@ test('an output scope rejects historical paths outside the output before probing
   assert.equal(inside(root, path.join(root, 'video.mp4')), true);
 });
 
-test('worker retries only current, failed and unlocked episodes from the confirmed update', async () => {
-  const task = (index, status, extra = {}) => ({ id: 't' + index, status,
-    hongguoInfo: { series_id: '10', vid: String(index), vid_index: index }, ...extra });
-  const tasks = [task(1, 'failed'), task(2, 'failed'), task(3, 'failed', { retryAt: 100 }),
-    task(4, 'stopped'), task(5, 'completed'), task(6, 'failed'), task(7, 'failed')];
-  const series = [{ series_id: '10', updatedAt: 1, total: 7, episodes: [{ vid_index: 2, locked: true }] }];
-  const job = { id: 'batch', run: 'run', appliedPreviewId: 'confirmed' };
-  const state = { getBatch: () => job, countItems: () => ({ failed: 0 }), completedTaskIds: () => new Set(['t7']),
-    taskConsumers: () => ['other-batch'],
-    confirmedItem: () => ({ id: 'confirmed', episodes: [['1', 1], ['2', 2], ['3', 3], ['7', 7]] }) };
-  const source = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
-  const start = source.indexOf('async function retryDownloadBatch');
-  const end = source.indexOf('function isTaskInFlight', start);
-  assert.ok(start >= 0 && end > start);
-  const queued = [];
-  const context = vm.createContext({ store: { getDownloadState: () => state }, quitCleanup: null,
-    batchClosing: false, batchActions: new Set(), proxyStartupFallback: false, batchRunner: null,
-    downloadTasks: tasks, seriesRegistry: series, downloadQueue: queued, downloadSeriesCatalog, isCatalogEpisodeLocked,
-    indexDurableBatchTasks: () => ({}), durableBatchTasks: () => tasks, isTaskInFlight: () => false,
-    snapshotQueueTasks() {}, pathConflicts() {}, clearSourceRetry() {}, repairTaskDestination() {}, saveDownloadTasks() {},
-    refreshServiceTaskHolds() {}, pumpQueue() {}, batchRunnerError: '', safeErrorText });
-  const history = source.slice(source.indexOf('function hasHistoricalCompletion('), source.indexOf('function indexDurableBatchTasks('));
-  vm.runInContext(history + source.slice(start, end), context);
-  const result = await context.retryDownloadBatch('batch');
-  assert.equal(result.count, 1);
-  assert.deepEqual(queued.map(row => row.id), ['t1']);
-  assert.equal(tasks[1].status, 'failed');
-  assert.equal(tasks[5].status, 'failed');
-  assert.equal(tasks[6].status, 'failed');
-});
-
 test('proxy config snapshots system routing and keeps credentials out of public URLs', () => {
   const config = createProxyConfig({
     env: { HTTPS_PROXY: 'http://user:secret@proxy.test:8443', NO_PROXY: '' },

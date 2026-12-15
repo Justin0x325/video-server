@@ -14,16 +14,6 @@ from uuid import uuid4
 TOKEN_PATH = Path(__file__).resolve().parents[1] / ".runtime" / "api-token"
 
 
-def words(value):
-    return value.replace(",", " ").replace("，", " ").split()
-
-
-def boolean(value):
-    if value.lower() not in ("true", "false"):
-        raise ValueError("请输入 true 或 false。")
-    return value.lower() == "true"
-
-
 @dataclass(frozen=True)
 class Field:
     name: str
@@ -47,44 +37,32 @@ class Endpoint:
 
 SOURCE = Field("source", "来源", choices=("hongguo", "xifan", "hema"))
 SERIES_ID = Field("seriesId", "剧目 ID", required=True)
-EPISODE_ID = Field("episodeId", "分集 ID，可从整剧元数据的 episodes 取得", required=True)
-METADATA_PARTS = Field("metadataParts", "分集元数据类型，可用逗号分隔", words, choices=("base", "comments", "danmaku"))
-OUTPUTS = Field("outputs", "产物类型，可用逗号分隔", words, choices=("media", "metadata"))
+EPISODE_ID = Field("episodeId", "分集 ID，可从节目详情的 episodes 取得", required=True)
+ITEMS = Field("items", '节目 JSON 数组，例如 [{"source":"hongguo","seriesId":"123456","types":["metadata"]}]',
+              json.loads, required=True)
+PAGINATION = (Field("offset", "偏移量"), Field("limit", "最多返回数 1–100"))
 JOB = "download-jobs/{jobId}"
 ENDPOINTS = (
     Endpoint("health", "健康检查", "GET", "health"),
     Endpoint("search", "搜索剧目", "GET", "search", (Field("q", "关键词", required=True), SOURCE, Field("limit", "最多返回数 1–100"))),
-    Endpoint("series", "分集目录", "GET", "series", (SERIES_ID, SOURCE)),
-    Endpoint("series-metadata", "整剧元数据", "GET", "series/metadata", (SERIES_ID, SOURCE)),
-    Endpoint("episode-metadata", "单集基础资料", "GET", "episode/metadata", (SERIES_ID, EPISODE_ID, SOURCE)),
-    Endpoint("categories", "分类与题材", "GET", "categories", (
-        SOURCE, Field("category", "红果剧种", choices=("real-drama", "comic-drama", "ai-drama")),
-        Field("genre", "题材编号"), Field("page", "页号"),
+    Endpoint("series", "节目基础资料及分集目录", "GET", "series", (SERIES_ID, SOURCE)),
+    Endpoint("episode", "单集基础资料", "GET", "episode", (SERIES_ID, EPISODE_ID, SOURCE)),
+    Endpoint("categories", "分类、题材和分页浏览", "GET", "categories", (
+        SOURCE, Field("category", "分类编号，留空查分类列表"), Field("genre", "题材编号"), Field("page", "页号"),
     )),
     Endpoint("rankings", "红果榜单列表或单榜前 100", "GET", "rankings", (
         Field("ranking", "榜单编号，留空查列表", choices=("hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama")),
     )),
-    Endpoint("submit-job", "批量提交介质或元数据", "POST", "download-jobs", (
-        Field("seriesIds", "剧目 ID，可用逗号分隔", words, required=True), SOURCE,
-        Field("outputs", OUTPUTS.label, words, required=True, choices=OUTPUTS.choices),
-        Field("quality", "清晰度，默认 auto", choices=("auto", "1080p", "720p")),
-    ), (200, 202), key=True),
-    Endpoint("job", "查询任务状态", "GET", JOB),
-    Endpoint("job-history", "查询任务历史", "GET", "download-jobs", (
-        Field("limit", "最多返回数 1–100"), Field("before", "历史游标 nextBefore"),
-    )),
-    Endpoint("check-update", "检查更新", "POST", JOB + "/check-update", (
-        OUTPUTS, METADATA_PARTS, Field("refreshSeriesMetadata", "刷新整剧元数据", boolean), Field("refreshEpisodeMetadata", "刷新分集元数据", boolean),
-    ), (200, 202)),
-    Endpoint("apply-update", "执行已核对的更新", "POST", JOB + "/apply-update", (
-        Field("previewId", "核对结果 ID", required=True), OUTPUTS,
-    ), (200, 202)),
+    Endpoint("submit-job", "提交缺失成果采集", "POST", "download-jobs", (ITEMS,), (200, 202), key=True),
+    Endpoint("update-job", "更新指定成果", "POST", "update-jobs", (ITEMS,), (200, 202), key=True),
+    Endpoint("job", "查询批次详情", "GET", JOB, PAGINATION),
+    Endpoint("job-history", "查询批次历史", "GET", "download-jobs", PAGINATION),
     Endpoint("artifacts", "查询就绪成品", "GET", "artifacts", (SERIES_ID, SOURCE)),
-    Endpoint("artifact-media", "读取单集 MP4", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="media"),
-    Endpoint("artifact-episode", "读取单集基础 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="episode"),
-    Endpoint("artifact-series", "读取整剧 JSON", "GET", "artifacts/file", (SERIES_ID,), artifact="series"),
-    Endpoint("artifact-comments", "读取单集评论 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="comments"),
-    Endpoint("artifact-danmaku", "读取单集弹幕 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="danmaku"),
+    Endpoint("artifact-media", "读取单集 MP4", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID, SOURCE), artifact="media"),
+    Endpoint("artifact-episode", "读取单集基础 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID, SOURCE), artifact="episode"),
+    Endpoint("artifact-series", "读取整剧 JSON", "GET", "artifacts/file", (SERIES_ID, SOURCE), artifact="series"),
+    Endpoint("artifact-comments", "读取单集评论 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID, SOURCE), artifact="comments"),
+    Endpoint("artifact-danmaku", "读取单集弹幕 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID, SOURCE), artifact="danmaku"),
 )
 BY_NAME = {endpoint.name: endpoint for endpoint in ENDPOINTS}
 BY_NUMBER = {str(index): endpoint for index, endpoint in enumerate(ENDPOINTS, 1)}
@@ -161,7 +139,7 @@ def json_checks(endpoint, data, query, submitted):
     elif endpoint.name in ("search", "rankings", "categories"):
         if endpoint.name == "rankings" and "ranking" not in params:
             require(isinstance(data.get("rankings"), list), "缺少榜单列表")
-        elif endpoint.name == "categories" and params.get("source", "hongguo") != "hongguo" and not params.get("genre"):
+        elif endpoint.name == "categories" and not params.get("category") and not params.get("genre"):
             require(isinstance(data.get("categories"), list), "缺少题材列表")
         else:
             rows = data.get("results")
@@ -174,21 +152,16 @@ def json_checks(endpoint, data, query, submitted):
                 require(len(ids) <= cap, f"结果超过 {cap} 部")
                 if endpoint.name == "rankings":
                     require(all(type(row.get("rank")) is int for row in rows), "缺少上游名次")
-    elif endpoint.name in ("series", "artifacts"):
+    elif endpoint.name == "artifacts":
         require(data.get("seriesId") == params.get("seriesId"), "剧目 ID 不匹配")
-        require(isinstance(data.get("episodes"), list), "缺少分集列表")
-        flag = "seriesMetadataReady" if endpoint.name == "artifacts" else "listed"
-        require(type(data.get(flag)) is (bool if endpoint.name == "artifacts" else int), f"缺少或无效的 {flag}")
-        if endpoint.name == "artifacts":
-            flags = ("mediaReady", "metadataReady", "commentsReady", "danmakuReady")
-            require(all(isinstance(row, dict) and isinstance(row.get("episodeId"), str)
-                        and all(type(row.get(key)) is bool for key in flags) and any(row[key] for key in flags)
-                        for row in data["episodes"]), "分集就绪状态无效")
-    elif endpoint.name == "episode-metadata":
-        require(data.get("episodeId") == params.get("episodeId") and data.get("seriesId") == params.get("seriesId"), "剧目或分集 ID 不匹配")
-        require(not {"comments", "danmaku"}.intersection(data), "单集基础资料包含评论或弹幕")
-    elif endpoint.name == "series-metadata" or endpoint.artifact:
-        kind = endpoint.artifact or "series"
+        kinds = ("media", "metadata", "comments", "danmaku")
+        def state(value):
+            return isinstance(value, dict) and type(value.get("available")) is bool and "collectedAt" in value
+        require(state(data.get("metadata")) and isinstance(data.get("episodes"), list), "缺少节目或分集成果")
+        require(all(isinstance(row.get("episodeId"), str) and all(state(row.get(key)) for key in kinds)
+                    and any(row[key]["available"] for key in kinds) for row in data["episodes"]), "分集就绪状态无效")
+    elif endpoint.name in ("series", "episode") or endpoint.artifact:
+        kind = endpoint.artifact or endpoint.name
         require(data.get("kind") == kind and data.get("series_id") == params.get("seriesId"), "JSON 类型或剧目 ID 不匹配")
         require(type(data.get("schema_version")) is int, "缺少 JSON 版本")
         if kind == "series":
@@ -206,26 +179,17 @@ def json_checks(endpoint, data, query, submitted):
                 else:
                     require(not value.get("truncated") and value.get("stop_reason") in ("source_end", "timeline_end"), "弹幕尚未采全")
     elif endpoint.name == "job":
-        require(data.get("jobId", data.get("id")) == submitted and isinstance(data.get("counts"), dict),
-                "缺少任务 ID 或计数")
-        if "jobId" in data:
-            require(isinstance(data.get("series"), list), "缺少剧目清单")
-        if "tasks" in data:
-            tasks = data["tasks"]
-            require(isinstance(tasks, dict) and set(tasks) == {"media", "metadata", "comments", "danmaku"}, "缺少四类批次任务")
-            for kind, task in tasks.items():
-                require(isinstance(task, dict) and task.get("batchId") == submitted and task.get("taskType") == kind
-                        and "episodeId" not in task, "批次任务归属无效")
-                counters = ("target", "completed", "failed", "partial", "pending", "running", "skipped")
-                require(all(type(task.get(name)) is int and task[name] >= 0 for name in counters)
-                        and sum(task[name] for name in counters[1:]) == task["target"], "批次任务进度无效")
+        require(data.get("batchId") == submitted and data.get("operation") in ("download", "update"), "批次信息无效")
+        require(isinstance(data.get("items"), list) and "nextOffset" in data, "缺少剧目清单或分页信息")
+        for row in data["items"]:
+            require(isinstance(row.get("seriesId"), str) and isinstance(row.get("tasks"), dict), "缺少节目级任务")
+            for task in row["tasks"].values():
+                require(all(type(task.get(name)) is int and task[name] >= 0 for name in ("total", "completed", "failed")),
+                        "任务进度无效")
     elif endpoint.name == "job-history":
-        require(isinstance(data.get("jobs"), list) and "nextBefore" in data, "缺少任务列表或历史游标")
-    elif endpoint.name == "check-update":
-        require(isinstance(data.get("previewId"), str), "缺少核对结果 ID")
+        require(isinstance(data.get("jobs"), list) and "nextOffset" in data, "缺少批次列表或偏移量")
     else:
-        require(isinstance(data.get("jobId"), str) or (endpoint.name == "apply-update" and data.get("selectedSeries") == 0),
-                "缺少任务 ID")
+        require(isinstance(data.get("batchId"), str) and data.get("operation") in ("download", "update"), "缺少批次 ID 或操作")
 
 
 class Client:
@@ -329,18 +293,12 @@ class Console:
         values = {}
         for field in endpoint.fields:
             if field.name == "source":
-                series_id = values.get("seriesId") or (values.get("seriesIds") or [""])[0]
+                series_id = values.get("seriesId", "")
                 prefix = series_id.partition(":")[0]
                 default = prefix if prefix in ("xifan", "hema") else "hongguo"
-            elif field.name == "category" and endpoint.name == "categories":
-                if values["source"] != "hongguo":
-                    continue
-                default = "real-drama"
             else:
                 default = self.recent.get(field.name)
                 if field.name == "episodeId" and values.get("seriesId") != self.recent.get("seriesId"):
-                    default = None
-                if field.name == "previewId" and job_id != self.recent.get("jobId"):
                     default = None
             value = self.prompt(field, default)
             if value is not None:
@@ -373,20 +331,15 @@ class Console:
 
     def remember(self, values, job_id, result):
         result = result if isinstance(result, dict) else {}
-        series_id = values.get("seriesId") or (values.get("seriesIds") or [None])[0]
+        series_id = values.get("seriesId")
         if series_id and series_id != self.recent.get("seriesId"):
             self.recent["seriesId"] = series_id
             self.recent.pop("episodeId", None)
         if values.get("episodeId"):
             self.recent["episodeId"] = values["episodeId"]
-        next_job = result.get("jobId") or job_id
+        next_job = result.get("batchId") or job_id
         if next_job and next_job != self.recent.get("jobId"):
             self.recent["jobId"] = next_job
-            self.recent.pop("previewId", None)
-        preview_id = result.get("previewId") or (result.get("preview") or {}).get("id")
-        if preview_id and (not result.get("jobId") or result["jobId"] == job_id):
-            self.recent["previewId"] = preview_id
-
     def run(self):
         show_endpoints()
         print(" 0. 退出 · ? 重显菜单")

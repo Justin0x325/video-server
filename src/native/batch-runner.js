@@ -29,7 +29,7 @@ function checkpointCategoryPage(state, job, page) {
   }, selected.map(item => ({ item })));
 }
 
-function createBatchRunner({ state, canWork, capacity, readPage, readDetail, inspect, episodeDirectory, admit, onAdmitted, onChange, onFailure,
+function createBatchRunner({ state, canWork, capacity, readPage, readDetail, episodeDirectory, admit, onAdmitted, onChange, onFailure,
   isTemporary = () => false,
   now = Date.now, pageRetryDelay = 60000 }) {
   let running = null, timer = null, closed = false, lastBatchId;
@@ -62,26 +62,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
     };
     const stillCurrent = () => ownsCheckpoint() && canWork();
     if (job.phase === 'check') {
-      const preview = { ...job.preview };
-      const item = state.listItems(job.id, 1, preview.checked)[0];
-      if (!item) {
-        state.saveBatch({ ...job, phase: 'settled', preview: { ...preview, status: 'ready', finishedAt: now() } });
-      } else {
-        let pending = [];
-        try {
-          const result = await inspect(job, item, stillCurrent);
-          if (!stillCurrent()) return false;
-          pending = result.pending;
-          for (const [key, value] of Object.entries(result.counts)) preview.counts[key] += value;
-        } catch (error) {
-          if (!stillCurrent()) return false;
-          if (error?.code === RATE_LIMITED) return deferBatch(job, error);
-          preview.seriesFailed++;
-          preview.error = safeErrorText(error?.message || error);
-        }
-        preview.checked++;
-        state.commitCheck({ ...job, preview, retryAt: null, error: null }, item, pending);
-      }
+      state.saveBatch({ ...job, phase: 'settled', finishedAt: job.finishedAt || now(), retryAt: null });
       onChange();
       return true;
     }

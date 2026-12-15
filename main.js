@@ -50,7 +50,7 @@ const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporar
 
 const { publishDownloadFile, recoverDownloadPublication } = require('./src/native/download-publication');
 const { artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts } = require('./src/native/artifact-files');
-const { outputTaskTypes, partForType } = require('./src/native/collection-state');
+const { outputTaskTypes, partForType, outputsForTypes } = require('./src/native/collection-state');
 const { metadataParts, METADATA_PARTS, artifactKind } = require('./src/native/download-state');
 const { createOutputMetadataWorker } = require('./src/native/output-metadata-worker');
 const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./src/native/download-names');
@@ -63,7 +63,7 @@ const { localMediaEnv } = require('./src/native/child-env');
 
 const { safeErrorText, sanitizeLogValue } = require('./src/native/error-text');
 
-const { pathConflicts, downloadSeriesCatalog, isCatalogEpisodeLocked } = require('./src/native/download-task-view');
+const { pathConflicts } = require('./src/native/download-task-view');
 
 const { createProxyConfig } = require('./src/native/proxy-config');
 const { createDownloadProxyPool, throwIfDownloadProxyFailed, withoutDownloadProxy } = require('./src/native/download-proxy-pool');
@@ -1296,15 +1296,6 @@ function hasCompleteTaskFile(task, conflicts) {
   return !completeTaskFileError(task, conflicts);
 }
 
-function readVerifiedTaskIdentity(task) {
-  const previous = task.fileIdentity;
-  if (previous?.contentHash) return previous;
-  const identity = readFileIdentity(task.savePath);
-  if (previous ? !sameFileObject(previous, identity) : !legacyFileMatches(task, task.savePath))
-    throw new Error('视频文件已变化');
-  return identity;
-}
-
 function repairTaskDestination(task, knownConflicts) {
   const conflicts = knownConflicts
     ? knownConflicts.get(task.savePath)?.has(task) && knownConflicts.get(task.savePath)
@@ -2103,7 +2094,16 @@ function planSeriesOutputs(state, job, item, detail) {
   const { available } = selectionBatch.readEpisodeDirectory(detail, item.seriesId);
   const selected = (kind, episode) => !selection || selection[kind].some(
     item => item.episodeId === String(episode.vid) && item.index === Number(episode.vid_index));
-  const media = types.includes('media') ? available.filter(episode => selected('media', episode)) : [];
+  let media = types.includes('media') ? available.filter(episode => selected('media', episode)) : [];
+  const reusedMedia = [];
+  if (job.operation) {
+    media = media.filter(episode => {
+      const vid = String(episode.vid);
+      if (!state.checkedArtifact(job.root, item.source, item.seriesId, vid, 'media', Number(episode.vid_index))) return true;
+      if (job.operation === 'download') reusedMedia.push(vid);
+      return false;
+    });
+  }
   const metadata = parts.length ? available.filter(episode => selected('metadata', episode)) : [];
   const expected = new Set(metadata.map(episode => String(episode.vid)));
   const missingByType = {};
@@ -2116,17 +2116,17 @@ function planSeriesOutputs(state, job, item, detail) {
   }
   const metadataWork = [
     ...(types.includes('metadata') && (!selection || selection.seriesMetadata)
-      ? [{ source: item.source, episodeId: '', refresh: !!selection?.refreshSeries }] : []),
+      ? [{ source: item.source, episodeId: '', refresh: job.operation === 'update' || !!selection?.refreshSeries }] : []),
     ...metadata.map(episode => {
       const episodeId = String(episode.vid);
       const target = selection?.metadata.find(item => item.episodeId === episodeId);
-      return { source: item.source, episodeId, episode, refresh: !!target?.refresh, parts: target?.parts ? parts.filter(part => target.parts.includes(part)) : parts, resumeBatch: job.origin.resumeBatch };
+      return { source: item.source, episodeId, episode, refresh: job.operation === 'update' || !!target?.refresh, parts: target?.parts ? parts.filter(part => target.parts.includes(part)) : parts, resumeBatch: job.origin.resumeBatch };
     }),
   ];
   const admission = batchDetail({ ...detail, episodes: media.length ? media : detail.episodes, metadataOnly: !media.length }, item);
-  state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length,
+  state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length + reusedMedia.length,
     metadataTotal: metadata.length, mediaChanged: selection ? selection.media.length - media.length : 0,
-    metadataChanged: selection ? selection.metadata.length - metadata.length : 0, missingByType }, metadataWork);
+    metadataChanged: selection ? selection.metadata.length - metadata.length : 0, missingByType }, metadataWork, reusedMedia);
   outputMetadataWorker?.wake();
   return admission;
 }
@@ -2183,9 +2183,6 @@ function startDownloadBatchRunner(state) {
       const directory = selectionBatch.readEpisodeDirectory(detail, seriesId);
       return detail.metadataOnly ? { ...directory, available: [] } : directory;
     },
-    inspect: (job, item, stillCurrent) => managedRequestOperation({ batchId: job.id, operation: 'episodes' },
-      () => job.origin.type === 'outputs' ? inspectOutputUpdate(state, job, item, stillCurrent)
-        : inspectServiceUpdate(state, job, item, stillCurrent)),
     async admit(job, entry, episodes, stillCurrent) {
       const { item, detail, offset } = entry;
       if (item.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[item.source] === false)
@@ -2255,7 +2252,7 @@ function persistSelectionBatch(plan, locator, origin, id = randomUUID()) {
   const state = store.getDownloadState();
   const { root, quality, rows } = plan.summary;
   const label = rows.length === 1 ? rows[0].title : '批量下载';
-  const job = { id, label, root, quality, locator, origin, createdAt: Date.now(), run: randomUUID(), phase: 'submit',
+  const job = { id, label, root, quality, locator, origin, ...(origin.operation && { operation: origin.operation }), createdAt: Date.now(), run: randomUUID(), phase: 'submit',
     paused: false, admitted: 0, revision: 1, trackEpisodes: true };
   const known = new Map(plan.plans.map(entry => [entry.row.seriesId, entry]));
   state.createBatch(job, rows.map(row => {
@@ -2273,10 +2270,6 @@ function durableBatchTasks(state, job, tasksById, ownTasks) {
   const attached = new Set(state.taskIds(job.id));
   for (const task of ownTasks.get(job.id) || []) attached.add(task.id);
   return [...attached].map(id => tasksById.get(id)).filter(Boolean);
-}
-
-function hasHistoricalCompletion(state, batchId, completed, task) {
-  return completed.has(task.id) && !state.taskConsumers(task).includes(batchId);
 }
 
 function indexDurableBatchTasks() {
@@ -2314,221 +2307,50 @@ async function readServiceCategoryPage({ source, category, genre }, page) {
     totalPages: result.totalPages > 0 ? result.totalPages : null };
 }
 
-function serviceUpdateCounts() {
-  return { new: 0, missing: 0, existing: 0, queued: 0, downloading: 0, failed: 0, locked: 0, pending: 0 };
+function batchOperation(job) {
+  return job.operation || (job.origin?.resumeBatch ? 'update' : 'download');
 }
 
-async function inspectServiceUpdate(state, job, item, stillCurrent) {
-  const { seriesId } = item;
-  const detail = await hongguo.fetchEpisodeList(seriesId, { force: true, contentType: item.contentType });
-  const { available, locked } = selectionBatch.readEpisodeDirectory(detail, seriesId);
-  if (!stillCurrent()) return;
-  const classification = await classifyBatchItem(item, detail);
-  const title = detail.series_title || item.title;
-  const directory = selectionSeriesDirectory({ root: job.root, source: item.source, ...classification, flatOutput: job.origin.flatOutput }, seriesId);
-  const candidates = localEpisodeCandidates(recentDownloadDirectoryIndex(job.root),
-    { ...getCurrentSettings(), root: job.root }, seriesId, title);
-  const tasks = new Map(downloadTasks.filter(task => String(task.hongguoInfo?.series_id) === seriesId
-    && task.savePath && pathInside(job.root, task.savePath))
-    .map(task => [String(task.hongguoInfo.vid), task]));
-  const known = new Set(state.knownEpisodes(job.id, seriesId));
-  const conflicts = pathConflicts(downloadTasks);
-  const counts = { ...serviceUpdateCounts(), locked };
-  const pending = [];
-  for (const episode of available) {
-    if (!stillCurrent()) return;
-    const vid = String(episode.vid), index = Number(episode.vid_index);
-    const previous = tasks.get(vid);
-    const task = taskMatchesEpisode(previous || {}, seriesId, episode) ? previous : null;
-    if (task?.status === 'completed' && (job.quality === 'auto' || Number.parseInt(task.actualQuality, 10) >= Number.parseInt(job.quality, 10))
-      && hasCompleteTaskFile(task, conflicts)) {
-      counts.existing++;
-    } else if (task && !batchTaskHeld(task) && (isTaskInFlight(task) || task.retryAt)) {
-      const field = task.status === 'downloading' ? 'downloading' : 'queued';
-      counts[field]++;
-    } else {
-      const primary = path.join(directory, selectionEpisodeFilename(index, vid));
-      try {
-        const paths = [{ file: primary, classified: true }, ...candidates(episode).filter(candidate => candidate.file !== primary)];
-        if (await reusableLocalEpisode(paths, seriesId, episode, job.quality, primary)) {
-          counts.existing++;
-          continue;
-        }
-      } catch (error) {
-        if (error.code === 'LOCAL_MEDIA_TOOL_ERROR') throw error;
-        counts.failed++;
-        continue;
-      }
-      const field = task?.status === 'failed' && !task.retryAt && !task.resumeAfterRestart ? 'failed'
-        : task || known.has(index) ? 'missing' : 'new';
-      counts[field]++;
-      pending.push([vid, index]);
-    }
-  }
-  counts.pending = pending.length;
-  return { counts, pending };
+function publicTask(task) {
+  const status = task.status === 'retry' ? 'running' : task.status === 'paused' ? 'pending'
+    : task.status === 'cancelled' ? task.completed ? 'partial' : 'failed' : task.status;
+  return { status, total: task.target, completed: task.completed, failed: task.failed, skipped: task.skipped,
+    ...(task.error && { message: safeErrorText(task.error) }) };
 }
 
-async function inspectOutputUpdate(state, job, item, stillCurrent) {
-  const { source, seriesId } = item;
-  if (source !== 'hongguo' && getCurrentSettings().builtin_sources?.[source] === false)
-    throw new Error('此来源已关闭');
-  const detail = await hongguo.fetchEpisodeList(seriesId, { force: true });
-  const { available, locked } = selectionBatch.readEpisodeDirectory(detail, seriesId);
-  if (!stillCurrent()) return;
-  const counts = { ...serviceUpdateCounts(), locked };
-  const previous = state.outputPlan(job.id, seriesId)?.detail?.episodes;
-  const known = new Map((previous || []).map(episode => [String(episode.vid), episode]));
-  const options = job.preview.options;
-  const types = job.origin.typesBySeries?.[seriesId];
-  const mediaRequested = options.outputs.includes('media') && (!types || types.includes('media'));
-  const partsForSeries = options.outputs.includes('metadata')
-    ? (options.metadataParts || (source === 'hongguo' ? METADATA_PARTS : ['base']))
-      .filter(part => !types || types.includes(artifactKind(part))) : [];
-  const media = [], metadata = [], pending = [], newEpisodes = [], unlockedEpisodes = [];
-  const lookup = (episodeId, kind, index) => state.checkedArtifact(job.root, source, seriesId, episodeId, kind, index);
-  const current = new Map(detail.episodes.map(episode => [String(episode.vid), episode]));
-  const seriesChanged = previous && (known.size !== current.size || [...current].some(([id, item]) => {
-    const prior = known.get(id);
-    return !prior || Number(prior.vid_index) !== Number(item.vid_index) || Boolean(prior.locked) !== Boolean(item.locked);
-  }));
-  const refreshSeries = options.refreshSeriesMetadata || !!seriesChanged;
-  const seriesMetadata = options.outputs.includes('metadata') && (!types || types.includes('metadata'))
-    && (!options.metadataParts || options.refreshSeriesMetadata)
-    && (refreshSeries || !lookup('', 'metadata'));
-  for (const episode of available) {
-    const episodeId = String(episode.vid);
-    const index = Number(episode.vid_index);
-    const prior = known.get(episodeId);
-    const change = prior?.locked ? 'unlocked' : !prior && previous ? 'new' : 'missing';
-    if (change === 'new') newEpisodes.push({ episodeId, index });
-    if (change === 'unlocked') unlockedEpisodes.push({ episodeId, index });
-    const ready = lookup(episodeId, 'media', index);
-    const refresh = options.refreshEpisodeMetadata;
-    if (mediaRequested && !ready) {
-      counts[change === 'new' ? 'new' : 'missing']++;
-      media.push({ episodeId, index, change });
-    } else if (ready) counts.existing++;
-    if (partsForSeries.length) {
-      const parts = partsForSeries
-        .filter(part => refresh || !state.checkedArtifact(job.root, source, seriesId, episodeId, artifactKind(part), index));
-      if (parts.length) metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh, parts });
-    }
-    if (media.at(-1)?.episodeId === episodeId || metadata.at(-1)?.episodeId === episodeId) pending.push([episodeId, index]);
-  }
-  counts.pending = pending.length + Number(seriesMetadata);
-  state.saveOutputPreview(job.preview.id, { seriesId, source, media, metadata, seriesMetadata,
-    newEpisodes, unlockedEpisodes, refreshSeries });
-  return { counts, pending };
-}
+const isoTime = value => value > 0 ? new Date(value).toISOString() : null;
 
 function serviceDownloadBackend(state) {
   const lookup = id => {
     const job = state.getBatch(id);
     return job?.origin?.kind === 'service' ? job : null;
   };
-  const tasksFor = (job, { byId, own } = indexDurableBatchTasks()) => durableBatchTasks(state, job, byId, own);
-  const taskHistory = (job, tasks) => {
-    const completed = state.completedTaskIds(job.id);
-    const delivered = state.completedTaskMetadata(job.id);
-    return tasks.map(task => {
-      const { series_id, vid } = task.hongguoInfo || {};
-      const current = series_id && vid && state.getMetadataWork(job.id, String(series_id), String(vid));
-      const metadata = (current && legacyMetadataProgress(current)) || delivered.get(task.id);
-      if (task.status !== 'completed' && hasHistoricalCompletion(state, job.id, completed, task)) {
-        return { id: task.id, hongguoInfo: task.hongguoInfo, status: 'completed', historicalCompletion: true, metadata };
-      }
-      return metadata && task.status === 'completed' ? { ...task, metadata } : task;
-    });
-  };
-  const held = task => !task.historicalCompletion && batchTaskHeld(task) && (task.resumeAfterRestart || task.retryAt || isTaskInFlight(task));
-  const summarizeJob = (job, series) => {
+
+  function summarize(job, page) {
     const programs = state.seriesTasks(job.id);
-    const counts = { queued: 0, downloading: 0, completed: 0, retrying: 0, failed: 0, held: 0 };
-    const metadataCounts = { pending: 0, completed: 0, failed: 0, unknown: 0, skipped: 0 };
-    let episodeTotal = 0;
-    for (const { media } of programs.values()) {
-      if (!media) continue;
-      const statuses = media.episodeStatuses;
-      counts.queued += statuses.pending || 0;
-      counts.downloading += (statuses.running || 0) + (statuses.downloading || 0);
-      counts.completed += statuses.completed || 0;
-      counts.retrying += media.retrying;
-      counts.failed += (statuses.failed || 0) + (statuses.stopped || 0);
-      counts.held += media.held;
-      episodeTotal += Object.values(statuses).reduce((sum, count) => sum + count, 0);
-      for (const field of Object.keys(metadataCounts)) metadataCounts[field] += media.delivery?.[field] || 0;
-    }
-    const items = state.countItems(job.id);
-    const seriesTotal = items.pending + items.submitted + items.failed;
-    const origin = job.origin;
-    const category = origin.type === 'category' ? origin.request : null;
-    const scope = category ? { type: 'category', source: category.source, category: category.category,
-      genre: category.genre, categoryName: category.source === 'hongguo'
-        ? serviceHongguoCategory(category.category, category.genre)?.label || category.category : category.category,
-    } : { type: 'series', seriesId: origin.seriesId, source: origin.source || 'hongguo',
-      title: series?.series_title || null, total: series?.total || series?.episode_count || null };
-    const active = job.phase !== 'settled' || counts.queued + counts.downloading + counts.retrying > 0;
-    const hasErrors = counts.failed || items.failed || job.preview?.skipped || job.scan?.stopReason === 'catalog_error';
-    const status = job.cancelledAt ? 'cancelled' : job.paused ? 'paused' : active ? 'running'
-      : hasErrors ? 'completed_with_errors' : 'completed';
-    let deliveryStatus = status;
-    if (status === 'completed') {
-      if (metadataCounts.pending) deliveryStatus = 'downloaded';
-      else if (metadataCounts.failed) deliveryStatus = 'completed_with_errors';
-    } else if (status === 'completed_with_errors' && metadataCounts.pending) deliveryStatus = 'running';
-    return { id: job.id, ...scope, items, seriesTotal, quality: job.quality, createdAt: job.createdAt, phase: job.phase,
-      status, counts, deliveryStatus, metadataCounts, episodeTotal, tasks: state.batchTasks(job.id, programs) };
-  };
-  const publicTasks = (tasks = {}) => Object.fromEntries(Object.entries(tasks).map(([type,
-    { episodeStatuses, delivery, deliveryError, deliveryRetryAt, seriesMetadataStatus, held, retrying, error, ...task }]) =>
-    [type, { ...task, ...(error && { error: safeErrorText(error) }) }]));
-  function summarizeOutputs(job, { summaryOnly = false } = {}) {
-    const programs = state.seriesTasks(job.id);
-    const stateOf = statuses => statuses.includes('running') ? 'running'
-      : statuses.includes('completed_with_errors') ? 'completed_with_errors' : 'completed';
-    const isActive = task => ['pending', 'retry', 'running'].includes(task?.status);
-    const hasErrors = task => ['partial', 'failed'].includes(task?.status);
-    const diagnostics = (error, retryAt) => ({ ...(error && { error: safeErrorText(error) }), ...(retryAt && { retryAt }) });
-    const series = state.listBatchItems(job.id, -1, 0).map(({ item, status: admission, error }) => {
-      const { seriesId, source } = item;
-      const plan = state.outputPlan(job.id, seriesId);
-      const tasks = programs.get(seriesId) || {};
-      const row = { source, seriesId, tasks: publicTasks(tasks) };
-      const admissionError = admission === 'failed' ? error || '剧目目录无法确认' : null;
-      const types = job.origin.typesBySeries ? outputTaskTypes(job.origin, seriesId) : job.origin.outputs;
-      if (types.includes('media')) {
-        const media = tasks.media;
-        const failed = media?.failed || 0;
-        const status = admissionError ? 'completed_with_errors' : admission === 'pending' || isActive(media) ? 'running'
-          : hasErrors(media) ? 'completed_with_errors' : 'completed';
-        row.media = { status, targetEpisodes: plan?.mediaTotal ?? null, completedEpisodes: media?.completed || 0,
-          ...(failed && { failedEpisodes: failed }), ...diagnostics(admissionError || media?.error, media?.retryAt) };
-      }
-      if (types.some(type => type !== 'media')) {
-        const { metadata, comments, danmaku } = tasks;
-        const parts = { base: metadata?.episodeStatuses || {}, comments: comments?.episodeStatuses || {}, danmaku: danmaku?.episodeStatuses || {} };
-        const delivery = metadata || comments || danmaku;
-        const stages = [metadata, comments, danmaku];
-        const failed = stages.find(hasErrors);
-        const waiting = stages.find(task => task?.retryAt);
-        const status = stages.some(isActive) || (!plan && !admissionError) ? 'running'
-          : failed || plan?.metadataChanged || (!plan && admissionError) ? 'completed_with_errors' : 'completed';
-        row.metadata = { status, parts, ...(delivery?.seriesMetadataStatus && { seriesMetadataStatus: delivery.seriesMetadataStatus }),
-          targetEpisodes: plan?.metadataTotal ?? null, completedEpisodes: delivery?.delivery?.completed || 0,
-          ...diagnostics(delivery?.deliveryError || failed?.error || waiting?.error || (!plan && admissionError),
-            delivery?.deliveryRetryAt || waiting?.retryAt) };
-      }
-      row.status = stateOf([row.media?.status, row.metadata?.status]);
-      return row;
-    });
-    return { jobId: job.id, status: stateOf(series.map(item => item.status)),
-      counts: { totalSeries: series.length, completedSeries: series.filter(item => item.status === 'completed').length,
-        seriesWithErrors: series.filter(item => item.status === 'completed_with_errors').length },
-      series, tasks: state.batchTasks(job.id, programs),
-      ...(!summaryOnly && job.preview && { preview: { ...job.preview, series: state.outputPreviews(job.preview.id) } }),
-    };
+    const allTasks = [...programs.values()].flatMap(tasks => Object.values(tasks));
+    const statuses = allTasks.map(task => publicTask(task).status);
+    const running = statuses.includes('running');
+    const pending = statuses.includes('pending');
+    const errors = statuses.includes('failed') || statuses.includes('partial') || job.scan?.stopReason === 'catalog_error';
+    const progress = allTasks.some(task => task.completed || task.status === 'partial');
+    const status = running ? 'running' : pending || job.phase !== 'settled' && !job.cancelledAt
+      ? progress ? 'running' : 'pending' : errors ? progress ? 'partial' : 'failed'
+        : statuses.length && statuses.every(status => status === 'skipped') ? 'skipped' : 'completed';
+    const counts = state.countItems(job.id);
+    const seriesTotal = counts.pending + counts.submitted + counts.failed;
+    const updatedAt = Math.max(job.createdAt || 0, job.finishedAt || 0, ...allTasks.map(task => task.updatedAt || 0));
+    const active = status === 'running' || status === 'pending';
+    const summary = { batchId: job.id, operation: batchOperation(job), status, seriesTotal,
+      createdAt: isoTime(job.createdAt), updatedAt: isoTime(updatedAt), finishedAt: active ? null : isoTime(updatedAt) };
+    const items = state.listBatchItems(job.id, page?.limit ?? -1, page?.offset ?? 0).map(({ item }) => ({
+      source: item.source || job.origin.source, seriesId: item.seriesId,
+      tasks: Object.fromEntries(Object.entries(programs.get(item.seriesId) || {}).map(([type, task]) => [type, publicTask(task)])),
+    }));
+    if (!page) return { ...summary, items };
+    return { ...summary, items, nextOffset: page.offset + items.length < seriesTotal ? page.offset + items.length : null };
   }
+
   function finishArtifactDeletion(row) {
     deleteArtifactFile(serviceOptions.root, row);
     state.finishArtifactDeletion(row);
@@ -2537,16 +2359,17 @@ function serviceDownloadBackend(state) {
   const upstreamError = error => ({ success: false, error: safeErrorText(error?.message || error),
     ...(error?.code === RATE_LIMITED && { code: error.code, group: error.group, retryAt: error.retryAt }) });
   const ensureQueue = () => {
-    if (storageError || batchClosing || quitCleanup) throw new Error('下载队列暂时不可用');
+    if (storageError || batchClosing || quitCleanup) throw Object.assign(new Error('下载队列暂时不可用'), { status: 503, code: 'WORKER_UNAVAILABLE' });
   };
-  const busy = job => !job || !!(job.cancelledAt || batchActions.has(job.id) || batchClosing || quitCleanup);
   const conflict = error => ({ success: false, error });
   return {
-    hasJob: id => !!lookup(id),
     health() {
       const upstream = upstreamScheduler?.snapshot();
       const error = storageError?.error || batchRunnerError || upstream?.error || (batchClosing || quitCleanup ? '下载进程正在停止' : '');
-      return { success: !error, worker: error ? 'degraded' : 'ready', upstream,
+      return { success: !error, worker: error ? 'degraded' : 'ready',
+        upstream: upstream && { ...upstream, cooldowns: (upstream.cooldowns || []).map(entry =>
+          ({ ...entry, retryAt: isoTime(entry.retryAt) })) },
+        queue: { pending: downloadQueue.length, running: runningDownloads.size },
         ...(error && { error: safeErrorText(error) }) };
     },
     deleteArtifact({ source, seriesId, episodeId, kind }) {
@@ -2558,31 +2381,22 @@ function serviceDownloadBackend(state) {
       try { finishArtifactDeletion(row); } catch (error) { return conflict(safeErrorText(error.message)); }
       return { success: true };
     },
-    modernJob: id => lookup(id)?.origin.type === 'outputs',
-    submit({ source, seriesId, seriesIds, outputs, typesBySeries, quality, key }) {
-      ensureQueue();
+    submit({ items, operation, key }) {
       const id = jobId(key);
       const existing = lookup(id);
-      if (seriesIds) {
-        const origin = { kind: 'service', type: 'outputs', source, seriesIds, outputs, flatOutput: true,
-          ...(typesBySeries && { typesBySeries }) };
-        if (existing) {
-          const same = existing.origin.type === 'outputs' && existing.origin.source === source && existing.quality === quality
-            && JSON.stringify(existing.origin.seriesIds) === JSON.stringify(seriesIds)
-            && seriesIds.every(series => JSON.stringify(outputTaskTypes(existing.origin, series))
-              === JSON.stringify(outputTaskTypes(origin, series)));
-          return same ? { jobId: id, reused: true } : { conflict: true };
-        }
-        const rows = seriesIds.map(value => ({ source, seriesId: value, title: value }));
-        persistSelectionBatch({ plans: [], summary: { root: serviceOptions.root, quality, rows } }, null, origin, id);
-        return { jobId: id, reused: false };
-      }
-      if (existing) return existing.origin.seriesId === seriesId && existing.quality === quality
-        ? { id, source, seriesId, reused: true } : { conflict: true };
-      const row = { seriesId, source, title: seriesId, category: '未分类', genre: '', contentType: '' };
-      persistSelectionBatch({ plans: [], summary: { root: serviceOptions.root, quality, rows: [row] } },
-        null, { kind: 'service', source, seriesId, flatOutput: true, metadataIndependent: true }, id);
-      return { id, source, seriesId, reused: false };
+      const sorted = [...items].sort((a, b) => a.source.localeCompare(b.source) || a.seriesId.localeCompare(b.seriesId));
+      const request = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
+      if (existing) return batchOperation(existing) === operation && existing.origin.requestIdentity === request
+        ? { batchId: id, operation, reused: true } : { conflict: true };
+      ensureQueue();
+      const seriesIds = items.map(item => item.seriesId);
+      const typesBySeries = Object.fromEntries(items.map(item => [item.seriesId, item.types]));
+      const outputs = outputsForTypes(items.flatMap(item => item.types));
+      const origin = { kind: 'service', type: 'outputs', operation, seriesIds, outputs, typesBySeries,
+        flatOutput: true, requestIdentity: request };
+      const rows = items.map(({ source, seriesId }) => ({ source, seriesId, title: seriesId }));
+      persistSelectionBatch({ plans: [], summary: { root: serviceOptions.root, quality: 'auto', rows } }, null, origin, id);
+      return { batchId: id, operation, reused: false };
     },
     async search(keyword, { source, limit }, signal) {
       const channel = source === 'hongguo' && getCurrentSettings().search_app_enabled === true ? 'app' : 'web';
@@ -2608,18 +2422,7 @@ function serviceDownloadBackend(state) {
           })), ...(result.error && { error: safeErrorText(result.error) }) };
       } catch (error) { return { ...scope, results: [], ...upstreamError(error) }; }
     },
-    async getSeries({ source, seriesId }, signal) {
-      try {
-        if (source !== 'hongguo' && getCurrentSettings().builtin_sources?.[source] === false) throw new Error('此来源已关闭');
-        const detail = await managedRequestOperation({ operation: 'episodes', signal }, () => hongguo.fetchEpisodeList(seriesId));
-        const { total, available, locked } = selectionBatch.readEpisodeDirectory(detail, seriesId);
-        return { success: true, source, seriesId, title: detail.series_title, total, listed: detail.episodes.length,
-          downloadable: available.length, locked, episodes: detail.episodes.map(episode => ({
-            index: Number(episode.vid_index), title: episode.title || '', locked: !!episode.locked,
-          })).sort((a, b) => a.index - b.index) };
-      } catch (error) { return { source, seriesId, ...upstreamError(error) }; }
-    },
-    async getSeriesMetadata(request, signal) {
+    async getSeries(request, signal) {
       try {
         if (request.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[request.source] === false)
           throw new Error('此来源已关闭');
@@ -2627,13 +2430,13 @@ function serviceDownloadBackend(state) {
           () => require('./src/native/service-metadata').readSeriesMetadata(request)) };
       } catch (error) { return upstreamError(error); }
     },
-    async getEpisodeMetadata(request, signal) {
+    async getEpisode(request, signal) {
       try {
         if (request.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[request.source] === false)
           throw new Error('此来源已关闭');
         const episode = await managedRequestOperation({ operation: 'metadata', signal },
           () => require('./src/native/service-metadata').readEpisodeMetadata({ ...request, signal }));
-        return { success: true, ...episode };
+        return { success: true, document: episode };
       } catch (error) { return { ...upstreamError(error), ...(error.code === 'EPISODE_NOT_FOUND' && { notFound: true }) }; }
     },
     async getRankings(ranking, signal) {
@@ -2650,12 +2453,12 @@ function serviceDownloadBackend(state) {
             })) };
           }, { limit: 100, deadline: requestTime() + 20000, signal }));
         return { success: true, source, ranking, partial: result.partial,
-          results: result.results.map(row => ({ seriesId: row.series_id, title: row.series_title, total: row.total, rank: row.rank })),
+          results: result.results.map(row => ({ source, seriesId: row.series_id, title: row.series_title, total: row.total ?? null, rank: row.rank })),
           ...(result.error && { error: safeErrorText(result.error) }) };
       } catch (error) { return upstreamError(error); }
     },
     async listCategories(source, signal) {
-      if (source === 'hongguo') return { success: true, source, categories: BROWSE_CATEGORIES.filter(item => item.slug !== 'comic') };
+      if (source === 'hongguo') return { success: true, source, categories: BROWSE_CATEGORIES.filter(item => item.group !== 'rank' && ['real-drama', 'comic-drama', 'ai-drama'].includes(item.slug)) };
       try {
         if (getCurrentSettings().builtin_sources?.[source] === false) throw new Error('此来源已关闭');
         const categories = await managedRequestOperation({ operation: 'catalog', signal }, async () => {
@@ -2682,299 +2485,16 @@ function serviceDownloadBackend(state) {
             total: episodeTotal, ...(rank && { rank }) })) };
       } catch (error) { return { ...upstreamError(error), ...(error.code === 'INVALID_CATALOG' && { invalid: true }) }; }
     },
-    submitCategory({ key, quality, ...request }) {
-      ensureQueue();
-      if (request.source === 'hongguo' && !serviceHongguoCategory(request.category, request.genre))
-        return { invalid: true, error: '红果分类或题材无效' };
-      const id = jobId(key);
-      const existing = lookup(id);
-      const result = { id, type: 'category', source: request.source, reused: !!existing };
-      if (existing) return existing.origin.type === 'category' && existing.quality === quality
-        && Object.keys(request).every(field => existing.origin.request[field] === request[field]) ? result : { conflict: true };
-      const { maxPages, maxSeries, startPage } = request;
-      state.createBatch({ id, label: request.category, root: serviceOptions.root, quality,
-        origin: { kind: 'service', type: 'category', request, flatOutput: true, metadataIndependent: true }, createdAt: Date.now(), run: randomUUID(),
-        phase: 'catalog', page: startPage, paused: false, admitted: 0, revision: 1, trackEpisodes: true,
-        scan: { round: 1, maxPages, maxSeries, roundPages: 0, roundSeries: 0, pagesScanned: 0, selected: 0,
-          nextPage: startPage, remainder: null, duplicatePages: 0, attempts: 0, stopReason: null, error: null },
-      }, []);
-      batchRunner?.wake();
-      return result;
+    listJobs({ offset, limit }) {
+      const batches = state.serviceBatchPage(offset, limit + 1);
+      const jobs = batches.slice(0, limit).map(job => summarize(job));
+      return { jobs, nextOffset: batches.length > limit ? offset + limit : null };
     },
-    continueCategory(id, { maxPages, maxSeries, round }) {
-      ensureQueue();
+    getJob(id, page) {
       const job = lookup(id);
-      const scan = job?.scan;
-      if (scan?.round === round && scan.maxPages === maxPages && scan.maxSeries === maxSeries)
-        return { success: true, id, round, reused: true };
-      if (busy(job) || job.paused || job.phase === 'check' || job.preview?.status === 'applying'
-        || !scan || !scan.stopReason || scan.nextPage === null || round !== scan.round + 1)
-        return { success: false, error: '批次当前没有可继续扫描的目录位置，请刷新批次状态' };
-      state.saveBatch({ ...job, phase: 'catalog', page: scan.nextPage, finishedAt: null, retryAt: null, error: null, appliedPreviewId: null,
-        scan: { ...scan, round, maxPages, maxSeries, roundPages: 0, roundSeries: 0, attempts: 0, stopReason: null, error: null },
-      });
-      batchRunner?.wake();
-      return { success: true, id, round, reused: false };
-    },
-    control(id, action) {
-      const job = lookup(id);
-      if (action === 'cancel' && job?.cancelledAt) return { success: true, id, status: 'cancelled', reused: true };
-      if (busy(job)) return conflict('批次暂时不可操作');
-      if (action === 'resume' && !job.paused && !pausedDownloadBatches.has(id) && !storageError && !batchRunnerError)
-        return { success: true, id, status: 'resumed', reused: true };
-      const paused = action === 'pause';
-      const cancelled = action === 'cancel';
-      const controls = { paused, controlRevision: (job.controlRevision || 0) + 1,
-        error: paused ? job.error : null, ...(cancelled && { cancelledAt: Date.now(), retryAt: null }) };
-      if (cancelled && job.preview && job.preview.status !== 'applied') controls.preview = { ...job.preview, status: 'cancelled' };
-      if (action === 'resume' && storageError) saveDownloadTasks([]);
-      state.saveBatch({ ...job, ...controls });
-      if (paused) pausedDownloadBatches.add(id);
-      else pausedDownloadBatches.delete(id);
-      const count = refreshServiceTaskHolds(state, tasksFor(job), { stop: paused || cancelled });
-      if (action === 'resume') batchRunnerError = '';
-      pumpQueue();
-      outputMetadataWorker?.wake();
-      return { success: true, id, count, status: cancelled ? 'cancelled' : paused ? 'paused' : 'resumed' };
-    },
-    checkUpdate(id, options) {
-      const job = lookup(id);
-      if (busy(job) || job.paused) return conflict('请先恢复批次');
-      if (job.phase === 'check') return { success: true, id, previewId: job.preview.id, status: 'checking', reused: true };
-      if (job.phase !== 'settled') return conflict('请先完成当前批次的入队');
-      const items = state.countItems(id);
-      const preview = { id: randomUUID(), status: 'checking', checked: 0, seriesFailed: 0,
-        seriesTotal: items.submitted + items.pending + items.failed,
-        counts: serviceUpdateCounts(), startedAt: Date.now(),
-        ...(job.origin.type === 'outputs' && { options: { outputs: options?.outputs || job.origin.outputs,
-          refreshSeriesMetadata: options?.refreshSeriesMetadata === true,
-          metadataParts: options?.metadataParts, refreshEpisodeMetadata: options?.refreshEpisodeMetadata === true } }) };
-      state.beginCheck({ ...job, phase: 'check', preview, retryAt: null, error: null });
-      batchRunner?.wake();
-      return { success: true, id, previewId: preview.id, status: preview.status };
-    },
-    applyUpdate(id, previewId, outputs) {
-      const job = lookup(id);
-      if (busy(job) || job.paused || job.preview?.id !== previewId) return conflict('请先完成本次补全核对');
-      const preview = job.preview;
-      if (['applying', 'applied'].includes(preview.status)) return { success: true, id, previewId, status: preview.status, reused: true };
-      if (job.phase !== 'settled' || preview.status !== 'ready') return conflict('请等待核对完成');
-      if (job.origin.type === 'outputs') {
-        const requested = outputs || preview.options.outputs;
-        if (requested.some(value => !preview.options.outputs.includes(value))) return conflict('只可执行已核对的产物类型');
-        const candidates = state.outputPreviews(preview.id).filter(row =>
-          (requested.includes('media') && row.media.length)
-          || (requested.includes('metadata') && (row.metadata.length || row.seriesMetadata)));
-        const updateId = createHash('sha256').update(JSON.stringify(['update', previewId, requested])).digest('hex');
-        if (lookup(updateId)) return { success: true, jobId: updateId, previewId, reused: true };
-        if (!candidates.length) return { success: true, id, previewId, status: 'applied', selectedSeries: 0, reused: true };
-        const seriesIds = candidates.map(row => row.seriesId);
-        const selection = Object.fromEntries(candidates.map(row => [row.seriesId, {
-          media: requested.includes('media') ? row.media : [],
-          metadata: requested.includes('metadata') ? row.metadata : [],
-          seriesMetadata: requested.includes('metadata') && row.seriesMetadata,
-          refreshSeries: row.refreshSeries,
-        }]));
-        const rows = candidates.map(row => ({ source: row.source, seriesId: row.seriesId, title: row.seriesId }));
-        persistSelectionBatch({ plans: [], summary: { root: job.root, quality: job.quality, rows } }, null,
-          { ...job.origin, seriesIds, outputs: requested, selection, resumeBatch: job.id }, updateId);
-        return { success: true, jobId: updateId, previewId, selectedSeries: candidates.length };
-      }
-      if (!preview.counts.pending) {
-        state.saveBatch({ ...job, appliedPreviewId: preview.id, preview: { ...preview, status: 'applied', appliedAt: Date.now() } });
-        return { success: true, id, previewId, status: 'applied', selectedSeries: 0 };
-      }
-      const run = randomUUID();
-      const selectedSeries = state.applyCheck({ ...job, run, phase: 'submit', admitted: 0, error: null, retryAt: null, appliedPreviewId: preview.id,
-        retrySeries: null, seriesAttempts: 0, finishedAt: null,
-        preview: { ...preview, status: 'applying', skipped: 0, skippedEpisodes: [] },
-        update: { run, newSeries: 0, newEpisodes: 0, untrackedSeries: 0 } });
-      batchRunner?.wake();
-      return { success: true, id, previewId, status: 'applying', selectedSeries };
-    },
-    listJobs(options) {
-      const { batches, nextBefore } = state.listServiceBatches(options);
-      if (!batches.length) return { jobs: [], nextBefore };
-      const seriesById = new Map(seriesRegistry.map(series => [series.series_id, series]));
-      const jobs = batches.map(job => {
-        if (job.origin.type === 'outputs') {
-          const { series: _series, ...summary } = summarizeOutputs(job, { summaryOnly: true });
-          return { id: job.id, ...summary };
-        }
-        return summarizeJob(job, seriesById.get(job.origin.seriesId));
-      });
-      return { jobs, nextBefore };
-    },
-    getJobSeries(id, { offset, limit }) {
-      const job = lookup(id);
-      const rows = state.listBatchItems(id, limit + 1, offset);
-      const programs = state.seriesTasks(id);
-      const seriesById = new Map(seriesRegistry.map(series => [series.series_id, series]));
-      const series = rows.slice(0, limit).map(({ item, status, error }) => {
-        const { seriesId } = item;
-        const title = item.title && item.title !== seriesId ? item.title : seriesById.get(seriesId)?.series_title || seriesId;
-        return { seriesId, title, source: item.source || job.origin.source || job.origin.request?.source || 'hongguo', status,
-          tasks: publicTasks(programs.get(seriesId)),
-          ...(error && { error: safeErrorText(error) }) };
-      });
-      return { id, series, nextOffset: rows.length > limit ? offset + limit : null };
-    },
-    getJob(id, { offset = 0, limit } = {}) {
-      const job = lookup(id);
-      if (!job) return null;
-      if (job.origin.type === 'outputs') return summarizeOutputs(job);
-      const seriesId = job.origin.seriesId;
-      const series = seriesRegistry.find(item => item.series_id === seriesId);
-      const tasks = tasksFor(job);
-      const summary = summarizeJob(job, series);
-      const category = summary.type === 'category';
-      if (!category) tasks.sort((a, b) => a.hongguoInfo?.vid_index - b.hongguoInfo?.vid_index);
-      const failure = state.failedItems(id, 1, 0)[0];
-      const error = job.scan?.error || failure?.error || job.error || batchRunnerError || storageError?.error;
-      const episodeLimit = limit ?? (category ? 100 : tasks.length);
-      const nextOffset = offset + episodeLimit < tasks.length ? offset + episodeLimit : null;
-      const episodes = taskHistory(job, tasks.slice(offset, offset + episodeLimit)).map(task => ({
-        ...(category && { seriesId: task.hongguoInfo?.series_id, title: task.hongguoInfo?.series_title }),
-        index: task.hongguoInfo?.vid_index, status: held(task) ? (job.cancelledAt ? 'cancelled' : 'paused') : task.status,
-        ...(task.status === 'completed' && !task.historicalCompletion && { fileId: task.id, actualQuality: task.actualQuality || null }),
-        ...(task.status === 'completed' && (!task.historicalCompletion || task.metadata) && {
-          metadataStatus: task.metadata?.status || 'unknown',
-          deliveryStatus: ['pending', 'retry', 'failed'].includes(task.metadata?.status) ? 'downloaded' : 'completed',
-          ...(['pending', 'retry', 'failed'].includes(task.metadata?.status) && { metadataStage: task.metadata?.stage || 'base' }),
-          ...(task.metadata?.reason && { metadataSkipReason: task.metadata.reason }),
-          ...(task.metadata?.retryAt && { metadataRetryAt: task.metadata.retryAt }),
-          ...(task.metadata?.error && { metadataError: task.metadata.error }),
-        }),
-        ...(task.retryAt && { retryAt: task.retryAt }),
-        ...(task.error && { error: safeErrorText(task.error) }),
-      }));
-      const details = category ? { scan: { round: job.scan.round, pagesScanned: job.scan.pagesScanned,
-          selected: job.scan.selected, roundPages: job.scan.roundPages, roundSeries: job.scan.roundSeries,
-          maxPages: job.scan.maxPages, maxSeries: job.scan.maxSeries, stopReason: job.scan.stopReason,
-          nextPage: job.scan.nextPage, canContinue: !!job.scan.stopReason && job.scan.nextPage !== null && !job.cancelledAt
-            && !job.paused && job.phase !== 'check' && job.preview?.status !== 'applying',
-          pendingOnPage: job.scan.remainder?.entries.length || 0, retryAt: job.phase === 'catalog' ? job.retryAt || null : null },
-      } : { locked: series?.episodes?.filter(episode => episode.locked).length ?? null };
-      return { ...summary, ...details, preview: job.preview || null, cancelledAt: job.cancelledAt || null,
-        admission: state.episodeCounts(job), episodes, nextOffset,
-        ...(summary.source === 'hongguo' && { upstream: upstreamScheduler?.snapshot() }),
-        ...(job.retryAt && { retryAt: job.retryAt }),
-        ...(error && { error: safeErrorText(error) }) };
-    },
-    async retry(id) {
-      const before = lookup(id);
-      if (busy(before) || before.phase === 'check' || before.preview?.status === 'applying') return conflict('批次暂时不可操作');
-      if (before.appliedPreviewId === undefined && before.lastUpdate?.run === before.run && before.preview?.status === 'ready')
-        return conflict('请先重新确认已核对的补全分集');
-      const result = await retryDownloadBatch(id);
-      const job = lookup(id);
-      if (result.success && !busy(job) && !job.paused) {
-        const delivered = state.completedTaskMetadata(job.id);
-        let metadataCount = 0;
-        for (const task of tasksFor(job)) {
-          if (task.status !== 'completed') continue;
-          const previous = delivered.get(task.id);
-          if (previous && previous.status !== 'failed') continue;
-          const metadata = state.getMetadataWork?.(job.id, String(task.hongguoInfo?.series_id), String(task.hongguoInfo?.vid));
-          const queued = (metadata?.status === 'failed' || task.metadata?.status === 'failed')
-            && queueDownloadMetadata(task, undefined, true, job.id);
-          const reopened = previous?.status === 'failed' && state.retryTaskMetadata(job.id, task.id);
-          if (queued || reopened) metadataCount++;
-        }
-        if (metadataCount) result.metadataCount = metadataCount;
-      }
-      if (result.success && job?.scan?.stopReason === 'catalog_error' && !job.paused) {
-        state.saveBatch({ ...job, phase: 'catalog', finishedAt: null, retryAt: null, error: null,
-          scan: { ...job.scan, stopReason: null, attempts: 0, error: null } });
-        batchRunner?.wake();
-        return { ...result, catalog: true };
-      }
-      return result;
-    },
-    getFile(id, fileId) {
-      const job = lookup(id);
-      if (!job) return null;
-      const task = tasksFor(job).find(item => item.id === fileId && item.status === 'completed');
-      if (!hasCompleteTaskFile(task)) return null;
-      try { return { ...task, fileIdentity: readVerifiedTaskIdentity(task) }; }
-      catch (_) { return null; }
+      return job ? summarize(job, page) : null;
     },
   };
-}
-
-const batchActions = new Set();
-
-async function retryDownloadBatch(id) {
-  const state = store.getDownloadState?.();
-  const job = state?.getBatch(String(id));
-  if (!job || quitCleanup || batchClosing || batchActions.has(job.id)) return { success: false, error: '批次暂时不可操作' };
-  batchActions.add(job.id);
-  try {
-    if (proxyStartupFallback) return { success: false, error: '请先修复网络代理配置' };
-    if (job.paused) return { success: false, error: '请先完成或继续当前批次' };
-    const { byId, own } = indexDurableBatchTasks();
-    const candidates = durableBatchTasks(state, job, byId, own);
-    const catalog = downloadSeriesCatalog(seriesRegistry, candidates);
-    const legacyPreview = job.preview?.status === 'applied' && job.lastUpdate?.run === job.run ? job.preview.id : null;
-    const previewId = job.appliedPreviewId === undefined ? legacyPreview : job.appliedPreviewId;
-    const confirmed = new Map();
-    const matchesPreview = task => {
-      if (!previewId) return true;
-      const { series_id, vid, vid_index } = task.hongguoInfo || {};
-      const seriesId = String(series_id);
-      if (!confirmed.has(seriesId)) {
-        const scope = state.confirmedItem(job.id, seriesId);
-        confirmed.set(seriesId, new Map(scope?.id === previewId ? scope.episodes : []));
-      }
-      return confirmed.get(seriesId).get(String(vid)) === Number(vid_index);
-    };
-    const completed = state.completedTaskIds(job.id);
-    const eligible = task => task.status === 'failed' && !task.retryAt &&
-      !hasHistoricalCompletion(state, job.id, completed, task) && matchesPreview(task);
-    let changed = [];
-    for (let index = 0; index < candidates.length; index++) {
-      if (index > 0 && index % 100 === 0) await new Promise(resolve => setImmediate(resolve));
-      const task = candidates[index];
-      if (eligible(task) && !isCatalogEpisodeLocked(task, catalog)) changed.push(task);
-    }
-    if (batchClosing || quitCleanup) return { success: false, error: '批次暂时不可操作' };
-    const current = state.getBatch(job.id);
-    if (!current || current.run !== job.run || current.paused)
-      return { success: false, error: '批次暂时不可操作' };
-    const currentTasks = new Set(downloadTasks);
-    changed = changed.filter(task => currentTasks.has(task) && eligible(task) && !isTaskInFlight(task));
-    const snapshot = snapshotQueueTasks(changed);
-    const inQueue = new Set(downloadQueue.map(task => task.id));
-    const conflicts = changed.length > 0 ? pathConflicts(downloadTasks) : null;
-    for (const task of changed) {
-      clearSourceRetry(task);
-      repairTaskDestination(task, conflicts);
-      task.desktopBatchId = job.id;
-      task.desktopBatchRun = current.run;
-      task.desktopBatchAdmission ||= 'download';
-      Object.assign(task, { status: 'pending', progress: 0, receivedBytes: 0, totalBytes: 0, cancelled: false });
-      delete task.error;
-      delete task.resumeAfterRestart;
-      delete task.resumeRetryAt;
-      if (!inQueue.has(task.id)) downloadQueue.push(task);
-    }
-    try { saveDownloadTasks(changed); }
-    catch (error) { restoreQueueTasks(snapshot); throw error; }
-    if (changed.length) refreshServiceTaskHolds(state, changed);
-    let seriesCount = 0;
-    if (state.countItems(job.id).failed) {
-      seriesCount = state.beginUpdate({ ...current, phase: current.phase === 'settled' ? 'submit' : current.phase }, true, previewId);
-    }
-    batchRunnerError = '';
-    pumpQueue();
-    return { success: true, count: changed.length, seriesCount };
-  } catch (error) {
-    return { success: false, error: safeErrorText(error?.message || error) };
-  } finally {
-    batchActions.delete(job.id);
-
-    batchRunner?.wake();
-  }
 }
 
 function isTaskInFlight(task) {

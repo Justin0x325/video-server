@@ -93,10 +93,6 @@ function openDownloadState(file) {
       );
       CREATE INDEX IF NOT EXISTS output_work_due ON output_metadata_work(part, retry_at) WHERE ${activeWork};
       CREATE INDEX IF NOT EXISTS output_work_artifact ON output_metadata_work(series, episode, part);
-      CREATE TABLE IF NOT EXISTS output_previews (
-        preview TEXT NOT NULL, series TEXT NOT NULL, payload TEXT NOT NULL,
-        PRIMARY KEY (preview, series)
-      );
       CREATE TABLE IF NOT EXISTS output_checkpoints (
         batch TEXT NOT NULL, series TEXT NOT NULL, episode TEXT NOT NULL, part TEXT NOT NULL, payload TEXT NOT NULL,
         PRIMARY KEY (batch, series, episode, part)
@@ -249,6 +245,8 @@ function openDownloadState(file) {
     ORDER BY work.retry_at, work.rowid LIMIT 1`);
   const checkpointCleanup = db.prepare(`DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?
     AND part IN (?, ? || ':partial', ? || ':publication')`);
+  const publishedRefresh = db.prepare(`SELECT 1 FROM collection_work_items WHERE source=? AND series_id=? AND data_type=?
+    AND episode_id=? AND refresh=1 AND status='completed' AND published_identity=? LIMIT 1`);
   const markInvalidArtifact = db.prepare(`UPDATE artifacts SET status='invalid' WHERE source=? AND series_id=? AND episode_id=?
     AND kind=? AND identity=? AND status='ready'`);
   function checkedArtifact(root, source, series, episode, type, index) {
@@ -302,7 +300,7 @@ function openDownloadState(file) {
         reused.add(part);
       } else {
         reused.delete(part);
-        collection.put(id, episode, index, { status: 'pending' });
+        collection.put(id, episode, index, { status: 'pending', refresh });
         changed = true;
       }
     }
@@ -339,8 +337,8 @@ function openDownloadState(file) {
     return result;
   }
   const readBatch = db.prepare('SELECT payload FROM download_batches WHERE id=?');
-  const readServiceBatchPage = db.prepare(`SELECT rowid AS cursor, payload FROM download_batches
-    WHERE rowid < ? AND json_extract(payload, '$.origin.kind') = 'service' ORDER BY rowid DESC LIMIT ?`);
+  const serviceBatchPage = db.prepare(`SELECT payload FROM download_batches
+    WHERE json_extract(payload, '$.origin.kind')='service' ORDER BY rowid DESC LIMIT ? OFFSET ?`);
   const addItem = db.prepare(
     'INSERT OR IGNORE INTO download_batch_items (batch, series, sequence, item, status, detail) VALUES (?, ?, ?, ?, ?, ?)');
   const nextSequence = db.prepare('SELECT COALESCE(MAX(sequence), -1) + 1 AS value FROM download_batch_items WHERE batch=?');
@@ -358,8 +356,6 @@ function openDownloadState(file) {
   const setLinkedMetadata = db.prepare(`UPDATE download_batch_task_completions SET metadata=?
     WHERE task=? AND metadata IS NULL AND batch IN (SELECT batch FROM download_batch_tasks WHERE task=?)`);
   const clearTaskMetadata = db.prepare('UPDATE download_batch_task_completions SET metadata=NULL WHERE batch=? AND task=?');
-  const reopenFailedMetadata = db.prepare(`UPDATE download_batch_task_completions SET metadata=?
-    WHERE batch=? AND task=? AND json_extract(metadata, '$.status') = 'failed'`);
   const completedTasks = db.prepare(`SELECT task FROM download_batch_task_completions WHERE batch=?
     UNION SELECT task FROM download_batch_admissions WHERE batch=? AND kind IN ('existing', 'downloaded', 'repaired')`);
   const readCompletedMetadata = db.prepare('SELECT task, metadata FROM download_batch_task_completions WHERE batch=? AND metadata IS NOT NULL');
@@ -384,16 +380,10 @@ function openDownloadState(file) {
   const countItemStatuses = db.prepare('SELECT status, COUNT(*) AS count FROM download_batch_items WHERE batch=? GROUP BY status');
   const findItem = db.prepare('SELECT 1 FROM download_batch_items WHERE batch=? AND series=?');
   const findConfirmedItem = db.prepare('SELECT confirmed FROM download_batch_items WHERE batch=? AND series=?');
-  const listFailedItems = db.prepare("SELECT item, error FROM download_batch_items WHERE batch=? AND status='failed' ORDER BY sequence LIMIT ? OFFSET ?");
   const readCatalog = db.prepare('SELECT episodes FROM download_batch_catalog WHERE batch=? AND series=?');
   const writeCatalog = db.prepare('INSERT INTO download_batch_catalog VALUES (?, ?, ?) ON CONFLICT(batch, series) DO UPDATE SET episodes=excluded.episodes');
   const eraseCatalog = db.prepare('DELETE FROM download_batch_catalog WHERE batch=?');
   const eraseCheck = db.prepare('DELETE FROM download_batch_check_items WHERE batch=?');
-  const saveCheck = db.prepare('INSERT INTO download_batch_check_items VALUES (?, ?, ?)');
-  const resetCheckedItems = db.prepare(`UPDATE download_batch_items AS item SET status='pending', detail=NULL, offset=0, error=NULL,
-    confirmed=(SELECT json_object('id', ?, 'episodes', json(episodes)) FROM download_batch_check_items
-      WHERE batch=item.batch AND series=item.series)
-    WHERE batch=? AND series IN (SELECT series FROM download_batch_check_items WHERE batch=?) RETURNING item`);
   function taskConsumers(task) {
     const rows = task.downloadAttempt ? readConsumers.all(task.id, task.downloadAttempt) : legacyConsumers.all(task.id);
     return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
@@ -422,7 +412,7 @@ function openDownloadState(file) {
     const directory = plan && JSON.parse(plan.directory);
     for (const type of enabledTypes(batch, series)) {
       const id = collection.key(batch.id, item.source || batch.origin?.source, series, type);
-      collection.ensure(id, { ...batchControl(batch), ...directoryRetry(batch, series), legacy: batch.origin?.type !== 'outputs',
+      collection.ensure(id, { ...batchControl(batch), ...directoryRetry(batch, series), operation: batch.operation || (batch.origin?.resumeBatch ? 'update' : 'download'), legacy: batch.origin?.type !== 'outputs',
         preparing: ['pending','planned'].includes(status) && (!directory || type === 'media'), error: status === 'failed' ? error || '剧目目录无法确认' : null,
         ...(type === 'media' && directory && { target: directory.mediaTotal, changed: directory.mediaChanged }),
         ...(type !== 'media' && directory && { changed: directory.missingByType?.[type] || (type === 'metadata' && !directory.missingByType ? directory.metadataChanged : 0) }) });
@@ -519,7 +509,7 @@ function openDownloadState(file) {
           const input = JSON.parse(row.payload);
           const id = collection.key(row.batch, input.source, row.series, artifactKind(row.part));
           collection.put(id, row.episode, input.episode?.vid_index, { status: row.status === 'running' ? 'pending' : row.status,
-            attempts: row.attempts, retryAt: row.retry_at, error: row.error });
+            attempts: row.attempts, retryAt: row.retry_at, error: row.error, refresh: Boolean(input.refresh) });
         }
         for (const row of db.prepare('SELECT batch,series,episode FROM output_metadata').iterate())
           storeWorkSummary(row.batch, row.series, row.episode);
@@ -558,19 +548,30 @@ function openDownloadState(file) {
         AND status='deleting'`).run(row.source, row.series_id, row.episode_id, row.kind);
     },
     deletingArtifacts() { return db.prepare("SELECT * FROM artifacts WHERE status='deleting'").all(); },
-    planOutputs(batch, series, directory, metadata) {
+    planOutputs(batch, series, directory, metadata, reusedMedia = []) {
       transaction(() => {
         if (!writeOutputPlan.run(batch, series, JSON.stringify(directory)).changes) return;
         for (const work of metadata) insertWork(batch, series, work);
         const job = JSON.parse(readBatch.get(batch).payload);
         const item = db.prepare('SELECT item FROM download_batch_items WHERE batch=? AND series=?').get(batch, series);
-        if (item) syncDirectory(job, JSON.parse(item.item), 'planned');
+        if (item) {
+          const input = JSON.parse(item.item);
+          const id = collection.key(batch, input.source, series, 'media');
+          for (const vid of reusedMedia) collection.reuse(id, vid);
+          syncDirectory(job, input, 'planned');
+        }
       });
     },
     enqueueMetadata(batch, series, metadata, options) {
       return transaction(() => metadata.map(work => insertWork(batch, series, work, options)).some(Boolean));
     },
     getMetadataWork(batch, series, episode) { return readMetadata.get(batch, series, episode); },
+    hasFreshUpdate(batch, artifact) {
+      if (!artifact?.collected_at) return false;
+      const job = JSON.parse(readBatch.get(batch).payload);
+      return job.operation === 'update' && Date.parse(artifact.collected_at) >= job.createdAt &&
+        !!publishedRefresh.get(artifact.source, artifact.series_id, artifact.kind, artifact.episode_id, artifact.identity);
+    },
     nextMetadataPart(part) { return readNextPart.get(artifactKind(part)); },
     saveMetadataPart(row, result, artifacts = []) {
       return transaction(() => {
@@ -585,7 +586,10 @@ function openDownloadState(file) {
         const job = JSON.parse(readBatch.get(row.batch).payload);
         if (result.status === 'completed' && job.root && !checkedArtifact(job.root, id[1], row.series, row.episode,
           id[3], work.episode_index)) throw new Error('元数据成品未通过校验');
-        collection.put(id, row.episode, work.episode_index, result);
+        const published = work.refresh && result.status === 'completed' && artifacts.find(artifact =>
+          artifact.kind === id[3] && artifact.collectedAt);
+        collection.put(id, row.episode, work.episode_index,
+          published ? { ...result, publishedIdentity: JSON.stringify(published.identity) } : result);
         if (result.status === 'completed') checkpointCleanup.run(row.batch, row.series, row.episode, row.part, row.part, row.part);
         const summary = storeWorkSummary(row.batch, row.series, row.episode);
         if (summary.status === 'completed')
@@ -600,14 +604,6 @@ function openDownloadState(file) {
     },
     checkedArtifact,
     registerArtifacts(artifacts) { transaction(() => { for (const artifact of artifacts) saveArtifact(artifact); }); },
-    saveOutputPreview(preview, row) {
-      db.prepare(`INSERT INTO output_previews VALUES (?,?,?) ON CONFLICT(preview,series)
-        DO UPDATE SET payload=excluded.payload`).run(preview, row.seriesId, JSON.stringify(row));
-    },
-    outputPreviews(preview) {
-      return db.prepare('SELECT payload FROM output_previews WHERE preview=? ORDER BY rowid').all(preview)
-        .map(row => JSON.parse(row.payload));
-    },
     hasPendingMetadataArtifact(series, episode) {
       return !!db.prepare("SELECT 1 FROM output_metadata WHERE series=? AND episode=? AND status IN ('pending','retry') LIMIT 1")
         .get(series, episode);
@@ -683,35 +679,11 @@ function openDownloadState(file) {
     },
     getBatch(id) { const row = readBatch.get(id); return row ? JSON.parse(row.payload) : null; },
     listBatches() { return db.prepare('SELECT payload FROM download_batches ORDER BY rowid DESC').all().map(row => JSON.parse(row.payload)); },
-    listServiceBatches({ before, limit }) {
-      const rows = readServiceBatchPage.all(before ?? Number.MAX_SAFE_INTEGER, limit + 1);
-      const nextBefore = rows.length > limit ? rows[limit - 1].cursor : null;
-      return { batches: rows.slice(0, limit).map(row => JSON.parse(row.payload)), nextBefore };
-    },
-    listItems(id, limit, offset) { return listItems.all(id, limit, offset).map(row => JSON.parse(row.item)); },
+    serviceBatchPage(offset, limit) { return serviceBatchPage.all(limit, offset).map(row => JSON.parse(row.payload)); },
     listBatchItems(id, limit, offset) {
       return listItems.all(id, limit, offset).map(row => ({ item: JSON.parse(row.item), status: row.status, error: row.error }));
     },
     hasItem(id, seriesId) { return !!findItem.get(id, seriesId); },
-    beginCheck(batch) {
-      transaction(() => { eraseCheck.run(batch.id); saveBatch(batch); });
-    },
-    commitCheck(batch, item, episodes) {
-      transaction(() => {
-        if (episodes.length) saveCheck.run(batch.id, item.seriesId, JSON.stringify(episodes));
-        saveBatch(batch);
-      });
-    },
-    knownEpisodes(id, seriesId) { return JSON.parse(readCatalog.get(id, seriesId)?.episodes || '[]'); },
-    applyCheck(batch) {
-      return transaction(() => {
-        const reset = resetCheckedItems.all(batch.preview.id, batch.id, batch.id);
-        for (const row of reset) syncDirectory(batch, JSON.parse(row.item), 'pending');
-        clearAdmissions.run(batch.id);
-        saveBatch(batch);
-        return reset.length;
-      });
-    },
     nextUnplannedItem(id) {
       const row = db.prepare("SELECT * FROM download_batch_items WHERE batch=? AND status='pending' AND detail IS NULL ORDER BY sequence LIMIT 1").get(id);
       return row && { item: JSON.parse(row.item), offset: row.offset, detail: null,
@@ -779,30 +751,11 @@ function openDownloadState(file) {
           admitted: (batch.admitted || 0) + count });
       });
     },
-    beginUpdate(batch, failedOnly, previewId) {
-      return transaction(() => {
-        const scope = previewId ? "AND json_extract(confirmed, '$.id')=?" : '';
-        const reset = db.prepare(`UPDATE download_batch_items SET status='pending', detail=NULL, offset=0, error=NULL${failedOnly ? '' : ', confirmed=NULL'}
-          WHERE batch=? ${failedOnly ? "AND status='failed'" : ''} ${scope} RETURNING item`)
-          .all(batch.id, ...(previewId ? [previewId] : []));
-        if (previewId && !reset.length) return 0;
-        for (const row of reset) syncDirectory(batch, JSON.parse(row.item), 'pending');
-        if (!failedOnly) clearAdmissions.run(batch.id);
-        saveBatch(batch);
-        return reset.length;
-      });
-    },
     countItems(id) {
       const counts = { pending: 0, submitted: 0, failed: 0 };
       for (const { status, count } of countItemStatuses.all(id))
         counts[status] = count;
       return counts;
-    },
-    failedItems(id, limit, offset) {
-      return listFailedItems.all(id, limit, offset).map(({ item, error }) => {
-        const { seriesId, title } = JSON.parse(item);
-        return { seriesId, title, error };
-      });
     },
     episodeCounts(batch) {
       if (!batch.trackEpisodes) return { existing: null, shared: null, required: batch.admitted ?? null, downloaded: null, repaired: 0, repairPending: 0 };
@@ -818,17 +771,6 @@ function openDownloadState(file) {
     completedTaskIds(id) { return new Set(completedTasks.all(id, id).map(row => row.task)); },
     completedTaskMetadata(id) {
       return new Map(readCompletedMetadata.all(id).map(row => [row.task, JSON.parse(row.metadata)]));
-    },
-    retryTaskMetadata(id, taskId) {
-      const row = readCompletedTask.get(taskId);
-      if (!row) return false;
-      const task = JSON.parse(row.payload);
-      if (!['pending', 'retry', 'completed', 'skipped'].includes(task.metadata?.status)) return false;
-      return transaction(() => {
-        const changed = reopenFailedMetadata.run(completedMetadata(task), id, taskId).changes;
-        if (changed && task.hongguoInfo?.series_id) collection.refresh(collection.key(id, null, String(task.hongguoInfo.series_id), 'media'));
-        return Boolean(changed);
-      });
     },
     taskConsumers,
   };

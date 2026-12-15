@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-const { requestTimeoutSignal, requestContext, managedRequestOperation } = require('./request-signal');
+const { requestTimeoutSignal, requestContext, managedRequestOperation, RATE_LIMITED, throwIfAborted } = require('./request-signal');
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
 const path = require('node:path');
@@ -84,6 +84,8 @@ async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal, f
   try {
     details = await fetchDetails(seriesId, { signal, force });
   } catch (error) {
+    throwIfAborted(signal);
+    if (error.code === RATE_LIMITED) throw error;
     return { status: 'error', source, code: 'VIDEO_DETAIL_REQUEST_FAILED', reason: '红果分集详情请求失败',
       ...(Number.isInteger(error?.status) && { http_status: error.status }),
       ...(error?.networkFailure && { network_failure: error.networkFailure }) };

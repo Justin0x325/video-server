@@ -62,8 +62,8 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   open();
   return {
     root, open, stop, db: () => state, lookups: () => lookups,
-    plan: (batch, parts, items = [input]) => {
-      state.createBatch({ id: batch, root, phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+    plan: (batch, parts, items = [input], operation = 'download') => {
+      state.createBatch({ id: batch, root, operation, createdAt: Date.now(), phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } }, []);
       state.planOutputs(batch, series, { metadataTotal: items.length }, items.map(item => ({ ...item, parts })));
 
       active.worker.wake();
@@ -373,4 +373,41 @@ test('an unfinished standalone official comments file contributes its items duri
   await until(() => runtime.tasks('comments-only').comments.completed === 1);
   assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).comments.items, [item]);
   assert.equal(runtime.lookups(), 0);
+});
+
+test('concurrent restartable updates share a refreshed artifact, while a later update fetches again', async t => {
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const fetching = new Promise(resolve => { entered = resolve; });
+  t.after(release);
+  let refreshCalls = 0;
+  const runtime = await setup(t, {
+    base: async ({ force }) => {
+      if (force && ++refreshCalls === 1) {
+        entered();
+        await gate;
+      }
+    },
+    comments: async () => commentsDone, danmaku: async () => danmakuDone,
+  });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  const seedSummary = runtime.db().seriesTasks('seed').get(sid).metadata;
+  const refreshed = [{ ...input, refresh: true }];
+  runtime.plan('first-update', ['base'], refreshed, 'update');
+  await fetching;
+  assert.equal(runtime.key('metadata').identity, initial.identity);
+  runtime.plan('overlapping-update', ['base'], refreshed, 'update');
+  release();
+  await until(() => runtime.tasks('first-update').metadata.completed === 1 &&
+    runtime.tasks('overlapping-update').metadata.completed === 1);
+  assert.equal(refreshCalls, 1);
+  assert.notEqual(runtime.key('metadata').identity, initial.identity);
+  await runtime.stop();
+  runtime.open();
+  runtime.plan('later-update', ['base'], refreshed, 'update');
+  await until(() => runtime.tasks('later-update').metadata.completed === 1);
+  assert.equal(refreshCalls, 2);
+  assert.deepEqual(runtime.db().seriesTasks('seed').get(sid).metadata, seedSummary);
 });
