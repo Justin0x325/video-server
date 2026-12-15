@@ -138,7 +138,7 @@ function searchOptions(params) {
   const source = sourceOf(params.get('source') ?? undefined);
   if (['page', 'cursor', 'channel'].some(name => params.has(name)))
     throw new RequestError(400, '搜索请使用 limit 指定返回的剧目数');
-  return { source, limit: queryInteger(params, 'limit', 20, { max: 100 }) };
+  return { source, limit: queryInteger(params, 'limit', 100, { max: 100 }) };
 }
 
 async function startDownloadService({ token, port, interactiveTimeout = 35000 }, backend) {
@@ -152,7 +152,7 @@ async function startDownloadService({ token, port, interactiveTimeout = 35000 },
       const result = await withAbort(operation(controller.signal), controller.signal);
       if (res.destroyed) return;
       if (result.success) return json(res, 200, unwrap ? result.document : result);
-      const status = result.invalid ? 400 : result.notFound ? 404 : result.retryAt ? 429 : 502;
+      const status = result.invalid ? 400 : result.notFound ? 404 : result.retryAt ? 429 : result.code === 'SOURCE_UNSUPPORTED' ? 501 : 502;
       return failure(res, status, result.error, result.code, result.retryAt
         ? { 'Retry-After': Math.max(1, Math.ceil((result.retryAt - Date.now()) / 1000)) } : undefined);
     } catch (error) {

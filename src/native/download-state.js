@@ -249,12 +249,20 @@ function openDownloadState(file) {
     AND episode_id=? AND refresh=1 AND status='completed' AND published_identity=? LIMIT 1`);
   const markInvalidArtifact = db.prepare(`UPDATE artifacts SET status='invalid' WHERE source=? AND series_id=? AND episode_id=?
     AND kind=? AND identity=? AND status='ready'`);
+  const replacingArtifact = db.prepare(`SELECT 1 FROM collection_work_items AS work JOIN output_checkpoints AS receipt
+    ON receipt.batch=work.batch_id AND receipt.series=work.series_id AND receipt.episode=work.episode_id
+      AND receipt.part=(CASE work.data_type WHEN 'metadata' THEN 'base' ELSE work.data_type END) || ':publication'
+    WHERE work.source=? AND work.series_id=? AND work.episode_id=? AND work.data_type=?
+      AND (${activeWork.replace(/status|retry_at/g, name => 'work.' + name)})
+      AND json_extract(receipt.payload, '$.relativePath')=? AND json_extract(receipt.payload, '$.previous.identity')=? LIMIT 1`);
   function checkedArtifact(root, source, series, episode, type, index) {
     if (!root) return null;
     const row = readArtifact.get(source, series, episode, type);
     if (row?.status !== 'ready') return null;
     if (!currentArtifact(root, row)) {
-      markInvalidArtifact.run(source, series, episode, type, row.identity);
+      // A different batch may plan while a replacement is visible but its SQLite registration is still pending.
+      if (type === 'media' || !replacingArtifact.get(source, series, episode, type, row.relative_path, row.identity))
+        markInvalidArtifact.run(source, series, episode, type, row.identity);
       return null;
     }
     return index == null || row.episode_index === index ? row : null;

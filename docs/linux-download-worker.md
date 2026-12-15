@@ -134,16 +134,16 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 | GET | `/v1/artifacts` | 查询节目的就绪成果。 |
 | GET | `/v1/artifacts/file` | 读取一个就绪文件。 |
 
-节目、分集和批次 ID 均为字符串。接口时间使用 ISO 8601 UTC。查询成功返回 HTTP 200，新批次受理返回 202，幂等复用返回 200。错误响应包含 `code` 和 `message`。参数错误返回 400，找不到批次、接口或就绪文件返回 404，幂等键冲突返回 409，上游限流返回 429 及 `Retry-After`，上游错误返回 502。
+节目、分集和批次 ID 均为字符串。接口时间使用 ISO 8601 UTC。查询成功返回 HTTP 200，新批次受理返回 202，幂等复用返回 200。错误响应包含 `code` 和 `message`。参数错误返回 400，找不到批次、接口或就绪文件返回 404，幂等键冲突返回 409，上游限流返回 429 及 `Retry-After`，详情来源未启用或不支持时返回 501，已支持的上游请求失败或数据不完整时返回 502。
 
 ### 内容发现
 
-- 搜索传 `source`、`q` 和可选的 `limit`。默认 20，上限 100。参数 `source` 可取 `hongguo`、`xifan`、`hema`，省略时使用红果。
+- 搜索传 `source`、`q` 和可选的 `limit`。默认 100，上限 100。参数 `source` 可取 `hongguo`、`xifan`、`hema`，省略时使用红果。
 - 分类先传 `source` 查询列表。浏览时加 `category` 和可选的 `page`，默认第 1 页。红果分类为 `real-drama`、`comic-drama`、`ai-drama`，可用返回的 `genres` 继续传 `genre` 筛选。西饭和河马使用来源返回的分类编号。
 - 榜单省略 `ranking` 可查询可用榜单。指定 `hot-drama`、`hot-real-drama`、`hot-comic-drama` 或 `hot-ai-drama` 返回对应的前 100 个节目。
 - 搜索、分类浏览和榜单使用 `results`，每条提供 `source`、`seriesId`、`title` 和 `total`。榜单另带 `rank`。字段缺失时沿用当前来源的数据范围。分类分页通过 `hasMore` 和 `nextPage` 判断。
-- `/v1/series?source=hongguo&seriesId=123456` 返回与整剧基础 JSON 同结构的文档，其中 `episodes` 包含字符串 `episode_id`。查询分集时向 `/v1/episode` 传同一 `source`、`seriesId` 和 `episodeId`。
-- 实时详情与异步采集复用基础元数据模型。实时详情直接返回文档，搜索与目录走发现查询，实际获取基础资料的请求进入 Metadata 队列。
+- `/v1/series?source=hongguo&seriesId=123456` 返回与整剧基础 JSON 同结构的文档，其中 `episodes` 包含字符串 `episode_id`。`total_episodes`、`listed_episodes`、`downloadable_episodes`、`locked_episodes` 分别表示总集数、目录中列出的集数、可下载集数和锁定集数。查询分集时向 `/v1/episode` 传同一 `source`、`seriesId` 和 `episodeId`。
+- 实时详情与异步采集复用基础元数据模型。实时详情直接返回文档，搜索与单纯核对目录走发现查询。西饭和河马的分集目录用于采集节目基础信息时，同一次请求进入 Metadata 队列并供任务规划复用。分集目录足以返回其他来源的基础字段时，`public.status` 为 `unavailable`，并附来源能力标记。
 
 **下载与采集的上游映射**
 
@@ -176,9 +176,11 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 每批接受 1 至 500 个节目条目，按 `source` 和 `seriesId` 合并重复条目并取类型并集。幂等判断包含操作和规范化后的节目、类型集合。相同键更改操作或所选内容会返回 409。受理响应包含 `batchId`、`operation` 和 `reused`，`Location` 指向批次详情。
 
-下载复用完整成果并计入完成数。更新的 `media` 目标是新增或缺失的视频，已就绪的视频不计入更新目标。更新的 `metadata`、`comments`、`danmaku` 会重新采集所选类型的全部目标。结果完整并安全发布后，成果时间才改变。刷新失败时保留原有可用成果。相同目标的并发刷新可共享在提交后发布、身份核对通过的刷新产物。当前仅红果提供评论和弹幕，其他来源的这些类型按 `skipped` 处理。
+下载复用完整成果并计入完成数。更新的 `media` 目标是新增或缺失的视频，已就绪的视频不计入更新目标。更新的 `metadata`、`comments`、`danmaku` 会重新采集所选类型的全部目标。结果完整并安全发布后，成果时间才改变。评论和弹幕刷新仅使用本次采集与本工作项的断点。下载补缺可复用之前的部分采集数据。刷新失败时保留原有可用成果与采集时间。若文件已替换但 SQLite 提交失败，Worker 会恢复旧文件并重试登记；进程中断后，Worker 根据发布凭据校验并登记已发布的文件。相同目标的并发刷新可共享在提交后发布、身份核对通过的刷新产物。当前仅红果提供评论和弹幕，其他来源的这些类型按 `skipped` 处理。
 
 ### 批次进度
+
+零目标及全部跳过的任务返回 `skipped`。全部目标完成返回 `completed`。批次或任务结束时，有部分完整成果返回 `partial`；存在失败但本批次没有完整成果时返回 `failed`。内部部分采集数据保留供续采，终态未采全的工作项计入失败数。
 
 列表和详情都接受 `offset` 与 `limit`，默认 0 和 20，上限 100。列表返回 `jobs` 和 `nextOffset`，每个批次的 `items` 包含节目级任务摘要。详情的分页作用于 `items`。`nextOffset` 为 `null` 表示到末页。
 

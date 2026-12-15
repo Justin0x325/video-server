@@ -2,10 +2,12 @@
 const hongguo = require('./hongguo');
 const { readEpisodeDirectory } = require('./selection-batch');
 const { fetchPublicDetails } = require('./public-details');
-const { buildSeriesMetadata, loadEpisodePublic } = require('./download-metadata');
+const { buildSeriesMetadata, loadEpisodePublic, metadataComplete } = require('./download-metadata');
 const { throwIfAborted } = require('./request-signal');
 
 async function readSeriesMetadata({ source, seriesId, directory, refresh = false }) {
+  if (!['hongguo', 'xifan', 'hema'].includes(source))
+    throw Object.assign(new Error('当前来源不支持节目详情'), { code: 'SOURCE_UNSUPPORTED', retryable: false });
   const details = source === 'hongguo'
     ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 50, withDirectory: !directory, fresh: refresh })
     : null;
@@ -15,6 +17,8 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
   const { document } = await buildSeriesMetadata({
     source, seriesId, series, catalogRefreshed: refresh, fetchers: { publicDetails: async () => details },
   });
+  if (!metadataComplete(document, { source, series_id: seriesId }, 'series'))
+    throw Object.assign(new Error('上游未返回完整节目基础信息或分集目录'), { code: 'UPSTREAM_INCOMPLETE_METADATA' });
   return document;
 }
 
@@ -28,8 +32,10 @@ async function readEpisodeMetadata({ source, seriesId, episodeId, episode, signa
   const index = Number(episode.vid_index);
   const details = basic || (source === 'hongguo'
     ? await loadEpisodePublic(hongguo.fetchAppEpisodeDetails, { seriesId, vid: episodeId, index, signal, force })
-    : { status: 'unavailable', reason: '来源仅提供分集目录' });
+    : { status: 'unavailable', code: 'SOURCE_UNSUPPORTED', reason: '来源仅提供分集目录' });
   throwIfAborted(signal);
+  if (details.status === 'error')
+    throw Object.assign(new Error(details.reason), { code: details.code, retryable: details.retryable });
   return { kind: 'episode', schema_version: 2, source, series_id: seriesId, episode_id: episodeId,
     index, title: episode.ep_title || episode.title || '', locked: !!episode.locked,
     public: details, fetched_at: new Date().toISOString() };

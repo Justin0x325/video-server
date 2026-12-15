@@ -78,11 +78,11 @@ class LocalArtifacts:
             with os.fdopen(descriptor, "rb") as stream:
                 vid, kind = row["episode_id"], row["kind"]
                 collected_at = row["collected_at"] if "collected_at" in row.keys() else None
+                if kind not in KINDS or (kind != "media" and not self.is_complete_metadata(stream, row)):
+                    continue
                 if not vid:
                     if kind == "metadata":
                         series_metadata = availability(True, collected_at)
-                    continue
-                if kind not in KINDS or (kind == "metadata" and not self.is_episode_metadata(stream, row)):
                     continue
                 episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
                                                     **{key: availability() for key in KINDS}})
@@ -117,8 +117,8 @@ class LocalArtifacts:
             except ArtifactError:
                 continue
             with os.fdopen(descriptor, "rb") as stream:
-                if vid and kind == "metadata":
-                    if not self.is_episode_metadata(stream, row):
+                if kind != "media":
+                    if not self.is_complete_metadata(stream, row):
                         break
                     stream.seek(0)
                 yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
@@ -126,15 +126,51 @@ class LocalArtifacts:
         raise ArtifactError(404, "成品未就绪或已下架")
 
     @staticmethod
-    def is_episode_metadata(stream, row):
+    def is_complete_metadata(stream, row):
         try:
             data = json.load(stream)
-        except ValueError:
+            info = os.fstat(stream.fileno())
+            if info.st_size != row["size"] or str(info.st_mtime_ns) != json.loads(row["identity"]).get("mtimeNs"):
+                return False
+            source, series_id, episode_id, kind = (row[key] for key in ("source", "series_id", "episode_id", "kind"))
+            if not isinstance(data, dict) or data.get("series_id") != series_id:
+                return False
+            public = data.get("public") or {}
+            if not episode_id:
+                if kind != "metadata" or data.get("kind") != "series" or data.get("source") != source:
+                    return False
+                episodes = data.get("episodes")
+                if not isinstance(episodes, list) or not episodes:
+                    return False
+                ids, indices = set(), set()
+                for episode in episodes:
+                    vid, index = episode.get("episode_id"), episode.get("index")
+                    if not isinstance(vid, str) or type(index) is not int or index < 1 or vid in ids or index in indices:
+                        return False
+                    prefix = series_id + ":" if source != "hongguo" else ""
+                    pattern = r"[A-Za-z0-9_-]{1,200}" if source == "xifan" else r"[0-9]{1,30}"
+                    if not vid.startswith(prefix) or not re.fullmatch(pattern, vid[len(prefix):]):
+                        return False
+                    ids.add(vid)
+                    indices.add(index)
+                return public.get("status") == "available" if source == "hongguo" else data.get("catalog_status") == "available"
+            if (data.get("kind") != ("episode" if kind == "metadata" else kind)
+                    or data.get("episode_id") != episode_id or data.get("source") not in (None, source)
+                    or (data.get("index") is not None and row["episode_index"] is not None
+                        and float(data["index"]) != row["episode_index"])):
+                return False
+            if kind == "metadata":
+                return ("comments" not in data and "danmaku" not in data
+                        and (public.get("status") == "available"
+                             or (source != "hongguo" and public.get("status") == "unavailable")))
+            discussion = data.get(kind) or {}
+            if discussion.get("status") != "available" or not isinstance(discussion.get("items"), list):
+                return False
+            if kind == "comments":
+                return discussion.get("source") == "official" and discussion.get("stop_reason") == "source_end"
+            return not discussion.get("truncated") and discussion.get("stop_reason") in ("source_end", "timeline_end")
+        except (AttributeError, OSError, TypeError, ValueError, OverflowError):
             return False
-        return (isinstance(data, dict) and data.get("kind") == "episode"
-                and data.get("series_id") == row["series_id"] and data.get("episode_id") == row["episode_id"]
-                and data.get("source") in (None, row["source"])
-                and "comments" not in data and "danmaku" not in data)
 
     def open_verified(self, row):
         parts = row["relative_path"].split("/")

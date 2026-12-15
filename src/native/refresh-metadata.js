@@ -99,7 +99,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
     if (availableSources.has(source) && (source === 'hongguo' || settings?.builtin_sources?.[source] !== false)) {
       try {
         const detail = await managedRequestOperation({ operation: 'episodes', signal }, () => fetchEpisodeList(seriesId, {
-          force: true, contentType: original?.content_type || group[0].hongguoInfo.content_type,
+          force: true, metadata: source !== 'hongguo', contentType: original?.content_type || group[0].hongguoInfo.content_type,
           deadline: requestTime() + 20000,
         }));
         const { total } = readEpisodeDirectory(detail, seriesId);

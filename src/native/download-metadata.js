@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const { requestTimeoutSignal, requestContext, managedRequestOperation, RATE_LIMITED, throwIfAborted } = require('./request-signal');
 const fs = require('node:fs/promises');
-const { constants } = require('node:fs');
+const { constants, lstatSync, linkSync, renameSync } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
 const { fetchAppEpisodeDetails } = require('./hongguo');
 const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
 const { downloadIdName, isIdNamedEpisode } = require('./download-names');
+const { readEpisodeDirectory } = require('./selection-batch');
 
 const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
@@ -18,7 +19,7 @@ const complete = result => ['available', 'unavailable'].includes(result?.status)
 const settledDanmaku = value => complete(value) && !value.truncated
   || value?.status === 'partial' && ['page_limit', 'item_limit'].includes(value.stop_reason);
 const currentDanmaku = (value, version) => version === VERSION && settledDanmaku(value);
-const unsupported = () => ({ status: 'unavailable', reason: '当前来源未接入此类公开数据' });
+const unsupported = () => ({ status: 'unavailable', code: 'SOURCE_UNSUPPORTED', reason: '当前来源未接入此类公开数据' });
 const keepSuccessful = (previous, latest) => previous?.status === 'available' && latest.status !== 'available' ? previous : latest;
 
 function supportsEpisodeDiscussion(episode) {
@@ -216,20 +217,32 @@ async function publishSidecar(file, snapshot, data, check, beforePublish) {
   const temp = path.join(path.dirname(file), '.hg-metadata-' + randomUUID() + '.tmp');
   check();
   try {
-    await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    if (beforePublish) beforePublish(await fs.lstat(temp, { bigint: true }));
-    const current = await fs.lstat(file, { bigint: true }).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-      return null;
-    });
+    await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: Boolean(beforePublish) });
+    const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (Boolean(current) !== Boolean(snapshot.stat) || current && !unchangedSidecar(current, snapshot.stat))
       throw new Error('元数据文件已变化');
     check();
-    if (snapshot.stat) await fs.rename(temp, file);
-    else await fs.link(temp, file);
+    const backup = beforePublish?.(lstatSync(temp, { bigint: true }), temp, current);
+    if (backup) {
+      linkSync(file, backup);
+      await syncMetadataDirectory(file);
+      const observed = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!observed?.isFile() || !['dev', 'ino', 'mtimeNs', 'size'].every(key => current[key] === observed[key]))
+        throw new Error('元数据文件已变化');
+      check();
+    }
+    if (snapshot.stat) renameSync(temp, file);
+    else linkSync(temp, file);
+    if (beforePublish) await syncMetadataDirectory(file);
   } finally {
     await fs.unlink(temp).catch(() => {});
   }
+}
+
+async function syncMetadataDirectory(file) {
+  const directory = await fs.open(path.dirname(file), constants.O_DIRECTORY);
+  try { await directory.sync(); }
+  finally { await directory.close(); }
 }
 
 async function buildSeriesMetadata(options, previous) {
@@ -273,6 +286,16 @@ async function buildSeriesMetadata(options, previous) {
     tags, completion_status: completion, catalog_status: catalogStatus,
     episodes: episodes.length ? episodes : previous?.episodes || [], public: publicInfo,
   };
+  if (document.episodes.length) {
+    try {
+      const counts = seriesDirectory(document);
+      const stated = Number(catalog?.episode_count);
+      document.total_episodes = Number.isSafeInteger(stated) ? Math.max(counts.total, stated) : counts.total;
+      document.listed_episodes = document.episodes.length;
+      document.downloadable_episodes = counts.available.length;
+      document.locked_episodes = counts.locked;
+    } catch { /* Incomplete upstream directories are rejected before registration. */ }
+  }
   const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
   const unchanged = publicCurrent && Object.entries(document).every(([key, value]) =>
     JSON.stringify(previous[key]) === JSON.stringify(value));
@@ -284,9 +307,10 @@ async function exportSeries(file, options) {
   const snapshot = await readSeriesSidecar(file, options.seriesId, options.source);
   options.verifyMetadata?.('', 'metadata', file, snapshot);
   const { document, report, unchanged } = await buildSeriesMetadata(options, snapshot.data);
-  if (document && !unchanged) {
+  const ready = metadataComplete(document, { source: options.source, series_id: options.seriesId }, 'series');
+  if (document && !unchanged && (ready || !metadataComplete(snapshot.data, { source: options.source, series_id: options.seriesId }, 'series'))) {
     await writeSidecar(file, snapshot, document, options.check);
-    if (report.public === 'available' || report.catalog === 'available')
+    if (ready)
       options.onCollected?.('', 'metadata', file, document.fetched_at);
   }
   return report;
@@ -315,6 +339,35 @@ function validateEpisodeSidecar(data, expected, kind) {
     || data.episode_id !== expected.episode_id || (data.index != null && Number.isSafeInteger(expected.index)
       && Number(data.index) !== expected.index)))
     throw Object.assign(new Error('分集元数据文件归属不匹配'), { retryable: false });
+}
+
+function seriesDirectory(data) {
+  const episodes = data.episodes.map(episode => {
+    const vid = episode.episode_id;
+    const suffix = typeof vid === 'string' && vid.slice(data.series_id.length + 1);
+    const valid = data.source === 'hongguo' ? /^\d{1,30}$/.test(vid)
+      : typeof vid === 'string' && vid.startsWith(data.series_id + ':') &&
+        (data.source === 'hema' ? /^\d{1,30}$/.test(suffix) : /^[a-zA-Z0-9_-]{1,200}$/.test(suffix));
+    if (typeof vid !== 'string' || !valid || !Number.isSafeInteger(episode.index))
+      throw new Error('节目分集目录无效');
+    return { vid: episode.episode_id, vid_index: episode.index, locked: episode.locked };
+  });
+  return readEpisodeDirectory({ series_id: data.series_id, total: data.total_episodes, episodes }, data.series_id);
+}
+
+function metadataComplete(data, expected, kind) {
+  if (!data) return false;
+  try {
+    if (kind === 'series') {
+      if (data.kind !== kind || data.source !== expected.source || data.series_id !== expected.series_id) return false;
+      seriesDirectory(data);
+      return expected.source === 'hongguo' ? data.public?.status === 'available' : data.catalog_status === 'available';
+    }
+    validateEpisodeSidecar(data, expected, kind);
+    if (kind === 'episode') return data.public?.status === 'available' ||
+      (expected.source !== 'hongguo' && data.public?.status === 'unavailable');
+    return discussionComplete(kind, data[kind]) && Array.isArray(data[kind].items);
+  } catch { return false; }
 }
 
 async function exportEpisode(file, options) {
@@ -371,20 +424,24 @@ async function exportEpisode(file, options) {
     const { batchId, taskId } = requestContext() || {};
     const data = await managedRequestOperation({ batchId, taskId, operation: 'metadata', queue: 'discussion', signal },
       async () => {
+        const previous = refresh ? null : old;
         if (!supported) return unsupported();
-        if (part === 'comments') return legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous: old });
+        if (part === 'comments') return legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous });
         const result = await fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: base?.media?.duration_seconds,
           signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)),
           fresh: refresh || Boolean(old && old.status !== 'pending'),
         }).catch(() => null);
-        return buildDanmaku(old, result);
+        return buildDanmaku(previous, result);
       });
-    const value = refresh && part === 'comments' ? keepSuccessful(old, data) : data;
-    const document = episodePartDocument(base || { ...ids, schema_version: VERSION }, part, value);
-    await writeSidecar(target, previous, document, check);
-    if (discussionComplete(part, data)) options.onCollected?.(episodeId, part, target, document.fetched_at);
+    const document = episodePartDocument(base || { ...ids, schema_version: VERSION }, part, data);
+    const ready = metadataComplete(document, ids, part);
+    if (!refresh || ready || !metadataComplete(previous.data, ids, part)) {
+      await writeSidecar(target, previous, document, check);
+      if (ready) options.onCollected?.(episodeId, part, target, document.fetched_at);
+    }
     report[part] = data.status;
-    return part === 'comments' ? complete(value) : settledDanmaku(value);
+    if (refresh) return ready || data.status === 'unavailable';
+    return part === 'comments' ? complete(data) : settledDanmaku(data);
   }));
   const failure = parts.find(result => result.status === 'rejected');
   if (failure) throw failure.reason;
@@ -452,4 +509,4 @@ async function exportDownloadMetadata(options) {
 
 module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
   buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, discussionComplete, legacyComments };
+  episodePartDocument, validateEpisodeSidecar, discussionComplete, metadataComplete, syncMetadataDirectory, legacyComments };

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const fs = require('node:fs/promises');
-const { realpathSync } = require('node:fs');
+const { realpathSync, lstatSync, renameSync, unlinkSync } = require('node:fs');
 const path = require('node:path');
 const { readSeriesMetadata, readEpisodeMetadata } = require('./service-metadata');
 const { fetchEpisodeComments, fetchDanmaku } = require('./danmaku');
 const { buildEpisodeComments, mergeEpisodeComments, buildDanmaku, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, discussionComplete, legacyComments } = require('./download-metadata');
+  episodePartDocument, validateEpisodeSidecar, discussionComplete, metadataComplete, syncMetadataDirectory, legacyComments } = require('./download-metadata');
 const { downloadIdName, idEpisodeFilename } = require('./download-names');
 const { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact } = require('./artifact-files');
 const { METADATA_PARTS, artifactKind } = require('./download-state');
@@ -45,8 +45,50 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
 
   function publication(row, part, file, ready, collectedAt) {
     const relativePath = relativeArtifactPath(root, file);
-    return stat => state.metadataCheckpoint(row, part + ':publication',
-      { relativePath, ...artifactFingerprint(stat), ready, collectedAt });
+    return (stat, temp, previous) => {
+      const backup = previous && ready ? temp + '.previous' : null;
+      state.metadataCheckpoint(row, part + ':publication', { relativePath, ...artifactFingerprint(stat), ready, collectedAt,
+        temporary: relativeArtifactPath(root, temp),
+        ...(backup && { backup: relativeArtifactPath(root, backup), previous: artifactFingerprint(previous) }) });
+      return backup;
+    };
+  }
+
+  async function finishPublication(receipt, committed) {
+    if (!receipt?.temporary && !receipt?.backup) return;
+    const file = path.join(root, receipt.relativePath);
+    if (relativeArtifactPath(root, file) !== receipt.relativePath) throw new Error('元数据发布路径无效');
+    guardPath(file, () => {})();
+    const matches = (filename, fingerprint) => {
+      const stat = lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+      return stat?.isFile() && sameArtifactFingerprint(fingerprint, artifactFingerprint(stat));
+    };
+    const ownedPath = relative => {
+      const filename = path.join(root, relative);
+      if (path.dirname(file) !== path.dirname(filename) ||
+          !/^\.hg-metadata-[a-f0-9-]+\.tmp(?:\.previous)?$/.test(path.basename(filename)))
+        throw Object.assign(new Error('元数据暂存路径无效'), { retryable: false });
+      return filename;
+    };
+    let changed = false;
+    if (receipt.backup) {
+      const backup = ownedPath(receipt.backup);
+      if (matches(backup, receipt.previous)) {
+        if (committed || matches(file, receipt.previous)) unlinkSync(backup);
+        else if (matches(file, receipt)) renameSync(backup, file);
+        else throw Object.assign(new Error('发布目标已被外部修改，已保留元数据备份'), { retryable: false });
+        changed = true;
+      }
+    }
+    if (receipt.temporary) {
+      const temporary = ownedPath(receipt.temporary);
+      if (matches(temporary, receipt)) {
+        unlinkSync(temporary);
+        changed = true;
+      }
+    }
+    if (changed) await syncMetadataDirectory(file);
+    return changed;
   }
 
   function validateSnapshot(row, part, file, snapshot, record) {
@@ -79,19 +121,23 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     relativeArtifactPath(root, file);
     await outputDirectory(root, path.dirname(file));
     const verify = guardPath(file, check);
-    const snapshot = await readSidecar(file);
+    let snapshot = await readSidecar(file);
     if (snapshot.data !== null && (snapshot.data.series_id !== row.series || snapshot.data.source !== source || snapshot.data.kind !== 'series'))
       throw Object.assign(new Error('剧目元数据文件归属不匹配'), { retryable: false });
     const receipt = validateSnapshot(row, 'base', file, snapshot, record);
-    if (receipt?.ready) return { artifacts: [registered(row, {}, 'base', file, receipt.collectedAt)] };
+    const expected = { source, series_id: row.series };
+    if (receipt?.ready && metadataComplete(snapshot.data, expected, 'series'))
+      return { artifacts: [registered(row, {}, 'base', file, receipt.collectedAt)] };
+    if (await finishPublication(receipt || state.metadataCheckpoint(row, 'base:publication'), false))
+      snapshot = await readSidecar(file);
     if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
     let document = state.metadataCheckpoint(row, 'document');
-    if (!document) {
+    if (!metadataComplete(document, expected, 'series')) {
       document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail, refresh: refresh || !!record && !snapshot.data });
       state.metadataCheckpoint(row, 'document', document);
     }
     let collectedAt;
-    if (JSON.stringify(snapshot.data) !== JSON.stringify(document)) {
+    if (refresh || !snapshot.stat || JSON.stringify(snapshot.data) !== JSON.stringify(document)) {
       collectedAt = new Date().toISOString();
       await writeSidecar(file, snapshot, document, verify, publication(row, 'base', file, true, collectedAt));
     }
@@ -120,14 +166,17 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     await outputDirectory(root, path.dirname(filename));
     const verify = guardPath(filename, check);
     const ids = { series_id: row.series, source, episode_id: row.episode, index };
-    const snapshot = await readSidecar(filename);
+    let snapshot = await readSidecar(filename);
     validateEpisodeSidecar(snapshot.data, ids, kind);
     const receipt = validateSnapshot(row, part, filename, snapshot, record);
-    if (receipt?.ready) return { artifacts: [registered(row, input, part, filename, receipt.collectedAt)] };
+    if (receipt?.ready && metadataComplete(snapshot.data, ids, kind))
+      return { artifacts: [registered(row, input, part, filename, receipt.collectedAt)] };
+    if (await finishPublication(receipt || state.metadataCheckpoint(row, part + ':publication'), false))
+      snapshot = await readSidecar(filename);
     let collectedAt;
     const force = refreshPart || !!record && !snapshot.data;
     const savedPart = snapshot.data?.[part];
-    const compatible = part === 'base' ? baseComplete(snapshot.data, source) : discussionComplete(part, savedPart);
+    const compatible = metadataComplete(snapshot.data, ids, kind);
     if (input.legacy && !refreshPart && !compatible && part !== 'base' && legacySettled(part, savedPart))
       return { status: savedPart.status === 'unavailable' ? 'skipped' : 'partial', error: savedPart.reason };
     let result = {};
@@ -138,10 +187,11 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       let doc;
       if (part === 'base') {
         const saved = checkpoint('base');
-        doc = saved?.kind === 'episode' ? saved : null;
+        doc = metadataComplete(saved, ids, kind) ? saved : null;
         if (!doc) {
+          const savedPublic = oldDocument?.public || saved;
           const basic = await readEpisodeMetadata({ source, seriesId: row.series, episodeId: row.episode,
-            episode, signal: attemptSignal, force, basic: oldDocument?.public || saved });
+            episode, signal: attemptSignal, force, basic: savedPublic?.status === 'available' ? savedPublic : undefined });
           if (source === 'hongguo' && basic.public.status !== 'available')
             throw Object.assign(new Error(basic.public.reason || '分集基础资料不可用'), { retryable: basic.public.status !== 'unavailable' });
           const media = state.getArtifact(source, row.series, row.episode, 'media');
@@ -152,14 +202,15 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
           checkpoint('base', doc);
         }
       } else {
-        const data = discussionComplete(part, oldDocument?.[part]) ? oldDocument[part]
-          : await captureDiscussion(row, input, part, savedPart, force, checkpoint, attemptSignal);
+        const data = !refreshPart && discussionComplete(part, oldDocument?.[part]) ? oldDocument[part]
+          : await captureDiscussion(row, input, part, refreshPart ? null : savedPart, force, checkpoint, attemptSignal);
         if (!discussionComplete(part, data)) {
           result = { status: data.status === 'unavailable' ? 'skipped' : 'partial', error: data.reason || data.stop_reason };
         }
         doc = episodePartDocument({ ...ids, schema_version: 2 }, part, data);
       }
-      if ((!result.status || !compatible) && JSON.stringify(snapshot.data) !== JSON.stringify(doc)) {
+      if (!result.status && !metadataComplete(doc, ids, kind)) throw new Error('分集成果不完整');
+      if ((!result.status || !compatible) && (refreshPart || JSON.stringify(snapshot.data) !== JSON.stringify(doc))) {
         collectedAt = result.status ? null : new Date().toISOString();
         await writeSidecar(filename, snapshot, doc, verify, publication(row, part, filename, !result.status, collectedAt));
       }
@@ -170,7 +221,8 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     return { ...result, artifacts };
   }
 
-  async function captureDiscussion(row, input, part, previous, refresh, checkpoint, signal) {
+  async function captureDiscussion(row, input, part, previous, force, checkpoint, signal) {
+    const refresh = Boolean(row.refresh);
     const resume = checkpoint(part) || (!refresh && state.previousMetadataCheckpoint(row, part));
     const partial = checkpoint(part + ':partial') || (!refresh && state.previousMetadataCheckpoint(row, part + ':partial'));
     const request = { seriesId: row.series, vid: row.episode, signal, resume, checkpoint: value => checkpoint(part, value) };
@@ -189,7 +241,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         ? (await probeDownloadedMedia(path.join(root, media.relative_path)).catch(() => null))?.duration_seconds : undefined;
       if (!(seconds > 0)) seconds = undefined;
       if (input.legacy) {
-        result = await fetchDanmaku({ seriesId: row.series, vid: row.episode, signal, durationSeconds: seconds, fresh: refresh || !!previous });
+        result = await fetchDanmaku({ seriesId: row.series, vid: row.episode, signal, durationSeconds: seconds, fresh: force || !!previous });
         return buildDanmaku(previous, result);
       }
       result = resume?.success && ['source_end', 'timeline_end'].includes(resume.stop_reason) ? resume
@@ -228,13 +280,19 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       if (skipped) throw Object.assign(new Error(skipped), { code: 'LEGACY_SKIPPED' });
     };
     state.saveMetadataPart(row, { status: 'running', attempts: row.attempts });
+    let result;
+    const receipt = () => state.metadataCheckpoint(row, row.part + ':publication');
     try {
       check();
-      const result = await managedRequestOperation(scope, () => row.episode
+      result = await managedRequestOperation(scope, () => row.episode
         ? publishEpisode(row, input, row.part, check, attemptSignal) : publishSeries(row, input, check));
       check();
-      save(row, input, { status: result.status || 'completed', attempts: row.attempts, error: result.error }, result.artifacts);
     } catch (error) {
+      try { await finishPublication(receipt(), false); }
+      catch (rollbackError) {
+        if (rollbackError.retryable !== false) throw rollbackError;
+        error = rollbackError;
+      }
       if (signal.aborted) return;
       if (error.code === 'LEGACY_SKIPPED') { save(row, input, { status: 'skipped', error: error.message }); return; }
       if (attemptSignal.aborted || error.code === 'BATCH_HELD') {
@@ -244,7 +302,17 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       const step = failureFor(error, row.attempts);
       const partial = row.part !== 'base' && (error.partial || state.metadataCheckpoint(row, row.part));
       save(row, input, { ...step, status: partial ? 'partial' : step.retryAt ? 'retry' : 'failed' });
+      return;
     }
+    const pending = receipt();
+    try {
+      save(row, input, { status: result.status || 'completed', attempts: row.attempts, error: result.error }, result.artifacts);
+    } catch (error) {
+      // A failed SQLite transaction leaves the execution retryable and the old artifact intact.
+      await finishPublication(pending, false);
+      throw error;
+    }
+    await finishPublication(pending, true).catch(error => log('元数据发布备份清理失败', safeErrorText(error.message)));
   }
 
   const wake = () => {
@@ -280,10 +348,6 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   };
   signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
   return { wake, stop: () => Promise.allSettled([...running.values()].map(entry => entry.promise)) };
-}
-
-function baseComplete(data, source) {
-  return data?.public?.status === 'available' || source !== 'hongguo' && data?.public?.status === 'unavailable';
 }
 
 function legacySettled(part, data) {

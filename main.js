@@ -797,9 +797,8 @@ function completeMetadataArtifacts(task) {
   try {
     const record = artifactRecord(serviceOptions.root, seriesFile, { seriesId, kind: 'metadata' });
     const data = JSON.parse(fs.readFileSync(seriesFile, 'utf8'));
-    if (!alreadyReady('') && data.kind === 'series' && data.series_id === seriesId && data.source === record.source
-        && Array.isArray(data.episodes) && data.episodes.length > 0 &&
-        (record.source === 'hongguo' ? data.public?.status === 'available' : data.catalog_status === 'available'))
+    if (!alreadyReady('') && require('./src/native/download-metadata').metadataComplete(data,
+      { series_id: seriesId, source: record.source }, 'series'))
       records.push(record);
   } catch {}
   return records.concat(episodeArtifacts(serviceOptions.root, episodeFile,
@@ -2154,7 +2153,15 @@ function startDownloadBatchRunner(state) {
         const existing = state.outputPlan(job.id, item.seriesId);
         if (existing) return existing.admission;
       }
-      const detail = await hongguo.fetchEpisodeList(item.seriesId, { contentType: item.contentType, force: true });
+      const selection = job.origin?.selection?.[item.seriesId];
+      const capturesSeries = job.origin?.type === 'outputs'
+        ? outputTaskTypes(job.origin, item.seriesId).includes('metadata') && (!selection || selection.seriesMetadata)
+        : job.origin?.metadataIndependent;
+      const metadata = ['xifan', 'hema'].includes(item.source) && capturesSeries &&
+        (job.operation === 'update' || selection?.refreshSeries ||
+          !state.checkedArtifact(job.root, item.source, item.seriesId, '', 'metadata'));
+      const detail = await hongguo.fetchEpisodeList(item.seriesId, { contentType: item.contentType, force: true,
+        ...(metadata && { metadata: true }) });
       if (!stillCurrent()) return detail;
       if (job.origin?.kind === 'service') {
         selectionBatch.readEpisodeDirectory(detail, item.seriesId);
@@ -2314,7 +2321,7 @@ function batchOperation(job) {
 function publicTask(task) {
   const status = task.status === 'retry' ? 'running' : task.status === 'paused' ? 'pending'
     : task.status === 'cancelled' ? task.completed ? 'partial' : 'failed' : task.status;
-  return { status, total: task.target, completed: task.completed, failed: task.failed, skipped: task.skipped,
+  return { status, total: task.target, completed: task.completed, failed: (task.failed || 0) + (task.partial || 0), skipped: task.skipped,
     ...(task.error && { message: safeErrorText(task.error) }) };
 }
 
@@ -2333,10 +2340,11 @@ function serviceDownloadBackend(state) {
     const running = statuses.includes('running');
     const pending = statuses.includes('pending');
     const errors = statuses.includes('failed') || statuses.includes('partial') || job.scan?.stopReason === 'catalog_error';
-    const progress = allTasks.some(task => task.completed || task.status === 'partial');
+    const progress = allTasks.some(task => task.completed > 0);
+    const skipped = allTasks.some(task => task.status === 'skipped' && task.target > 0);
     const status = running ? 'running' : pending || job.phase !== 'settled' && !job.cancelledAt
       ? progress ? 'running' : 'pending' : errors ? progress ? 'partial' : 'failed'
-        : statuses.length && statuses.every(status => status === 'skipped') ? 'skipped' : 'completed';
+        : !progress ? 'skipped' : skipped ? 'partial' : 'completed';
     const counts = state.countItems(job.id);
     const seriesTotal = counts.pending + counts.submitted + counts.failed;
     const updatedAt = Math.max(job.createdAt || 0, job.finishedAt || 0, ...allTasks.map(task => task.updatedAt || 0));
@@ -2357,7 +2365,8 @@ function serviceDownloadBackend(state) {
   }
   const jobId = key => key ? createHash('sha256').update('hongguo-service:' + key).digest('hex') : randomUUID();
   const upstreamError = error => ({ success: false, error: safeErrorText(error?.message || error),
-    ...(error?.code === RATE_LIMITED && { code: error.code, group: error.group, retryAt: error.retryAt }) });
+    ...(error?.code && { code: error.code }),
+    ...(error?.code === RATE_LIMITED && { group: error.group, retryAt: error.retryAt }) });
   const ensureQueue = () => {
     if (storageError || batchClosing || quitCleanup) throw Object.assign(new Error('下载队列暂时不可用'), { status: 503, code: 'WORKER_UNAVAILABLE' });
   };
@@ -2425,7 +2434,7 @@ function serviceDownloadBackend(state) {
     async getSeries(request, signal) {
       try {
         if (request.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[request.source] === false)
-          throw new Error('此来源已关闭');
+          throw Object.assign(new Error('此来源已关闭'), { code: 'SOURCE_UNSUPPORTED' });
         return { success: true, document: await managedRequestOperation({ operation: 'metadata', signal },
           () => require('./src/native/service-metadata').readSeriesMetadata(request)) };
       } catch (error) { return upstreamError(error); }
@@ -2433,7 +2442,7 @@ function serviceDownloadBackend(state) {
     async getEpisode(request, signal) {
       try {
         if (request.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[request.source] === false)
-          throw new Error('此来源已关闭');
+          throw Object.assign(new Error('此来源已关闭'), { code: 'SOURCE_UNSUPPORTED' });
         const episode = await managedRequestOperation({ operation: 'metadata', signal },
           () => require('./src/native/service-metadata').readEpisodeMetadata({ ...request, signal }));
         return { success: true, document: episode };

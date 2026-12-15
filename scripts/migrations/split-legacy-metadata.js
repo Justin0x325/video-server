@@ -8,7 +8,7 @@ const { createNodeDownloadPlatform } = require('../../src/native/node-download-p
 const { selectionSource } = require('../../src/native/selection-model.mjs');
 const { idEpisodeFilename, isIdNamedEpisode } = require('../../src/native/download-names');
 const { artifactFingerprint, sameArtifactFingerprint, artifactRecord, relativeArtifactPath } = require('../../src/native/artifact-files');
-const { episodePartPath, validateEpisodeSidecar, discussionComplete } = require('../../src/native/download-metadata');
+const { episodePartPath, validateEpisodeSidecar, discussionComplete, metadataComplete } = require('../../src/native/download-metadata');
 const { fileIdentityStillSameObject, legacyFileMatches, validateDirectoryIdentity } = require('../../src/native/file-identity');
 const { pathConflicts } = require('../../src/native/download-task-view');
 const { nasDirectoryIdentityCurrent } = require('../../src/native/nas-export');
@@ -231,11 +231,8 @@ function verifyData(data, ids, kind) {
 }
 
 function artifactStatus(data, ids, kind) {
-  if (kind !== 'metadata') return discussionComplete(kind, data[kind]) ? 'ready' : 'partial';
-  if (!ids.episodeId) return (ids.source === 'hongguo' ? data.public?.status === 'available' : data.catalog_status === 'available')
-    && Array.isArray(data.episodes) && data.episodes.length ? 'ready' : 'partial';
-  return data.public?.status === 'available' || ids.source !== 'hongguo' && data.public?.status === 'unavailable'
-    ? 'ready' : 'partial';
+  return metadataComplete(data, { source: ids.source, series_id: ids.seriesId, episode_id: ids.episodeId, index: ids.index },
+    kind === 'metadata' ? (ids.episodeId ? 'episode' : 'series') : kind) ? 'ready' : 'partial';
 }
 
 function targets(original, ids, file, recordedAt) {

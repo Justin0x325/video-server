@@ -27,8 +27,9 @@ function taskStatus(counts, retryAt, preparing, held, error) {
   if (held) return held;
   if (counts.running) return 'running';
   if (counts.pending || preparing) return retryAt ? 'retry' : 'pending';
-  if (counts.failed || counts.partial || error) return counts.completed || counts.partial ? 'partial' : 'failed';
-  return counts.skipped && counts.skipped === counts.target ? 'skipped' : 'completed';
+  if (counts.failed || counts.partial || error) return counts.completed ? 'partial' : 'failed';
+  if (!counts.completed) return 'skipped';
+  return counts.completed === counts.target ? 'completed' : 'partial';
 }
 
 function createCollectionState(db) {

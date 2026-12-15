@@ -43,7 +43,7 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   const open = () => {
     state = openDownloadState(path.join(root, 'state.sqlite'));
     const controller = new AbortController();
-    const worker = createOutputMetadataWorker({ state, root, signal: controller.signal, isEnabled: () => true, log: assert.fail });
+    const worker = createOutputMetadataWorker({ state, root, signal: controller.signal, isEnabled: () => true, log: handlers.log || assert.fail });
     active = { controller, worker };
     return worker;
   };
@@ -226,7 +226,8 @@ test('a partial refresh leaves the previously verified discussion file available
   const contents = await fs.readFile(file, 'utf8');
   refreshing = true;
   runtime.plan('partial-refresh', ['danmaku'], [{ ...input, refresh: true, legacy: true }]);
-  await until(() => runtime.tasks('partial-refresh').danmaku.status === 'partial');
+  await until(() => runtime.tasks('partial-refresh').danmaku.status === 'failed');
+  assert.equal(runtime.tasks('partial-refresh').danmaku.completed, 0);
   assert.equal(await fs.readFile(file, 'utf8'), contents);
   assert.ok(currentArtifact(runtime.root, runtime.key('danmaku')));
 });
@@ -338,6 +339,8 @@ test('a verified publication checkpoint recovers a replaced metadata inode after
   const file = path.join(runtime.root, initial.relative_path);
   const next = '2026-12-15T12:00:00.000Z';
   const document = { ...JSON.parse(await fs.readFile(file, 'utf8')), fetched_at: next };
+  const backup = path.join(path.dirname(file), '.hg-metadata-abcd.tmp.previous');
+  await fs.link(file, backup);
   await fs.writeFile(file + '.pending', JSON.stringify(document));
   const db = runtime.db();
   db.createBatch({ id: 'restart', root: runtime.root, phase: 'settled', paused: true,
@@ -345,18 +348,22 @@ test('a verified publication checkpoint recovers a replaced metadata inode after
   db.planOutputs('restart', sid, { metadataTotal: 1 }, [{ ...input, parts: ['base'], refresh: true }]);
   db.metadataCheckpoint({ batch: 'restart', series: sid, episode: vid }, 'base:publication', {
     relativePath: initial.relative_path, ...artifactFingerprint(await fs.stat(file + '.pending', { bigint: true })),
-    ready: true, collectedAt: next,
+    ready: true, collectedAt: next, backup: path.relative(runtime.root, backup),
+    previous: { size: initial.size, identity: JSON.parse(initial.identity) },
   });
   await fs.rename(file + '.pending', file);
   await runtime.stop();
   const reopened = runtime.open();
   const state = runtime.db();
+  assert.equal(state.checkedArtifact(runtime.root, 'hongguo', sid, vid, 'metadata', 1), null);
+  assert.deepEqual(runtime.key('metadata'), initial, 'pending replacement does not invalidate the old registration');
   state.saveBatch({ ...state.getBatch('restart'), paused: false });
   reopened.wake();
   await until(() => runtime.tasks('restart').metadata.completed === 1);
   assert.equal(runtime.lookups(), 1);
   assert.ok(currentArtifact(runtime.root, runtime.key('metadata')));
   assert.equal(runtime.key('metadata').collected_at, next);
+  await assert.rejects(fs.stat(backup), { code: 'ENOENT' });
 });
 
 test('an unfinished standalone official comments file contributes its items during backfill', async t => {
@@ -410,4 +417,103 @@ test('concurrent restartable updates share a refreshed artifact, while a later u
   await until(() => runtime.tasks('later-update').metadata.completed === 1);
   assert.equal(refreshCalls, 2);
   assert.deepEqual(runtime.db().seriesTasks('seed').get(sid).metadata, seedSummary);
+});
+
+test('discussion refresh replaces old items and resumes only its own capture', async t => {
+  let refresh = false;
+  const resumed = new Set();
+  const commentPage = (id, content) => ({ data_list: [{ comment: {
+    comment_id: id, common: { status: 1, group_id: vid, content: { text: content } },
+  } }] });
+  const danmakuItem = id => ({ id, time: 1, text: id });
+  const runtime = await setup(t, {
+    async comments({ resume, checkpoint }) {
+      if (!refresh) return { ...commentsDone, pages: [commentPage('1', 'old')] };
+      if (!resume) {
+        checkpoint({ pages: [commentPage('2', 'new first')], cursor: 2, stop_reason: 'page_limit' });
+        return { ...commentsDone, stop_reason: 'page_limit' };
+      }
+      resumed.add('comments');
+      assert.equal(resume.cursor, 2);
+      return { ...commentsDone, pages: [...resume.pages, commentPage('3', 'new second')] };
+    },
+    async danmaku({ resume, checkpoint }) {
+      if (!refresh) return { ...danmakuDone, items: [danmakuItem('old')] };
+      if (!resume) {
+        checkpoint({ items: [danmakuItem('first')], nextMs: 10, stop_reason: 'page_limit' });
+        return { ...danmakuDone, truncated: true, stop_reason: 'page_limit' };
+      }
+      resumed.add('danmaku');
+      assert.equal(resume.nextMs, 10);
+      return { ...danmakuDone, items: [...resume.items, danmakuItem('second')] };
+    },
+  });
+  runtime.plan('old', ['comments', 'danmaku']);
+  await until(() => ['comments', 'danmaku'].every(part => runtime.tasks('old')[part].completed === 1));
+  const previous = Object.fromEntries(['comments', 'danmaku'].map(part => [part, runtime.key(part)]));
+  refresh = true;
+  runtime.plan('refresh', ['comments', 'danmaku'], [{ ...input, refresh: true, resumeBatch: 'old' }], 'update');
+  await until(() => ['comments', 'danmaku'].every(part => runtime.tasks('refresh')[part].completed === 1));
+  assert.deepEqual([...resumed].sort(), ['comments', 'danmaku']);
+  for (const [part, ids] of [['comments', ['2', '3']], ['danmaku', ['first', 'second']]]) {
+    const row = runtime.key(part);
+    const json = JSON.parse(await fs.readFile(path.join(runtime.root, row.relative_path), 'utf8'));
+    assert.deepEqual(json[part].items.map(item => item.id), ids);
+    assert.ok(row.collected_at > previous[part].collected_at);
+  }
+});
+
+test('a SQLite COMMIT failure restores the previous inode and timestamp before retrying publication', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const logs = [];
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone, log: (...args) => logs.push(args) });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  const file = path.join(runtime.root, initial.relative_path);
+  const contents = await fs.readFile(file, 'utf8');
+  const sql = new DatabaseSync(path.join(runtime.root, 'state.sqlite'));
+  t.after(() => sql.close());
+  sql.exec(`CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE fixture_commit_failure (id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER reject_publish AFTER UPDATE OF identity ON artifacts WHEN new.identity!=old.identity
+    BEGIN INSERT INTO fixture_commit_failure VALUES (1); END;`);
+  runtime.plan('commit-retry', ['base'], [{ ...input, refresh: true }], 'update');
+  await until(() => logs.some(args => args.join(' ').includes('FOREIGN KEY')));
+  assert.equal(runtime.tasks('commit-retry').metadata.status, 'running');
+  assert.deepEqual(runtime.key('metadata'), initial);
+  assert.equal(await fs.readFile(file, 'utf8'), contents);
+  assert.ok(currentArtifact(runtime.root, initial));
+  assert.ok(runtime.checkpoint('commit-retry', 'base:publication'));
+  sql.exec('DROP TRIGGER reject_publish');
+  await runtime.stop();
+  runtime.open().wake();
+  await until(() => runtime.tasks('commit-retry').metadata.completed === 1);
+  assert.equal(runtime.lookups(), 2);
+  assert.ok(runtime.key('metadata').collected_at > initial.collected_at);
+  assert.notEqual(runtime.key('metadata').identity, initial.identity);
+  assert.deepEqual(await fs.readdir(path.dirname(file)), [path.basename(file)]);
+});
+
+test('programme publication replaces an invalid checkpoint with verified source data', async t => {
+  const series = 'hema:123456';
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone }, series, 'hema');
+  const state = runtime.db();
+  state.createBatch({ id: 'programme', root: runtime.root, phase: 'settled', paused: true,
+    origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+  state.planOutputs('programme', series, {}, [{ source: 'hema', episodeId: '',
+    detail: { series_id: series, tags: [], completion_status: 'completed',
+      episodes: [{ vid: series + ':1', vid_index: 1 }] } }]);
+  state.metadataCheckpoint({ batch: 'programme', series, episode: '' }, 'document',
+    { kind: 'series', source: 'hema', series_id: series, catalog_status: 'error', episodes: [] });
+  await runtime.stop();
+  const worker = runtime.open();
+  runtime.db().saveBatch({ ...runtime.db().getBatch('programme'), paused: false });
+  worker.wake();
+  await until(() => runtime.tasks('programme').metadata.completed === 1);
+  const result = runtime.key('metadata', '');
+  assert.ok(currentArtifact(runtime.root, result));
+  const doc = JSON.parse(await fs.readFile(path.join(runtime.root, result.relative_path), 'utf8'));
+  assert.equal(doc.catalog_status, 'available');
+  assert.equal(doc.episodes[0].episode_id, series + ':1');
 });

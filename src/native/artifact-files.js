@@ -59,16 +59,17 @@ function currentArtifact(root, row) {
     const { file, size, identity } = inspectFile(root, row.relative_path);
     const recorded = JSON.parse(row.identity);
     if (size !== row.size || !Object.keys(identity).every(key => identity[key] === recorded[key])) return false;
-    if (row.kind === 'metadata' && row.episode_id) {
-      const { validateEpisodeSidecar } = require('./download-metadata');
+    if (row.kind !== 'media') {
+      const { metadataComplete } = require('./download-metadata');
       const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const before = fs.fstatSync(fd, { bigint: true });
         if (!before.isFile() || !sameArtifactFingerprint({ size, identity }, artifactFingerprint(before))) return false;
         const data = JSON.parse(fs.readFileSync(fd, 'utf8'));
         if (!data || !sameArtifactFingerprint({ size, identity }, artifactFingerprint(fs.fstatSync(fd, { bigint: true })))) return false;
-        validateEpisodeSidecar(data, { source: row.source, series_id: row.series_id,
-          episode_id: row.episode_id, index: row.episode_index }, 'episode');
+        const kind = row.kind === 'metadata' ? (row.episode_id ? 'episode' : 'series') : row.kind;
+        return metadataComplete(data, { source: row.source, series_id: row.series_id,
+          episode_id: row.episode_id, index: row.episode_index }, kind);
       } finally {
         fs.closeSync(fd);
       }
@@ -78,7 +79,7 @@ function currentArtifact(root, row) {
 }
 
 function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
-  const { episodePartPath, discussionComplete, validateEpisodeSidecar } = require('./download-metadata');
+  const { episodePartPath, metadataComplete } = require('./download-metadata');
   const source = selectionSource(seriesId);
   if (!source) return [];
   const ids = { series_id: seriesId, source, episode_id: episodeId, index };
@@ -91,10 +92,7 @@ function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
       const filename = episodePartPath(file, part);
       const record = artifactRecord(root, filename, { seriesId, episodeId, index, kind });
       const data = JSON.parse(fs.readFileSync(filename, 'utf8'));
-      validateEpisodeSidecar(data, ids, part === 'base' ? 'episode' : part);
-      const ready = part === 'base' ? data.public?.status === 'available' ||
-        (source !== 'hongguo' && data.public?.status === 'unavailable') : discussionComplete(part, data[part]);
-      if (!ready) continue;
+      if (!metadataComplete(data, ids, part === 'base' ? 'episode' : part)) continue;
       artifacts.push(record);
     } catch {}
   }

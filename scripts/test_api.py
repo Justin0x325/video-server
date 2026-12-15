@@ -148,7 +148,7 @@ def json_checks(endpoint, data, query, submitted):
             require(len(ids) == len(rows) and all(isinstance(id_, str) for id_ in ids), "剧目 ID 必须是字符串")
             if endpoint.name in ("rankings", "search"):
                 require(len(ids) == len(set(ids)), "剧目 ID 重复")
-                cap = 100 if endpoint.name == "rankings" else int(params.get("limit", 20))
+                cap = 100 if endpoint.name == "rankings" else int(params.get("limit", 100))
                 require(len(ids) <= cap, f"结果超过 {cap} 部")
                 if endpoint.name == "rankings":
                     require(all(type(row.get("rank")) is int for row in rows), "缺少上游名次")

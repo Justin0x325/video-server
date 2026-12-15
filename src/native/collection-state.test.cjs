@@ -60,7 +60,8 @@ test('persisted program tasks represent whole-program metadata and each missing 
   const { state } = runtime;
   runtime.batch('mixed', [first, second]);
   const { record: localVideo } = runtime.save(first, episode, 'media', 'locally verified');
-  runtime.save(first, '', 'metadata', { source, kind: 'series', series_id: first });
+  runtime.save(first, '', 'metadata', { source, kind: 'series', series_id: first,
+    public: { status: 'available' }, episodes: [{ episode_id: episode, index: 1 }] });
   runtime.save(first, episode, 'metadata', episodeDocument(first));
   runtime.save(second, episode, 'metadata', episodeDocument(second));
   runtime.save(second, episode, 'comments', { ...episodeDocument(second), kind: 'comments', comments });
@@ -180,5 +181,37 @@ test('phase-two migration preserves historical media, metadata states and checkp
     assert.deepEqual(runtime.state.metadataCheckpoint(runtime.state.nextMetadataPart('danmaku'), 'danmaku'), JSON.parse(checkpoint));
     assert.equal(workItems(runtime, job.id).length, 4);
     assert.equal(runtime.read('SELECT COUNT(*) AS n FROM output_metadata_work WHERE batch=?', job.id)[0].n, 3);
+  }
+});
+
+test('empty tasks are skipped and a terminal sample stays failed even if another type completes', t => {
+  const runtime = setup(t);
+  const { state } = runtime;
+  for (const [batch, work] of [
+    ['empty', []],
+    ['sample', [{ ...episodeInput, parts: ['comments'] }]],
+    ['some', [{ ...episodeInput, parts: ['comments'] }, seriesInput]],
+  ]) {
+    state.createBatch({ id: batch, root: runtime.root, phase: 'settled', origin: {
+      type: 'outputs', outputs: ['metadata'], typesBySeries: { [first]: ['metadata', 'comments'] },
+    } }, [{ item: { source, seriesId: first } }]);
+    state.planOutputs(batch, first, { mediaTotal: 0, metadataTotal: work.length }, work);
+    if (work.length) {
+      const row = state.nextMetadataPart('comments');
+      state.saveMetadataPart(row, { status: 'partial', retryAt: Date.now() + 1000 });
+      assert.equal(state.seriesTasks(batch).get(first).comments.status, 'retry');
+      state.saveMetadataPart(row, { status: 'partial' });
+      const summary = state.seriesTasks(batch).get(first).comments;
+      assert.equal(summary.status, 'failed');
+      assert.equal(summary.completed, 0);
+      assert.equal(summary.partial, 1);
+    }
+    const metadata = state.seriesTasks(batch).get(first).metadata;
+    if (batch === 'some') {
+      const { record } = runtime.save(first, '', 'metadata', { kind: 'series', source, series_id: first,
+        public: { status: 'available' }, episodes: [{ episode_id: episode, index: 1 }] }, false);
+      state.saveMetadataPart(state.nextMetadataPart('base'), { status: 'completed' }, [record]);
+      assert.equal(state.seriesTasks(batch).get(first).metadata.status, 'completed');
+    } else assert.equal(metadata.status, 'skipped');
   }
 });

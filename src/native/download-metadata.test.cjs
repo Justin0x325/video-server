@@ -400,7 +400,8 @@ test('explicit refresh rereads successful fields once per directory and keeps da
   const seriesId = '1234567';
   let seriesCalls = 0, episodesFail = false, captures = 0;
   const collected = [];
-  const options = (vid, file) => ({ savePath: path.join(folder, file), episode: { vid, series_id: seriesId }, check() {},
+  const directory = { series_id: seriesId, episodes: [{ vid: '7654321', vid_index: 1 }, { vid: '7654322', vid_index: 2 }] };
+  const options = (vid, file) => ({ series: directory, savePath: path.join(folder, file), episode: { vid, series_id: seriesId }, check() {},
     onCollected(episodeId, kind, _file, collectedAt) { collected.push({ episodeId, kind, collectedAt }); },
     fetchers: {
       async publicDetails(_sid, episodeId) {
@@ -411,7 +412,7 @@ test('explicit refresh rereads successful fields once per directory and keeps da
         if (episodesFail) throw new Error('刷新失败');
         return videoDetail(sid, episodeCounts('7654321', 1, 9, 3), episodeCounts('7654322', 2, 8, 4));
       },
-      async danmaku() { return { success: true, items: [{ id: String(++captures), time: 1, text: '条目' }] }; },
+      async danmaku() { return { success: true, stop_reason: 'source_end', items: [{ id: String(++captures), time: 1, text: '条目' }] }; },
     },
   });
   const first = options('7654321', 'E1.mp4'), second = options('7654322', 'E2.mp4');
@@ -432,7 +433,7 @@ test('explicit refresh rereads successful fields once per directory and keeps da
   const episode = await readEpisode(path.join(folder, 'E1.metadata.json'));
   assert.equal(series.public.rating, 2);
   assert.equal(episode.public.like_count, 9);
-  assert.equal(episode.danmaku.total, 2);
+  assert.equal(episode.danmaku.total, 1);
 });
 
 test('concurrent sidecar writers cannot overwrite a newer complete document', async t => {

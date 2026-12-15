@@ -98,7 +98,7 @@ test('Hongguo search starts the fallback at page one and keeps partial results a
   assert.deepEqual(calls, [['web', 1, null]]);
 });
 
-test('Hongguo episode basics use the directory when App details are rejected and preserve the App count when available', async t => {
+test('episode basics distinguish upstream failures from missing source capabilities', async t => {
   const hongguo = require('./hongguo');
   const { readEpisodeMetadata } = require('./service-metadata');
   const { RATE_LIMITED } = require('./request-signal');
@@ -115,16 +115,43 @@ test('Hongguo episode basics use the directory when App details are rejected and
     return { series_id: seriesId, episodes: [episode] };
   });
   const request = { source: 'hongguo', seriesId, episodeId };
-  const directory = await readEpisodeMetadata(request);
+  await assert.rejects(readEpisodeMetadata(request), { code: 'VIDEO_DETAIL_REQUEST_FAILED' });
+  const directory = await readEpisodeMetadata({ ...request, source: 'xifan' });
   assert.deepEqual([directory.kind, directory.series_id, directory.episode_id, directory.index, directory.locked],
     ['episode', seriesId, episodeId, 2, true]);
-  assert.equal(directory.public.status, 'error');
+  assert.equal(directory.public.status, 'unavailable');
+  assert.equal(directory.public.code, 'SOURCE_UNSUPPORTED');
   await assert.rejects(readEpisodeMetadata({ ...request, episodeId: '7609630308928867354' }), { code: 'EPISODE_NOT_FOUND' });
   appError = null;
   assert.equal((await readEpisodeMetadata(request)).public.like_count, 12);
   appError = Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED });
   await assert.rejects(readEpisodeMetadata(request), { code: RATE_LIMITED });
-  assert.equal(fallbackCalls, 4);
+  assert.equal(fallbackCalls, 5);
+});
+
+test('programme basics count the entire directory and reject incomplete catalogues', async t => {
+  const hongguo = require('./hongguo');
+  const { readSeriesMetadata } = require('./service-metadata');
+  const seriesId = 'hema:123456';
+  const request = { source: 'hema', seriesId };
+  const directory = { series_id: seriesId, tags: [], completion_status: 'unknown',
+    episodes: [{ vid: seriesId + ':1', vid_index: 1 }, { vid: seriesId + ':2', vid_index: 2, locked: true }],
+    total: 2, episode_count: 5 };
+  const fetch = t.mock.method(hongguo, 'fetchEpisodeList', async (_id, options) => {
+    assert.equal(options.metadata, true);
+    return directory;
+  });
+  const live = await readSeriesMetadata(request);
+  const planned = await readSeriesMetadata({ ...request, directory });
+  assert.equal(fetch.mock.callCount(), 1);
+  for (const key of ['total_episodes', 'listed_episodes', 'downloadable_episodes', 'locked_episodes'])
+    assert.equal(live[key], planned[key]);
+  assert.deepEqual([live.total_episodes, live.listed_episodes, live.downloadable_episodes, live.locked_episodes], [5, 2, 1, 1]);
+  await assert.rejects(readSeriesMetadata({ ...request, directory: { ...directory, tags: null } }),
+    { code: 'UPSTREAM_INCOMPLETE_METADATA' });
+  await assert.rejects(readSeriesMetadata({ ...request, directory: { ...directory, episodes: [
+    { ...directory.episodes[0], vid: 'hema:654321:1' },
+  ] } }), { code: 'UPSTREAM_INCOMPLETE_METADATA' });
 });
 
 test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
@@ -280,8 +307,10 @@ test('verified media is counted for download and excluded from the update target
 test('only the five discovery paths reach the corresponding read methods', async t => {
   const ok = result => ({ success: true, ...result });
   const request = await fixtureServer(t, {
-    search: () => ok({ results: [] }),
-    getSeries: input => ok({ document: input }),
+    search: (_query, options) => ok({ results: [], limit: options.limit }),
+    getSeries: input => input.source === 'hema' ? { success: false, code: 'SOURCE_UNSUPPORTED', error: 'disabled' }
+      : input.source === 'xifan' ? { success: false, code: 'UPSTREAM_INCOMPLETE_METADATA', error: 'invalid' }
+        : ok({ document: input }),
     getEpisode: input => ok({ document: input }),
     listCategories: source => ok({ source, categories: [] }),
     getCategoryPage: (input, page) => ok({ ...input, page, results: [] }),
@@ -294,7 +323,12 @@ test('only the five discovery paths reach the corresponding read methods', async
   assert.equal((await request('/v1/categories?source=hongguo&category=real-drama&genre=hero&page=3')).data.page, 3);
   assert.equal((await request('/v1/categories?source=hongguo')).status, 200);
   assert.equal((await request('/v1/categories?source=xifan&category=63-abc&page=2')).data.page, 2);
-  assert.equal((await request('/v1/search?q=test')).status, 200);
+  assert.equal((await request('/v1/search?q=test')).data.limit, 100);
+  assert.equal((await request('/v1/search?q=test&limit=3')).data.limit, 3);
+  assert.deepEqual(await request('/v1/series?source=hema&seriesId=hema:123456'),
+    { status: 501, data: { code: 'SOURCE_UNSUPPORTED', message: 'disabled' }, location: null });
+  assert.deepEqual(await request('/v1/series?source=xifan&seriesId=xifan:test:drama'),
+    { status: 502, data: { code: 'UPSTREAM_INCOMPLETE_METADATA', message: 'invalid' }, location: null });
   assert.equal((await request('/v1/rankings')).status, 200);
   for (const route of ['/v1/series/metadata', '/v1/episode/metadata', '/v1/category-page']) {
     assert.equal((await request(route)).status, 404);
