@@ -132,3 +132,12 @@ test('full captures resume saved positions and keep more items than the legacy p
   assert.equal(danmaku.truncated, false);
   assert.equal(danmaku.items.length, 3001);
 });
+
+test('full capture without a local video requires an explicit last page', async () => {
+  const run = hasMore => fetchDanmaku({ seriesId, vid, checkpoint() {}, transport: async () => ({
+    data: { code: 0, data: { data_list: [comment('1')],
+      common_list_info: hasMore === undefined ? {} : { has_more: hasMore } } },
+  }) });
+  assert.equal((await run(undefined)).stop_reason, 'no_cursor');
+  assert.equal((await run(false)).stop_reason, 'source_end');
+});

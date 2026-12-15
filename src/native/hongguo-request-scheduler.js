@@ -1,41 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-only
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { AxiosError, AxiosHeaders, getAdapter } = require('axios');
 const { abortError, throwIfAborted, pauseRequestClock, requestContext,
   managedRequestOperation, rememberUpstreamDeferral, RATE_LIMITED } = require('./request-signal');
 
 const MAX_TIMER_MS = 2147483647;
-const MINUTE_MS = 60_000;
+const adapters = new AsyncLocalStorage();
 const BACKOFF_MS = [30000, 60000, 120000, 300000];
-const CDN_HOST = /(?:^|\.)(?:qznovelvod|fqnovelvod|douyinvod)\.com$/;
+
+const DEFAULT_QPS = { direct: 1, hls: 8, metadata: 1.5, discussion: 0.5 };
+const QPS_VARIABLES = { direct: 'HG_MEDIA_DIRECT_QPS', hls: 'HG_MEDIA_HLS_QPS',
+  metadata: 'HG_METADATA_QPS', discussion: 'HG_DISCUSSION_QPS' };
 
 function requestSettings(env = process.env) {
-  const rate = String(env.HG_UPSTREAM_REQUESTS_PER_MINUTE ?? '120').trim();
-  const ratio = String(env.HG_UPSTREAM_REQUEST_RATIO ?? '3:1').trim();
-  const range = /^([1-9]\d{0,3})-([1-9]\d{0,3})$/.exec(rate);
-  if (range ? Number(range[1]) > Number(range[2]) : !/^(?:0|[1-9]\d{0,3})$/.test(rate))
-    throw new Error('HG_UPSTREAM_REQUESTS_PER_MINUTE 须为 0 至 9999 的整数，或递增的正整数区间（例如 20-40）');
-  if (!/^[1-9]\d?:[1-9]\d?$/.test(ratio)) throw new Error('HG_UPSTREAM_REQUEST_RATIO 须为两个 1 至 99 的整数（例如 3:1）');
-  return { perMinute: Number(range ? range[2] : rate), ...(range && { minimumPerMinute: Number(range[1]) }),
-    weights: ratio.split(':').map(Number) };
+  const qps = { ...DEFAULT_QPS };
+  for (const [queue, key] of Object.entries(QPS_VARIABLES)) {
+    if (env[key] === undefined) continue;
+    const value = Number(env[key]);
+    if (!Number.isFinite(value) || value < 0.001 || value > 1000)
+      throw new Error(key + ' 须为 0.001 至 1000 之间的 QPS');
+    qps[queue] = value;
+  }
+  return { qps };
 }
 
-function requestClass(url, context, inherited) {
-  const { hostname, pathname } = url;
-  if (context?.operation === 'media' || inherited && CDN_HOST.test(hostname)) {
-    return { group: `cdn:${hostname}`, route: 'cdn', media: true };
-  }
-  const site = /(?:^|\.)hongguoduanju\.com$/.test(hostname);
-  if (!site && !/(?:^|\.)(?:fqnovel|snssdk|novelquickapp)\.com$/.test(hostname)) return inherited;
-  const route = context?.route || (site ? 'web' : 'app');
-  const group = /device_register/.test(pathname) ? 'registration'
-    : /commentapi|comment|danmaku|review/.test(pathname) ? 'comments'
-      : /video_model|fallback-play-info|^\/player(?:\/|$)/.test(pathname) ? 'playback'
-        : /video_detail|^\/detail(?:\/|$)/.test(pathname) ? 'episodes'
-          : /search/.test(pathname) ? 'search'
-            : context?.operation === 'playback' ? 'playback' : 'catalog';
-  return { group, route, commentTraffic: group === 'comments' || !!context?.commentPreview || !!inherited?.commentTraffic };
+function requestClass(url, context, config) {
+  const queue = config.hgQueue || context?.queue || ({
+    playback: 'direct', media: 'direct', episodes: 'metadata', metadata: 'metadata',
+  })[context?.operation];
+  if (!queue) return null;
+  const media = config.hgRoute !== 'dns' && (config.hgQueue === 'hls' || config.hgQueue === 'direct' || context?.operation === 'media');
+  const category = config.hgCommentPreview ? 'discussion' : queue;
+  if (!Object.hasOwn(DEFAULT_QPS, category)) throw new Error('HTTP 请求队列无效');
+  const route = media ? 'cdn' : config.hgRoute || context?.route || (/hongguoduanju\.com$/.test(url.hostname) ? 'web' : 'http');
+  return { queue: category, group: (media ? 'cdn:' : 'api:') + url.hostname, route };
 }
 
 function retryAfterMillis(value, now) {
@@ -55,8 +55,8 @@ function cooldownError(group, until) {
     { code: RATE_LIMITED, group, retryAt: until });
 }
 
-function defer(error) {
-  rememberUpstreamDeferral(error);
+function defer(error, kind) {
+  if (kind.route !== 'dns') rememberUpstreamDeferral(error);
   throw error;
 }
 
@@ -78,32 +78,21 @@ function responseOutcome(response) {
   return { outcome: 'success' };
 }
 
-function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, log = console.log, now = Date.now, random = Math.random }) {
-  const enabled = perMinute > 0;
-  const rateRange = minimumPerMinute < perMinute ? [minimumPerMinute, perMinute] : null;
-  const cooldowns = new Map((enabled ? state.listUpstreamCooldowns() : []).map(row => [row.scope, row]));
+function createRequestScheduler({ state, qps = DEFAULT_QPS, log = console.log, now = Date.now }) {
+  const queues = new Map(Object.entries(qps).map(([name, rate]) => [name, { rate, nextAt: 0, pending: [] }]));
+  const cooldowns = new Map(state.listUpstreamCooldowns().filter(row => /^(?:cdn|api):/.test(row.scope))
+    .map(row => [row.scope, row]));
   const probes = new Set();
-  const pending = [];
-  let nextAt = 0, turn = 0, timer, closed = false, storageFailure;
-  let activeRate = perMinute, rateUntil = 0;
+  let timer, closed = false, storageFailure;
 
   function write(event, fields) {
     log(`[Upstream] ${JSON.stringify({ timestamp: new Date(now()).toISOString(), event, ...fields })}`);
   }
 
-  function refreshRate(time) {
-    if (!rateRange || time < rateUntil) return;
-    activeRate = minimumPerMinute + Math.floor(random() * (perMinute - minimumPerMinute + 1));
-    rateUntil = time + MINUTE_MS;
-    write('request_rate_selected', { requestsPerMinute: activeRate, requestsPerMinuteRange: rateRange });
-  }
-
   function snapshot() {
-    refreshRate(now());
     return {
-      enabled, requestsPerMinute: activeRate, ratio: weights.join(':'),
-      ...(rateRange && { requestsPerMinuteRange: rateRange }),
-      waiting: pending.length,
+      enabled: true,
+      queues: Object.fromEntries([...queues].map(([name, queue]) => [name, { qps: queue.rate, waiting: queue.pending.length }])),
       ...(storageFailure && { error: storageFailure.message }),
       cooldowns: [...cooldowns].map(([group, value]) => ({
         group, retryAt: value.until, probing: probes.has(group), awaitingProbe: value.until <= now(),
@@ -142,35 +131,23 @@ function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, l
   function dispatch() {
     clearTimeout(timer);
     timer = undefined;
-    for (const entry of [...pending]) {
-      const until = cooldowns.get(entry.group)?.until;
-      if (closed || storageFailure) entry.finish(storageFailure || new Error('红果请求调度已停止'));
-      else if (until > now()) entry.finish(cooldownError(entry.group, until));
-    }
-    const eligible = pending.filter(entry => !probes.has(entry.group));
-    for (const entry of eligible.filter(item => item.media)) {
-      if (!probes.has(entry.group)) grant(entry);
-    }
-    const api = eligible.filter(item => !item.media);
-    if (!api.length) return;
     const time = now();
-    const remaining = nextAt - time;
-    if (remaining > 0) {
-      timer = setTimeout(dispatch, remaining);
-      return;
+    let wakeAt = Infinity;
+    for (const queue of queues.values()) {
+      for (const entry of [...queue.pending]) {
+        const until = cooldowns.get(entry.group)?.until;
+        if (closed || storageFailure) entry.finish(storageFailure || new Error('HTTP 请求调度已停止'));
+        else if (until > time) entry.finish(cooldownError(entry.group, until));
+      }
+      const next = queue.pending.find(entry => !probes.has(entry.group));
+      if (!next) continue;
+      if (queue.nextAt <= time) {
+        queue.nextAt = time + Math.ceil(1000 / queue.rate);
+        grant(next);
+      }
+      if (queue.pending.some(entry => !probes.has(entry.group))) wakeAt = Math.min(wakeAt, queue.nextAt);
     }
-    const general = api.find(item => !item.commentTraffic);
-    const comments = api.find(item => item.commentTraffic);
-    let entry = general || comments;
-    if (general && comments) {
-      entry = turn < weights[0] ? general : comments;
-      turn = (turn + 1) % (weights[0] + weights[1]);
-    } else turn = 0;
-    refreshRate(time);
-    const interval = Math.ceil(MINUTE_MS / activeRate);
-    nextAt = time + interval;
-    grant(entry);
-    if (api.length > 1) timer = setTimeout(dispatch, interval);
+    if (Number.isFinite(wakeAt)) timer = setTimeout(dispatch, Math.min(MAX_TIMER_MS, Math.max(1, wakeAt - now())));
   }
 
   function grant(entry) {
@@ -183,7 +160,7 @@ function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, l
   }
 
   function acquire(kind, { signal, cancelToken }) {
-    if (!enabled) return Promise.resolve(false);
+    const { pending } = queues.get(kind.queue);
     const resume = pauseRequestClock();
     return new Promise((resolve, reject) => {
       const entry = { ...kind, finish(error, probing) {
@@ -213,10 +190,10 @@ function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, l
   async function send(kind, options, operation, { redirect = false } = {}) {
     let probing;
     try { probing = await acquire(kind, options); }
-    catch (error) { if (error.code === RATE_LIMITED) defer(error); throw error; }
+    catch (error) { if (error.code === RATE_LIMITED) defer(error, kind); throw error; }
     const start = now();
     const context = requestContext();
-    const labels = { group: kind.group, route: kind.route, method: String(options.method || 'GET').toUpperCase(),
+    const labels = { queue: kind.queue, group: kind.group, route: kind.route, method: String(options.method || 'GET').toUpperCase(),
       ...(context?.batchId && { batchId: context.batchId }), ...(context?.taskId && { taskId: context.taskId }) };
     let response, failure;
     try {
@@ -236,9 +213,9 @@ function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, l
       response.data.once('close', () => { if (!ended) logResult({ outcome: 'stream_interrupted' }); });
     } else if (response) logResult(responseOutcome(response));
     try {
-      if (enabled && status === 429) {
+      if (status === 429) {
         response.data?.destroy?.();
-        defer(cooldownError(kind.group, block(kind.group, response, probing)));
+        defer(cooldownError(kind.group, block(kind.group, response, probing)), kind);
       }
       if (probing && (status || !options.signal?.aborted)) {
         if (status >= 200 && status < 400) {
@@ -249,19 +226,19 @@ function createRequestScheduler({ state, perMinute, minimumPerMinute, weights, l
           }
         } else {
           response?.data?.destroy?.();
-          defer(cooldownError(kind.group, block(kind.group, response, true)));
+          defer(cooldownError(kind.group, block(kind.group, response, true)), kind);
         }
       }
     } finally {
       if (probing) probes.delete(kind.group);
-      if (enabled) dispatch();
+      dispatch();
     }
     if (failure) throw failure;
     return response;
   }
 
   return {
-    enabled, snapshot, send,
+    enabled: true, snapshot, send,
     reportPlayback: fields => write('playback_source', fields),
     close() { closed = true; dispatch(); },
   };
@@ -272,15 +249,12 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 function installRequestScheduler(axios, scheduler) {
   return axios.interceptors.request.use(config => {
     const active = requestContext();
-    if (active?.signal && active.signal !== config.signal) {
+    if (active?.signal && active.signal !== config.signal && config.hgRoute !== 'dns') {
       config.signal = config.signal ? AbortSignal.any([config.signal, active.signal]) : active.signal;
     }
-    const context = config.hgRoute || config.hgCommentPreview
-      ? { ...active, ...(config.hgRoute && { route: config.hgRoute }), commentPreview: config.hgCommentPreview }
-      : active;
     let initial;
     try { initial = new URL(axios.getUri(config)); } catch (_) { return config; }
-    const kind = requestClass(initial, context);
+    const kind = requestClass(initial, active, config);
     if (!kind) return config;
     const adapter = getAdapter(config.adapter || axios.defaults.adapter, config);
     config.adapter = async options => {
@@ -289,10 +263,10 @@ function installRequestScheduler(axios, scheduler) {
       let target = initial;
       let hop = options;
       for (let count = 0;; count++) {
-        const scope = requestClass(target, context, kind);
+        const scope = requestClass(target, active, options);
         const response = await scheduler.send(scope, hop, () => {
           let request = hop;
-          if (scheduler.enabled && !count && options.hgRefreshRequest) {
+          if (!count && options.hgRefreshRequest) {
             const refreshed = options.hgRefreshRequest();
             const refreshedUrl = new URL(refreshed.url);
             if (refreshedUrl.origin !== target.origin || refreshedUrl.pathname !== target.pathname
@@ -303,8 +277,9 @@ function installRequestScheduler(axios, scheduler) {
             headers.delete('Content-Length');
             request = { ...hop, url: refreshedUrl.href, headers, data: refreshed.body };
           }
-          return adapter({ ...request, maxRedirects: 0,
-            validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) });
+          return adapters.run(scope.queue,
+            () => adapter({ ...request, maxRedirects: 0,
+              validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) }));
         });
         if (!maxRedirects || !REDIRECTS.has(response.status) || !response.headers.location) {
           if (validate && !validate(response.status)) {
@@ -344,4 +319,4 @@ function installRequestScheduler(axios, scheduler) {
   });
 }
 
-module.exports = { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS };
+module.exports = { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS, currentHttpQueue: () => adapters.getStore() };

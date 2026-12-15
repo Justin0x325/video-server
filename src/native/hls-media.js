@@ -5,12 +5,13 @@ const { spawn } = require('node:child_process');
 const { pipeline } = require('node:stream/promises');
 const axios = require('axios');
 const { webMediaRequestOptions } = require('./web-media-guard');
+const { requestTimeout } = require('./request-signal');
 const { localMediaEnv } = require('./child-env');
 const diskJobs = new Set();
 const DISK_RESERVE = 512 * 1024 * 1024;
 
 async function requestHls(url, { signal, headers, useProxy = true }) {
-  return axios({ url, method:'GET', responseType:'stream', timeout:30000,
+  return axios({ url, hgQueue:'hls', method:'GET', responseType:'stream', timeout:30000,
     ...webMediaRequestOptions(url), ...(!useProxy && { proxy: false }), signal, headers });
 }
 
@@ -46,7 +47,7 @@ async function remuxHls({ url, output, ffmpeg, signal, cancelToken, request = re
     if (!Number.isFinite(free) || free < needed) throw new Error('HLS 暂存或输出空间不足，已停止');
   };
   signal?.addEventListener('abort', abort, { once:true }); cancelToken?.subscribe(abort);
-  const deadline = setTimeout(() => fail(new Error('HLS 准备超时，请重试')), 10 * 60 * 1000);
+  const deadline = requestTimeout(() => fail(new Error('HLS 准备超时，请重试')), 10 * 60 * 1000);
   const stage = async (remote, playlist = false, ancestors = new Set()) => {
     check(); webMediaRequestOptions(remote);
     if (ancestors.has(remote)) throw new Error('HLS 清单循环引用');
@@ -161,7 +162,7 @@ async function remuxHls({ url, output, ffmpeg, signal, cancelToken, request = re
     try { fs.unlinkSync(output); } catch (_) {}
     throw failure || error;
   } finally {
-    clearTimeout(deadline); clearTimeout(killTimer); clearInterval(spaceTimer);
+    deadline(); clearTimeout(killTimer); clearInterval(spaceTimer);
     signal?.removeEventListener('abort',abort); cancelToken?.unsubscribe(abort); controller.abort();
     try { if (temporary) await fsp.rm(temporary,{recursive:true,force:true}); }
     finally { diskJobs.delete(diskJob); }

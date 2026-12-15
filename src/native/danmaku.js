@@ -350,7 +350,7 @@ async function requestCommentPage({ vid, body, signal, transport = axios.post, n
   try {
     throwIfCancelled(signal);
     response = await transport(url, serializedBody, {
-      headers, hgRefreshRequest: signedRequest,
+      headers, hgQueue: 'discussion', hgRefreshRequest: signedRequest,
       timeout: REQUEST_TIMEOUT,
       signal: controller.signal,
       maxRedirects: 0,

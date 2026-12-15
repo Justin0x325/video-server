@@ -6,6 +6,7 @@ const { constants } = require('node:fs');
 const { timingSafeEqual } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { normalizeDownloadQuality } = require('./download-quality');
+const { METADATA_PARTS } = require('./download-state');
 const { selectionSource } = require('./selection-model.mjs');
 const { withAbort } = require('./request-signal');
 
@@ -207,7 +208,7 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
         const episodeId = body?.episodeId ?? '';
         if (typeof episodeId !== 'string') throw new RequestError(400, '分集 ID 无效');
         if (episodeId) episodeRequest(new URLSearchParams({ ...request, episodeId }));
-        if (!['media', 'metadata'].includes(body?.type) || (body.type === 'media' && !episodeId))
+        if (!['media', 'metadata', 'comments', 'danmaku'].includes(body?.type) || (body.type !== 'metadata' && !episodeId))
           throw new RequestError(400, '成品类型或分集 ID 无效');
         const result = backend.deleteArtifact({ ...request, episodeId, kind: body.type });
         return json(res, result.success ? 200 : result.notFound ? 404 : 409, result);
@@ -294,6 +295,12 @@ async function startDownloadService({ token, port, root, interactiveTimeout = 35
             if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, '检查条件无效');
             const options = {};
             if (body.outputs !== undefined) options.outputs = outputTypes(body.outputs);
+            if (body.metadataParts !== undefined) {
+              if (!Array.isArray(body.metadataParts) || !body.metadataParts.length
+                  || body.metadataParts.some(part => !METADATA_PARTS.includes(part)))
+                throw new RequestError(400, 'metadataParts 须指定 base、comments 或 danmaku');
+              options.metadataParts = METADATA_PARTS.filter(part => body.metadataParts.includes(part));
+            }
             for (const field of ['refreshSeriesMetadata', 'refreshEpisodeMetadata']) {
               if (body[field] !== undefined && typeof body[field] !== 'boolean') throw new RequestError(400, '刷新选项须为布尔值');
               if (body[field] !== undefined) options[field] = body[field];

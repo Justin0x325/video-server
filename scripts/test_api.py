@@ -48,6 +48,7 @@ class Endpoint:
 SOURCE = Field("source", "来源", choices=("hongguo", "xifan", "hema"))
 SERIES_ID = Field("seriesId", "剧目 ID", required=True)
 EPISODE_ID = Field("episodeId", "分集 ID，可从整剧元数据的 episodes 取得", required=True)
+METADATA_PARTS = Field("metadataParts", "分集元数据类型，可用逗号分隔", words, choices=("base", "comments", "danmaku"))
 OUTPUTS = Field("outputs", "产物类型，可用逗号分隔", words, choices=("media", "metadata"))
 JOB = "download-jobs/{jobId}"
 ENDPOINTS = (
@@ -73,15 +74,17 @@ ENDPOINTS = (
         Field("limit", "最多返回数 1–100"), Field("before", "历史游标 nextBefore"),
     )),
     Endpoint("check-update", "检查更新", "POST", JOB + "/check-update", (
-        OUTPUTS, Field("refreshSeriesMetadata", "刷新整剧元数据", boolean), Field("refreshEpisodeMetadata", "刷新分集元数据", boolean),
+        OUTPUTS, METADATA_PARTS, Field("refreshSeriesMetadata", "刷新整剧元数据", boolean), Field("refreshEpisodeMetadata", "刷新分集元数据", boolean),
     ), (200, 202)),
     Endpoint("apply-update", "执行已核对的更新", "POST", JOB + "/apply-update", (
         Field("previewId", "核对结果 ID", required=True), OUTPUTS,
     ), (200, 202)),
     Endpoint("artifacts", "查询就绪成品", "GET", "artifacts", (SERIES_ID, SOURCE)),
     Endpoint("artifact-media", "读取单集 MP4", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="media"),
-    Endpoint("artifact-episode", "读取单集 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="episode"),
+    Endpoint("artifact-episode", "读取单集基础 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="episode"),
     Endpoint("artifact-series", "读取整剧 JSON", "GET", "artifacts/file", (SERIES_ID,), artifact="series"),
+    Endpoint("artifact-comments", "读取单集评论 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="comments"),
+    Endpoint("artifact-danmaku", "读取单集弹幕 JSON", "GET", "artifacts/file", (SERIES_ID, EPISODE_ID), artifact="danmaku"),
 )
 BY_NAME = {endpoint.name: endpoint for endpoint in ENDPOINTS}
 BY_NUMBER = {str(index): endpoint for index, endpoint in enumerate(ENDPOINTS, 1)}
@@ -116,7 +119,7 @@ def build_target(endpoint, query, job_id):
         raise ValueError("该接口需要任务 ID。")
     query = list(query)
     if endpoint.artifact and not any(name == "type" for name, _ in query):
-        query.append(("type", "media" if endpoint.artifact == "media" else "metadata"))
+        query.append(("type", "metadata" if endpoint.artifact in ("series", "episode") else endpoint.artifact))
     path = endpoint.path.format(jobId=quote(job_id or "", safe=""))
     return "/" + path + ("?" + urlencode(query) if query else "")
 
@@ -177,9 +180,10 @@ def json_checks(endpoint, data, query, submitted):
         flag = "seriesMetadataReady" if endpoint.name == "artifacts" else "listed"
         require(type(data.get(flag)) is (bool if endpoint.name == "artifacts" else int), f"缺少或无效的 {flag}")
         if endpoint.name == "artifacts":
+            flags = ("mediaReady", "metadataReady", "commentsReady", "danmakuReady")
             require(all(isinstance(row, dict) and isinstance(row.get("episodeId"), str)
-                        and all(type(row.get(key)) is bool for key in ("mediaReady", "metadataReady"))
-                        and (row["mediaReady"] or row["metadataReady"]) for row in data["episodes"]), "分集就绪状态无效")
+                        and all(type(row.get(key)) is bool for key in flags) and any(row[key] for key in flags)
+                        for row in data["episodes"]), "分集就绪状态无效")
     elif endpoint.name == "episode-metadata":
         require(data.get("episodeId") == params.get("episodeId") and data.get("seriesId") == params.get("seriesId"), "剧目或分集 ID 不匹配")
         require(not {"comments", "danmaku"}.intersection(data), "单集基础资料包含评论或弹幕")
@@ -191,11 +195,16 @@ def json_checks(endpoint, data, query, submitted):
             require(isinstance(data.get("episodes"), list), "缺少分集列表")
         else:
             require(data.get("episode_id") == params.get("episodeId"), "分集 ID 不匹配")
-            require(all(isinstance(data.get(part), dict) for part in ("public", "comments", "danmaku")), "分集成品缺少采集项")
-            require(data["public"].get("status") == "available"
-                    and data["comments"].get("stop_reason") == "source_end"
-                    and data["danmaku"].get("stop_reason") in ("source_end", "timeline_end")
-                    and not data["danmaku"].get("truncated"), "分集成品尚未采全")
+            if kind == "episode":
+                require(isinstance(data.get("public"), dict) and not {"comments", "danmaku"}.intersection(data),
+                        "基础成品应包含公开资料且不含讨论数据")
+            else:
+                value = data.get(kind)
+                require(isinstance(value, dict) and value.get("status") == "available", "讨论成品未完成")
+                if kind == "comments":
+                    require(value.get("source") == "official" and value.get("stop_reason") == "source_end", "评论尚未采全")
+                else:
+                    require(not value.get("truncated") and value.get("stop_reason") in ("source_end", "timeline_end"), "弹幕尚未采全")
     elif endpoint.name == "job":
         require(data.get("jobId") == submitted and isinstance(data.get("series"), list)
                 and isinstance(data.get("counts"), dict), "缺少新版任务 ID、剧目清单或计数")

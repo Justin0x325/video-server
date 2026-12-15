@@ -39,6 +39,33 @@ function currentArtifact(root, row) {
   } catch { return false; }
 }
 
+function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
+  const { episodePartPath, discussionComplete, validateEpisodeSidecar } = require('./download-metadata');
+  const source = selectionSource(seriesId);
+  if (!source) return [];
+  const ids = { series_id: seriesId, source, episode_id: episodeId, index };
+  const artifacts = [];
+  for (const part of ['base', 'comments', 'danmaku']) {
+    const kind = part === 'base' ? 'metadata' : part;
+    const previous = state?.getArtifact(source, seriesId, episodeId, kind);
+    if (currentArtifact(root, previous)) continue;
+    try {
+      const filename = episodePartPath(file, part);
+      const record = artifactRecord(root, filename, { seriesId, episodeId, index, kind });
+      const data = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      validateEpisodeSidecar(data, ids, part === 'base' ? 'episode' : part);
+      const ready = part === 'base' ? data.public?.status === 'available' ||
+        (source !== 'hongguo' && data.public?.status === 'unavailable') : discussionComplete(part, data[part]);
+      if (!ready) continue;
+      const combined = part === 'base' && (data.comments || data.danmaku);
+      // Older rows used "legacy" to signify that all three sections had already completed.
+      if (combined && !(discussionComplete('comments', data.comments) && discussionComplete('danmaku', data.danmaku))) continue;
+      artifacts.push({ ...record, representation: combined ? 'legacy' : 'split' });
+    } catch {}
+  }
+  return artifacts;
+}
+
 function deleteArtifactFile(root, row) {
   try {
     const file = path.resolve(root, row.relative_path);
@@ -49,4 +76,4 @@ function deleteArtifactFile(root, row) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-module.exports = { artifactRecord, currentArtifact, deleteArtifactFile };
+module.exports = { artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts };

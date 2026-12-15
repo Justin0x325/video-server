@@ -22,7 +22,8 @@ async function managedRequestOperation(fields, operation) {
             const result = await operation();
             throwIfAborted(fields.signal);
             const deferred = requestContext().deferred;
-            if (deferred && (fields.operation === 'metadata' || result?.success === false || result?.url === null)) throw deferred;
+            if (deferred && (result?.success === false || result?.url === null || result?.complete === false ||
+                ['error', 'partial'].includes(result?.status))) throw deferred;
             return result;
         } catch (error) {
             throwIfAborted(fields.signal);
@@ -33,8 +34,8 @@ async function managedRequestOperation(fields, operation) {
 }
 
 function sharedRequestOperation(signal, operation, onWait) {
-    const { batchId, taskId, route, operation: kind } = requestContext() || {};
-    return managedRequestOperation({ batchId, taskId, route, operation: kind, signal, onWait }, operation);
+    const { batchId, taskId, route, queue, operation: kind } = requestContext() || {};
+    return managedRequestOperation({ batchId, taskId, route, queue, operation: kind, signal, onWait }, operation);
 }
 
 async function joinSharedRequest(pending, key, load) {

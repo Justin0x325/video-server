@@ -71,44 +71,35 @@ function resolvePublicAddresses(hostname) {
   if (cached?.expires > Date.now()) return Promise.resolve(cached.addresses);
   if (cached) publicDnsCache.delete(key);
   if (publicDnsPending.has(key)) return publicDnsPending.get(key);
-  const requests = [];
-  // Race trusted resolvers so a blocked regional route cannot delay the usable one.
-  const pending = Promise.any(['https://1.1.1.1/dns-query', 'https://223.5.5.5/resolve'].map(endpoint => new Promise((resolve, reject) => {
-    const request = https.get(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
-      agent: new https.Agent({ keepAlive: false }), headers: { Accept: 'application/dns-json' },
-    }, response => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('error', reject);
-      response.on('data', chunk => {
-        body += chunk;
-        if (body.length > 65536) request.destroy(blockedAddress());
-      });
-      response.on('end', () => {
-        try {
-          const data = JSON.parse(body);
-          const rows = (data.Answer || []).filter(item => item.type === 1);
-          if (response.statusCode !== 200 || data.Status !== 0 || !rows.length ||
-              rows.some(item => isIP(item.data) !== 4 || !isPublicAddress(item.data))) throw blockedAddress();
-          const addresses = rows.map(item => ({ address: item.data, family: 4 }));
-          const ttl = Math.max(0, Math.min(60, ...rows.map(item => Number(item.TTL) || 0)));
-          resolve({ addresses, expires: Date.now() + ttl * 1000 });
-        } catch (_) { reject(blockedAddress()); }
-      });
+  const axios = require('axios');
+  const { currentHttpQueue, RATE_LIMITED } = require('./hongguo-request-scheduler');
+  const queue = currentHttpQueue();
+  const controller = new AbortController();
+  // Race the resolvers through the same queue as the request that requires DNS.
+  const pending = Promise.any(['https://1.1.1.1/dns-query', 'https://223.5.5.5/resolve'].map(async endpoint => {
+    const { status, data } = await axios.get(endpoint, {
+      params: { name: hostname, type: 'A' }, headers: { Accept: 'application/dns-json' }, signal: controller.signal,
+      httpsAgent: new https.Agent({ keepAlive: false }), proxy: false, timeout: 4000,
+      maxRedirects: 0, maxContentLength: 65536, hgRoute: 'dns', ...(queue && { hgQueue: queue }),
     });
-    requests.push(request);
-    const timer = setTimeout(() => request.destroy(Object.assign(new Error('官网安全 DNS 解析超时'), { code: 'ETIMEDOUT' })), 4000);
-    request.on('close', () => clearTimeout(timer));
-    request.on('error', reject);
-  }))).then(result => {
+    const rows = (data?.Answer || []).filter(item => item.type === 1);
+    if (status !== 200 || data?.Status !== 0 || !rows.length || rows.some(item => isIP(item.data) !== 4 || !isPublicAddress(item.data)))
+      throw blockedAddress();
+    const addresses = rows.map(item => ({ address: item.data, family: 4 }));
+    const ttl = Math.max(0, Math.min(60, ...rows.map(item => Number(item.TTL) || 0)));
+    return { addresses, expires: Date.now() + ttl * 1000 };
+  })).then(result => {
     publicDnsCache.delete(key);
     publicDnsCache.set(key, result);
     while (publicDnsCache.size > PUBLIC_DNS_CACHE_LIMIT) publicDnsCache.delete(publicDnsCache.keys().next().value);
     return result.addresses;
   }).catch(error => {
-    throw error.errors?.find(item => item.code === 'ERR_WEB_MEDIA_ADDRESS') || error.errors?.[0] || error;
+    const blocked = error.errors?.filter(item => item.code === RATE_LIMITED)
+      .reduce((later, item) => !later || item.retryAt > later.retryAt ? item : later, null);
+    if (blocked) require('./request-signal').rememberUpstreamDeferral(blocked);
+    throw blocked || error.errors?.find(item => item.code === 'ERR_WEB_MEDIA_ADDRESS') || error.errors?.[0] || error;
   }).finally(() => {
-    requests.forEach(request => request.destroy());
+    controller.abort();
     publicDnsPending.delete(key);
   });
   publicDnsPending.set(key, pending);

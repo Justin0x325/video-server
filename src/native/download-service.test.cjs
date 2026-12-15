@@ -127,18 +127,18 @@ test('interactive requests have a wall deadline and remove their queued upstream
   const axios = require('axios');
   const { createRequestScheduler, installRequestScheduler, managedRequestOperation } = require('./hongguo-request-scheduler');
   const state = openDownloadState(':memory:');
-  const scheduler = createRequestScheduler({ state, perMinute: 1, weights: [3, 1], log() {} });
+  const scheduler = createRequestScheduler({ state, log() {} });
   let sends = 0;
   const client = axios.create({ adapter: async config => {
     sends++;
     return { status: 200, headers: {}, data: {}, config };
   } });
   installRequestScheduler(client, scheduler);
-  const upstream = 'https://hongguoduanju.com/api/search/result';
-  await client.get(upstream);
+  const upstream = 'https://hongguoduanju.com/detail?series_id=12345678';
+  await client.get(upstream, { hgQueue: 'metadata' });
   const token = 'lookup-timeout-test';
   const server = await startDownloadService({ token, port: 0, root: os.tmpdir(), interactiveTimeout: 50 }, {
-    search: (_keyword, _options, signal) => managedRequestOperation({ operation: 'search', signal }, async () => {
+    getSeries: (_query, signal) => managedRequestOperation({ operation: 'episodes', signal }, async () => {
       await client.get(upstream);
       return { success: true };
     }),
@@ -149,12 +149,12 @@ test('interactive requests have a wall deadline and remove their queued upstream
     server.closeAllConnections();
     await stopped;
   });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/search?q=fixture`, {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/series?seriesId=12345678`, {
     headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000),
   });
   assert.equal(response.status, 503);
   assert.equal((await response.json()).code, 'UPSTREAM_REQUEST_TIMEOUT');
-  assert.equal(scheduler.snapshot().waiting, 0);
+  assert.equal(scheduler.snapshot().queues.metadata.waiting, 0);
   assert.equal(sends, 1);
 });
 

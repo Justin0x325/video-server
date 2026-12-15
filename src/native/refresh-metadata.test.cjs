@@ -43,8 +43,8 @@ test('manual metadata refresh applies the configured cadence and shares persiste
     };
     local('./download-metadata').exportDownloadMetadata = async options => {
       options.check();
-      await axios.get(origin + '/novel/commentapi/comment');
-      await axios.get(origin + '/novel/commentapi/danmaku');
+      await axios.get(origin + '/novel/commentapi/comment', { hgQueue: 'discussion' });
+      await axios.get(origin + '/novel/commentapi/danmaku', { hgQueue: 'discussion' });
       return { complete: true };
     };
   `);
@@ -52,7 +52,7 @@ test('manual metadata refresh applies the configured cadence and shares persiste
     return spawnSync(process.execPath, ['--require', preload, require.resolve('./refresh-metadata'),
       `--data-dir=${data}`, `--output-dir=${output}`, `--series-id=${seriesId}`, ...args], {
       encoding: 'utf8', timeout: 12000,
-      env: { ...process.env, HG_UPSTREAM_REQUESTS_PER_MINUTE: '600', HG_UPSTREAM_REQUEST_RATIO: '3:1',
+      env: { ...process.env, HG_METADATA_QPS: '10', HG_DISCUSSION_QPS: '10',
         HG_TEST_TRACE: trace, HG_TEST_LIMIT: mode },
     });
   }
@@ -71,26 +71,26 @@ test('manual metadata refresh applies the configured cadence and shares persiste
   assert.equal(normal.status, 0, normal.stderr);
   const sent = calls();
   assert.deepEqual(sent.map(([name]) => name), ['video_detail', 'comment', 'danmaku']);
-  for (let i = 1; i < sent.length; i++) assert.ok(sent[i][1] - sent[i - 1][1] >= 90, JSON.stringify(sent));
+  assert.ok(sent[2][1] - sent[1][1] >= 90, JSON.stringify(sent));
 
   const limited = run('1');
   assert.equal(limited.status, 1, limited.stderr);
   assert.match(limited.stdout, /限流延期 1 项/);
   const cooldown = cooldowns();
   assert.equal(cooldown.length, 1);
-  assert.equal(cooldown[0].scope, 'comments');
+  assert.equal(cooldown[0].scope, 'api:api5-normal-sinfonlineb.fqnovel.com');
   const beforeRetry = calls().length;
 
   const retry = run('0');
   assert.equal(retry.status, 1, retry.stderr);
   assert.match(retry.stderr, /红果上游限流/);
-  assert.deepEqual(calls().slice(beforeRetry).map(([name]) => name), ['video_detail']);
+  assert.deepEqual(calls().slice(beforeRetry).map(([name]) => name), []);
   assert.deepEqual(cooldowns(), cooldown);
 
   const state = openDownloadState(database);
-  const worker = createRequestScheduler({ state, perMinute: 120, weights: [3, 1], log() {} });
+  const worker = createRequestScheduler({ state, log() {} });
   try {
-    await assert.rejects(worker.send({ group: 'comments', route: 'app' }, {}, () => assert.fail('cooling request was sent')),
+    await assert.rejects(worker.send({ queue: 'discussion', group: cooldown[0].scope, route: 'app' }, {}, () => assert.fail('cooling request was sent')),
       { code: RATE_LIMITED, retryAt: cooldown[0].until });
   } finally {
     worker.close();

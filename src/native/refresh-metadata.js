@@ -11,8 +11,10 @@ const { createProxyConfig } = require('./proxy-config');
 const { safeErrorText } = require('./error-text');
 const { createRequestScheduler, installRequestScheduler, requestSettings, managedRequestOperation, RATE_LIMITED }
   = require('./hongguo-request-scheduler');
+const { artifactKind } = require('./download-state');
+const { isIdNamedEpisode } = require('./download-names');
 const { requestTime } = require('./request-signal');
-const { currentArtifact } = require('./artifact-files');
+const { currentArtifact, episodeArtifacts } = require('./artifact-files');
 
 const repo = path.resolve(__dirname, '../..');
 const availableSources = new Set(['hongguo', 'xifan', 'hema']);
@@ -136,7 +138,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
           () => exportDownloadMetadata({ savePath: task.savePath, episode, series: current, refresh: true,
             quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
             probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
-            preserveMetadata: episodeId => preservesArtifact?.(source, seriesId, episodeId),
+            preserveMetadata: (episodeId, part) => preservesArtifact?.(source, seriesId, episodeId, part),
           }));
         saveMetadata(task.id, result?.complete ? 'completed' : 'pending');
         const directory = path.dirname(task.savePath);
@@ -210,9 +212,14 @@ async function main() {
       episodeErrors: 0, catalogErrors: 0, seriesErrors: 0 };
     await refreshLibrary({ files: files.map(file => ({ ...file, root })), series: state.series, settings, dataDir,
       outputDir, signal: controller.signal, stats,
-      preservesArtifact: (source, id, episodeId) => currentArtifact(root, downloadState.getArtifact(source, id, episodeId, 'metadata')),
+      preservesArtifact: (source, id, episodeId, part) => currentArtifact(root, downloadState.getArtifact(source, id, episodeId, artifactKind(part))),
       saveMetadata(id, status) {
-        downloadState.tasks.update([{ ...records.get(id), metadata: { status } }]);
+        const task = records.get(id);
+        const episode = task.hongguoInfo;
+        const ids = { seriesId: String(episode.series_id), episodeId: String(episode.vid), index: Number(episode.vid_index) };
+        const idNamed = isIdNamedEpisode(task.savePath, ids.seriesId, ids.episodeId, ids.index);
+        const file = task.savePath.replace(/\.mp4$/i, idNamed ? '_metadata.json' : '.metadata.json');
+        downloadState.tasks.update([{ ...task, metadata: { status } }], [], episodeArtifacts(root, file, ids, downloadState));
       },
     });
     console.log(`写入 ${stats.updated} 集 · 跳过 ${stats.skipped} 集 · 写入失败 ${stats.failed} 集 · 来源受限 ${stats.unavailable} 集 · 部分采集 ${stats.partial} 集 · 限流延期 ${stats.deferred} 项 · 读取错误 ${stats.episodeErrors} 集 · 目录请求失败 ${stats.catalogErrors} 部 · 剧目资料请求失败 ${stats.seriesErrors} 项`);

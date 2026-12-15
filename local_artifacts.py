@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import io
 import json
 import os
 import re
@@ -56,15 +57,17 @@ class LocalArtifacts:
         source, series_id = params["source"], params["seriesId"]
         episodes = {}
         series_ready = False
+        flags = {"media": "mediaReady", "metadata": "metadataReady", "comments": "commentsReady", "danmaku": "danmakuReady"}
         for row in self.read_rows(source, series_id):
             vid = row["episode_id"]
             if not vid:
                 series_ready = row["kind"] == "metadata"
                 continue
-            episode = episodes.setdefault(vid, {
-                "index": row["episode_index"], "episodeId": vid, "mediaReady": False, "metadataReady": False,
-            })
-            episode["mediaReady" if row["kind"] == "media" else "metadataReady"] = True
+            episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
+                                                 **dict.fromkeys(flags.values(), False)})
+            episode[flags[row["kind"]]] = True
+            if row["kind"] == "metadata" and self.is_combined(row):
+                episode["commentsReady"] = episode["danmakuReady"] = True
         return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready, "episodes": list(episodes.values())}
 
     @contextmanager
@@ -74,7 +77,7 @@ class LocalArtifacts:
             raise ArtifactError(400, "成品参数无效")
         series_id, vid, kind = params.get("seriesId", ""), params.get("episodeId", ""), params.get("type")
         source = source_from_id(series_id)
-        if kind not in {"media", "metadata"} or (not vid and (kind == "media" or "episodeId" in params)):
+        if kind not in {"media", "metadata", "comments", "danmaku"} or (not vid and (kind != "metadata" or "episodeId" in params)):
             raise ArtifactError(400, "成品类型或分集 ID 无效")
         if vid:
             pattern = {
@@ -87,12 +90,43 @@ class LocalArtifacts:
             if source != "hongguo" and vid.rsplit(":", 1)[0] != series_id:
                 raise ArtifactError(404, "分集不属于所传剧目")
         rows = self.read_rows(source, series_id, vid, kind)
+        if not rows and kind in {"comments", "danmaku"}:
+            rows = [row for row in self.read_rows(source, series_id, vid, "metadata") if self.is_combined(row)]
         if not rows:
             raise ArtifactError(404, "成品未就绪或已下架")
         row = rows[0]
         descriptor = self.open_verified(row)
         with os.fdopen(descriptor, "rb") as stream:
-            yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
+            if vid and self.is_combined(row):
+                converted = self.legacy_content(stream, kind)
+                yield io.BytesIO(converted), len(converted), "application/json"
+            else:
+                yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
+
+    @staticmethod
+    def is_combined(row):
+        return row["kind"] == "metadata" and ("representation" not in row.keys() or row["representation"] == "legacy")
+
+    @staticmethod
+    def legacy_content(stream, kind):
+        try:
+            data = json.load(stream)
+            if not isinstance(data, dict) or data.get("kind") != "episode":
+                raise ValueError()
+            if kind == "metadata":
+                for part in ("comments", "danmaku"):
+                    data.pop(part, None)
+            else:
+                part = data[kind]
+                if part.get("status") != "available" or (kind == "comments"
+                        and (part.get("source") != "official" or part.get("stop_reason") != "source_end")) or (kind == "danmaku"
+                        and (part.get("truncated") or part.get("stop_reason") not in {"source_end", "timeline_end"})):
+                    raise ValueError()
+                fields = ("schema_version", "series_id", "source", "episode_id", "index", "fetched_at")
+                data = {**{field: data.get(field) for field in fields}, "kind": kind, kind: part}
+        except (AttributeError, KeyError, ValueError) as error:
+            raise ArtifactError(404, "成品未就绪或无法读取") from error
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def open_verified(self, row):
         parts = row["relative_path"].split("/")

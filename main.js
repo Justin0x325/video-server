@@ -49,7 +49,8 @@ const { convertBytevc2 } = require('./src/native/bytevc2');
 const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporary, cleanupDownloadTemporary } = require('./src/native/download-temporary');
 
 const { publishDownloadFile, recoverDownloadPublication } = require('./src/native/download-publication');
-const { artifactRecord, currentArtifact, deleteArtifactFile } = require('./src/native/artifact-files');
+const { artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts } = require('./src/native/artifact-files');
+const { metadataParts, METADATA_PARTS, artifactKind } = require('./src/native/download-state');
 const { createOutputMetadataWorker } = require('./src/native/output-metadata-worker');
 const { exportDownloadMetadata, supportsEpisodeDiscussion } = require('./src/native/download-metadata');
 const { createMetadataDeliveryQueue, METADATA_BASE_MISSING } = require('./src/native/metadata-queue');
@@ -739,7 +740,7 @@ async function collectDownloadMetadata(task, conflicts, stage) {
   const series = stage === 'base' ? seriesRegistry.find(item => String(item.series_id) === String(episode.series_id)) : undefined;
   const result = await exportDownloadMetadata({ savePath, episode, series, quality: task.actualQuality, signal, stage,
     sourceProvider: task.sourceProvider, fileFingerprint: verifiedIdentity.contentHash,
-    preserveMetadata: episodeId => currentArtifact(serviceOptions.root, state?.getArtifact(source, seriesId, episodeId, 'metadata')),
+    preserveMetadata: (episodeId, part) => currentArtifact(serviceOptions.root, state?.getArtifact(source, seriesId, episodeId, artifactKind(part))),
     probeMedia: probeDownloadedMedia,
     fetchSeries(seriesId) {
       const source = seriesId.split(':', 1)[0];
@@ -752,15 +753,14 @@ async function collectDownloadMetadata(task, conflicts, stage) {
       validateDirectoryIdentity(directory, savePath);
       if (!fileIdentityStillSameObject(verifiedIdentity, savePath)) throw new Error('视频文件已变化');
     },
+  }).finally(() => {
+    const ready = completeMetadataArtifacts(task);
+    if (ready.length) saveDownloadTasks([task], [], ready);
   });
   if (result?.needsBase)
     throw Object.assign(new Error('基础元数据需要重新生成'), { code: METADATA_BASE_MISSING });
   const details = Object.entries({ series: result?.series, episode: result?.episode }).flatMap(([part, value]) =>
     Object.entries(value || {}).map(([field, status]) => `${part}.${field}=${status}`)).join(' ');
-  if (stage === 'base') {
-    const ready = completeMetadataArtifacts(task, { seriesOnly: true });
-    if (ready.length) saveDownloadTasks([task], [], ready);
-  }
   if (!result?.complete) throw new Error(`元数据尚未采集完成${details ? `（${details}）` : ''}`);
   logRankEpisode(task, stage === 'base' ? '基础元数据已就绪' : '分集评论和弹幕已处理', details);
 }
@@ -773,7 +773,7 @@ function mediaArtifact(task) {
   });
 }
 
-function completeMetadataArtifacts(task, { seriesOnly = false } = {}) {
+function completeMetadataArtifacts(task) {
   const ep = task.hongguoInfo;
   const seriesId = String(ep?.series_id || '');
   const episodeId = String(ep?.vid || '');
@@ -793,19 +793,8 @@ function completeMetadataArtifacts(task, { seriesOnly = false } = {}) {
         (record.source === 'hongguo' ? data.public?.status === 'available' : data.catalog_status === 'available'))
       records.push(record);
   } catch {}
-  if (seriesOnly || alreadyReady(episodeId)) return records;
-  try {
-    const record = artifactRecord(serviceOptions.root, episodeFile, {
-      seriesId, episodeId, index: Number(ep.vid_index), kind: 'metadata',
-    });
-    const data = JSON.parse(fs.readFileSync(episodeFile, 'utf8'));
-    if (data.kind === 'episode' && data.series_id === seriesId && data.source === record.source && data.episode_id === episodeId
-        && Number(data.index) === Number(ep.vid_index) && data.public?.status === 'available'
-        && data.comments?.status === 'available' && data.comments.source === 'official' && data.comments.stop_reason === 'source_end'
-        && data.danmaku?.status === 'available' && !data.danmaku.truncated
-        && ['source_end', 'timeline_end'].includes(data.danmaku.stop_reason)) records.push(record);
-  } catch {}
-  return records;
+  return records.concat(episodeArtifacts(serviceOptions.root, episodeFile,
+    { seriesId, episodeId, index: Number(ep.vid_index) }, state));
 }
 
 function queueAutomaticMetadata(task) {
@@ -935,7 +924,8 @@ async function executeHongguoDownload(task) {
     let checkedPlayInfo;
     if (/^(xifan|hema|reelshort|dramabox|custom):/.test(String(vid))) {
       try {
-        checkedPlayInfo = await hongguo.fetchPlayUrlSingle(vid, hongguoInfo?.series_id, { quality });
+        checkedPlayInfo = await managedRequestOperation({ operation: 'playback', batchId: task.desktopBatchId, taskId: task.id },
+          () => hongguo.fetchPlayUrlSingle(vid, hongguoInfo?.series_id, { quality }));
         if (!checkedPlayInfo?.url) throw new Error(checkedPlayInfo?.error || '来源未开放该集');
       } catch (error) {
         source.token.throwIfRequested();
@@ -1375,7 +1365,7 @@ async function requestMedia(playInfo, options = {}) {
         ...require('./src/native/web-media-guard').webMediaRequestOptions(url.href),
         ...(String(playInfo.vid).startsWith('custom:') ? { proxy: false } : {}),
       };
-  const config = { method: 'GET', url: url.href, responseType: 'stream', timeout: 60000, ...options,
+  const config = { method: 'GET', url: url.href, hgQueue: 'direct', responseType: 'stream', timeout: 60000, ...options,
     ...safeNetwork,
     headers: { 'User-Agent': playInfo.userAgent || (web ? hongguo.WEB_UA : hongguo.UA), 'Accept-Encoding': 'identity',
       ...((playInfo.referer || web) ? { Referer: playInfo.referer || hongguo.WEB_REFERER } : {}), ...options.headers } };
@@ -1485,8 +1475,8 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
             throwIfAborted(lookup.signal);
             return resolved;
           };
-          info = await (isHongguo ? managedRequestOperation({ ...requestLabels, operation: 'playback',
-            reportPlayback: upstreamScheduler?.reportPlayback }, resolve) : resolve());
+          info = await managedRequestOperation({ ...requestLabels, operation: 'playback',
+            reportPlayback: isHongguo ? upstreamScheduler?.reportPlayback : undefined }, resolve);
         }
       } catch (error) {
         cancelled();
@@ -1516,9 +1506,8 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
         cancelled();
         transfers++;
         try {
-          const value = await (isHongguo
-            ? managedRequestOperation({ ...requestLabels, operation: 'media' }, () => consume(candidate))
-            : consume(candidate));
+          const value = await managedRequestOperation({ ...requestLabels, operation: 'media', signal: controller.signal },
+            () => consume(candidate));
           cancelled();
           return value;
         } catch (error) {
@@ -1611,7 +1600,8 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
     : seriesRegistry.find(item => String(item.series_id) === String(seriesId))?.web_accessible_episodes ?? null;
   const downloadQuality = normalizeDownloadQuality(quality ?? settings.download_quality);
   if (/^(xifan|hema|reelshort|dramabox|custom):/.test(String(seriesId)) && !sourceChecked) {
-    const current = await hongguo.fetchEpisodeList(seriesId);
+    const current = await managedRequestOperation({ operation: 'playback', batchId: desktopBatchId },
+      () => hongguo.fetchEpisodeList(seriesId));
     episodes = episodes.map(requested => {
       const ep = current.episodes.find(item => item.vid === requested.vid && Number(item.vid_index) === Number(requested.vid_index));
       if (!ep) throw new Error('分集不属于所选来源，请重新打开剧集');
@@ -2118,7 +2108,7 @@ function startDownloadBatchRunner(state) {
     canWork: () => !batchClosing && !quitCleanup && !proxyStartupFallback && !storageError && !batchRunnerError,
     capacity: batchAdmissionCapacity,
     isTemporary: error => /超时|连接中断|暂不可用|网络错误|timeout|ECONNRESET|ENETUNREACH/i.test(String(error?.message)),
-    readPage: (job, page) => managedRequestOperation({ batchId: job.id, operation: 'catalog' }, async () => {
+    readPage: (job, page) => managedRequestOperation({ batchId: job.id, operation: 'catalog', queue: 'direct' }, async () => {
       if (job.scan) return readServiceCategoryPage(job.origin.request, page);
       const { source, category, genre } = job.locator;
       const result = await browseListForOptions({ source, category, genre, page, forceRefresh: source === 'hongguo' || page === 1,
@@ -2126,7 +2116,8 @@ function startDownloadBatchRunner(state) {
       const { readSelectionCategoryPage } = await import('./src/native/category-selection.mjs');
       return readSelectionCategoryPage(page, result, job.locator);
     }),
-    readDetail: (item, job) => managedRequestOperation({ batchId: job.id, operation: 'episodes' }, async () => {
+    readDetail: (item, job) => managedRequestOperation({ batchId: job.id, operation: 'episodes',
+      queue: job.origin?.type === 'outputs' && !job.origin.outputs.includes('media') ? 'metadata' : 'direct' }, async () => {
       if (item.source !== 'hongguo' && getCurrentSettings().builtin_sources?.[item.source] === false)
         throw new Error('此来源已关闭，可在设置中重新开启');
       if (job.origin?.type === 'outputs') {
@@ -2148,8 +2139,11 @@ function startDownloadBatchRunner(state) {
         const metadataWork = [
           ...(job.origin.outputs.includes('metadata') && (!selection || selection.seriesMetadata)
             ? [{ source: item.source, episodeId: '', refresh: !!selection?.refreshSeries }] : []),
-          ...metadata.map(episode => ({ source: item.source, episodeId: String(episode.vid), episode,
-            refresh: selection?.metadata.some(item => item.episodeId === String(episode.vid) && item.refresh) || false })),
+          ...metadata.map(episode => {
+            const episodeId = String(episode.vid);
+            const target = selection?.metadata.find(item => item.episodeId === episodeId);
+            return { source: item.source, episodeId, episode, refresh: !!target?.refresh, parts: target?.parts };
+          }),
         ];
         const admission = batchDetail({ ...detail, episodes: media.length ? media : detail.episodes, metadataOnly: !media.length }, item);
         state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length,
@@ -2164,7 +2158,8 @@ function startDownloadBatchRunner(state) {
       const directory = selectionBatch.readEpisodeDirectory(detail, seriesId);
       return detail.metadataOnly ? { ...directory, available: [] } : directory;
     },
-    inspect: (job, item, stillCurrent) => managedRequestOperation({ batchId: job.id, operation: 'episodes' },
+    inspect: (job, item, stillCurrent) => managedRequestOperation({ batchId: job.id, operation: 'episodes',
+      queue: job.preview?.options?.outputs?.includes('metadata') && !job.preview.options.outputs.includes('media') ? 'metadata' : 'direct' },
       () => job.origin.type === 'outputs' ? inspectOutputUpdate(state, job, item, stillCurrent)
         : inspectServiceUpdate(state, job, item, stillCurrent)),
     async admit(job, entry, episodes, stillCurrent) {
@@ -2367,7 +2362,8 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
     return !prior || Number(prior.vid_index) !== Number(item.vid_index) || Boolean(prior.locked) !== Boolean(item.locked);
   }));
   const refreshSeries = options.refreshSeriesMetadata || !!seriesChanged;
-  const seriesMetadata = options.outputs.includes('metadata') && (refreshSeries || !lookup('', 'metadata'));
+  const seriesMetadata = options.outputs.includes('metadata') && (!options.metadataParts || options.refreshSeriesMetadata)
+    && (refreshSeries || !lookup('', 'metadata'));
   for (const episode of available) {
     const episodeId = String(episode.vid);
     const index = Number(episode.vid_index);
@@ -2381,8 +2377,12 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
       counts[change === 'new' ? 'new' : 'missing']++;
       media.push({ episodeId, index, change });
     } else if (ready) counts.existing++;
-    if (options.outputs.includes('metadata') && (refresh || !lookup(episodeId, 'metadata'))) {
-      metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh });
+    if (options.outputs.includes('metadata')) {
+      const old = state.getArtifact(source, seriesId, episodeId, 'metadata');
+      const combined = old?.representation === 'legacy' && currentArtifact(job.root, old);
+      const parts = (options.metadataParts || (source === 'hongguo' ? METADATA_PARTS : ['base']))
+        .filter(part => refresh || !lookup(episodeId, artifactKind(part)) && !(combined && part !== 'base'));
+      if (parts.length) metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh, parts });
     }
     if (media.at(-1)?.episodeId === episodeId || metadata.at(-1)?.episodeId === episodeId) pending.push([episodeId, index]);
   }
@@ -2484,12 +2484,19 @@ function serviceDownloadBackend(state) {
         const jobs = state.metadataWork({ batch: job.id, series: seriesId });
         const whole = jobs.find(item => !item.episode);
         const episodes = jobs.filter(item => item.episode);
+        const parts = Object.fromEntries(METADATA_PARTS.map(part => [part, {}]));
+        for (const item of episodes) {
+          for (const [part, step] of Object.entries(metadataParts(item))) {
+            const totals = parts[part];
+            totals[step.status] = (totals[step.status] || 0) + 1;
+          }
+        }
         const waiting = jobs.find(item => item.status === 'retry');
         const failed = jobs.filter(item => item.status === 'failed');
         const running = jobs.some(item => item.status === 'pending' || item.status === 'retry');
         const status = running || (!plan && !admissionError) ? 'running'
           : failed.length || plan?.metadataChanged || (!plan && admissionError) ? 'completed_with_errors' : 'completed';
-        row.metadata = { status, ...(whole && { seriesMetadataStatus: whole.status }),
+        row.metadata = { status, parts, ...(whole && { seriesMetadataStatus: whole.status }),
           targetEpisodes: plan?.metadataTotal ?? null, completedEpisodes: episodes.filter(item => item.status === 'completed').length,
           ...diagnostics(failed[0]?.error || waiting?.error || (plan?.metadataChanged && '部分目标分集已变更')
             || (!plan && admissionError), waiting?.retry_at) };
@@ -2525,7 +2532,7 @@ function serviceDownloadBackend(state) {
         ...(error && { error: safeErrorText(error) }) };
     },
     deleteArtifact({ source, seriesId, episodeId, kind }) {
-      if (kind === 'metadata' && state.hasPendingMetadataArtifact(seriesId, episodeId)) return conflict('成品有正在执行的采集任务');
+      if (kind !== 'media' && state.hasPendingMetadataArtifact(seriesId, episodeId)) return conflict('成品有正在执行的采集任务');
       if (kind === 'media' && downloadTasks.some(task => task.hongguoInfo?.series_id === seriesId
           && String(task.hongguoInfo?.vid) === episodeId && isTaskInFlight(task))) return conflict('视频有正在执行的下载任务');
       const row = state.markArtifactDeleting(source, seriesId, episodeId, kind);
@@ -2720,7 +2727,7 @@ function serviceDownloadBackend(state) {
         counts: serviceUpdateCounts(), startedAt: Date.now(),
         ...(job.origin.type === 'outputs' && { options: { outputs: options?.outputs || job.origin.outputs,
           refreshSeriesMetadata: options?.refreshSeriesMetadata === true,
-          refreshEpisodeMetadata: options?.refreshEpisodeMetadata === true } }) };
+          metadataParts: options?.metadataParts, refreshEpisodeMetadata: options?.refreshEpisodeMetadata === true } }) };
       state.beginCheck({ ...job, phase: 'check', preview, retryAt: null, error: null });
       batchRunner?.wake();
       return { success: true, id, previewId: preview.id, status: preview.status };

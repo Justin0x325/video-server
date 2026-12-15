@@ -201,6 +201,35 @@ class ServiceTest(unittest.TestCase):
                                                        "--query", f"seriesId={sid}"]), 0)
                     self.assertIn('"episodes": []', output.getvalue())
 
+    def test_legacy_complete_json_is_read_as_three_files_without_modifying_the_original(self):
+        sid, vid = "7609630308928867352", "7609630308928867353"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "state.sqlite"
+            name = f"1_{vid}_metadata.json"
+            content = json.dumps({
+                "kind": "episode", "schema_version": 2, "source": "hongguo", "series_id": sid,
+                "episode_id": vid, "index": 1, "public": {"status": "available"},
+                "comments": {"source": "official", "status": "available", "stop_reason": "source_end", "items": []},
+                "danmaku": {"status": "available", "truncated": False, "stop_reason": "timeline_end", "items": []},
+            }).encode()
+            file = root / name
+            file.write_bytes(content)
+            info = file.stat()
+            identity = json.dumps({"device": str(info.st_dev), "inode": str(info.st_ino), "mtimeNs": str(info.st_mtime_ns)})
+            with sqlite3.connect(database) as db:
+                db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
+                    episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, representation TEXT)""")
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, vid, "metadata", 1, name, len(content), identity, "ready", "legacy"))
+            artifacts = LocalArtifacts(database, root)
+            with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
+                for endpoint in ("artifact-episode", "artifact-comments", "artifact-danmaku"):
+                    with self.subTest(endpoint=endpoint), patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
+                        self.assertEqual(test_api.main(["--url", f"http://127.0.0.1:{port}", "--endpoint", endpoint,
+                                                       "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
+            self.assertEqual(file.read_bytes(), content)
+
 
 class ApiConsoleTest(unittest.TestCase):
     def test_single_command_shows_proxy_route_and_expected_auth_failure(self):
@@ -229,12 +258,12 @@ class ApiConsoleTest(unittest.TestCase):
 
     def test_check_and_apply_are_independent_requests_with_saved_preview_id(self):
         preview = "3c555eea-c58a-4ec3-9419-431feee91296"
-        prompts = ["11", JOB, "metadata", "true", "false", "y", "12", "", "", "metadata", "y", "0"]
+        prompts = ["11", JOB, "metadata", "comments", "true", "false", "y", "12", "", "", "metadata", "y", "0"]
         with patch("builtins.input", side_effect=prompts), redirect_stdout(StringIO()), \
                 patch.object(test_api.Client, "send", side_effect=[{"previewId": preview}, {"jobId": "b" * 64}]) as send:
             self.assertEqual(test_api.main([]), 0)
         check, apply = [call.args for call in send.call_args_list]
         self.assertEqual((check[0].name, check[3]), ("check-update", JOB))
-        self.assertEqual(json.loads(check[2]), {"outputs": ["metadata"], "refreshSeriesMetadata": True, "refreshEpisodeMetadata": False})
+        self.assertEqual(json.loads(check[2]), {"outputs": ["metadata"], "metadataParts": ["comments"], "refreshSeriesMetadata": True, "refreshEpisodeMetadata": False})
         self.assertEqual((apply[0].name, apply[3]), ("apply-update", JOB))
         self.assertEqual(json.loads(apply[2]), {"previewId": preview, "outputs": ["metadata"]})

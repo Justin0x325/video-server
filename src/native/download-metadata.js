@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-const { requestTimeoutSignal } = require('./request-signal');
+const { requestTimeoutSignal, requestContext, managedRequestOperation } = require('./request-signal');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -10,6 +10,7 @@ const { downloadIdName, isIdNamedEpisode } = require('./download-names');
 
 const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
+const pendingWrites = new Map();
 const VERSION = 2;
 const VIDEO_DETAIL_SOURCE = 'video_detail';
 const complete = result => ['available', 'unavailable'].includes(result?.status);
@@ -132,6 +133,16 @@ function buildEpisodeComments(result, vid) {
     pages: pages.length, received_count: received, captured_count: items.length, stop_reason: stopReason, items };
 }
 
+function mergeEpisodeComments(previous, current) {
+  if (previous?.source !== 'official' || !previous.items?.length) return current;
+  const byId = new Map();
+  for (const item of [...previous.items, ...current.items]) {
+    const key = item.id || JSON.stringify([item.author, item.created_at, item.content]);
+    byId.set(key, item);
+  }
+  return { ...current, total: current.total ?? previous.total, captured_count: byId.size, items: [...byId.values()] };
+}
+
 function buildDanmaku(previous, result) {
   const current = outcome(result, value => ({
     truncated: Boolean(value.truncated), items: value.items || [],
@@ -183,7 +194,14 @@ async function readSeriesSidecar(file, seriesId, source) {
 }
 
 // Preserve externally replaced files. Publish complete JSON with an atomic rename.
-async function writeSidecar(file, snapshot, data, check) {
+function writeSidecar(file, snapshot, data, check) {
+  const previous = pendingWrites.get(file) || Promise.resolve();
+  const writing = previous.catch(() => {}).then(() => publishSidecar(file, snapshot, data, check));
+  pendingWrites.set(file, writing);
+  return writing.finally(() => { if (pendingWrites.get(file) === writing) pendingWrites.delete(file); });
+}
+
+async function publishSidecar(file, snapshot, data, check) {
   const temp = path.join(path.dirname(file), '.hg-metadata-' + randomUUID() + '.tmp');
   check();
   try {
@@ -251,100 +269,143 @@ async function buildSeriesMetadata(options, previous) {
 }
 
 async function exportSeries(file, options) {
-  if (options.preserveMetadata?.('')) return {};
+  if (options.preserveMetadata?.('', 'base')) return {};
   const snapshot = await readSeriesSidecar(file, options.seriesId, options.source);
   const { document, report, unchanged } = await buildSeriesMetadata(options, snapshot.data);
   if (document && !unchanged) await writeSidecar(file, snapshot, document, options.check);
   return report;
 }
 
+function episodePartPath(file, part) {
+  return part === 'base' ? file : file.replace(/([_.])metadata\.json$/, '$1' + part + '.json');
+}
+
+function discussionComplete(part, data) {
+  return data?.status === 'available' && (part === 'comments'
+    ? data.source === 'official' && data.stop_reason === 'source_end'
+    : !data.truncated && ['source_end', 'timeline_end'].includes(data.stop_reason));
+}
+
+function episodePartDocument(base, part, data) {
+  const { schema_version, series_id, source, episode_id, index } = base;
+  return { kind: part, schema_version, series_id, source, episode_id, index,
+    [part]: data, fetched_at: new Date().toISOString() };
+}
+
+function validateEpisodeSidecar(data, expected, kind) {
+  if (data && (data.kind !== kind || data.series_id !== expected.series_id || (data.source != null && data.source !== expected.source)
+    || data.episode_id !== expected.episode_id || (data.index != null && Number.isSafeInteger(expected.index)
+      && Number(data.index) !== expected.index)))
+    throw Object.assign(new Error('分集元数据文件归属不匹配'), { retryable: false });
+}
+
+async function splitEpisodeSidecar(file, snapshot, check, expected) {
+  const { comments, danmaku, ...fields } = snapshot.data || {};
+  if (!comments && !danmaku) return snapshot;
+  const base = { ...fields, ...expected, schema_version: fields.schema_version ?? VERSION };
+  const backup = file.replace(/\.json$/, '.combined.json');
+  const original = await readSidecar(backup);
+  if (!original.stat) await writeSidecar(backup, original, snapshot.data, check);
+  else if (original.data?.series_id !== base.series_id || original.data?.episode_id !== base.episode_id
+      || JSON.stringify(original.data) !== JSON.stringify(snapshot.data))
+    throw Object.assign(new Error('已有不同版本的合并元数据备份，保留原文件'), { retryable: false });
+  for (const [part, data] of Object.entries({ comments, danmaku })) {
+    if (!data || data.status === 'pending') continue;
+    const filename = episodePartPath(file, part);
+    const partSnapshot = await readSidecar(filename);
+    validateEpisodeSidecar(partSnapshot.data, base, part);
+    if (!partSnapshot.stat) await writeSidecar(filename, partSnapshot, episodePartDocument(base, part, data), check);
+  }
+  await writeSidecar(file, snapshot, base, check);
+  return readSidecar(file);
+}
+
 async function exportEpisode(file, options) {
-  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia, fileFingerprint,
+  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia,
     sourceProvider, refresh, stage } = options;
-  const writeBase = stage !== 'details';
-  const writeDetails = stage !== 'base';
   const episodeId = String(episode.vid);
-  if (options.preserveMetadata?.(episodeId)) return { complete: true };
   const episodeIndex = Number(episode.vid_index);
-  const snapshot = await readSidecar(file);
-  const previous = snapshot.data;
-  if (previous && (previous.kind !== 'episode' || previous.series_id !== seriesId || previous.episode_id !== episodeId)) {
-    throw new Error('分集元数据文件冲突');
-  }
-  if (!writeBase && !previous) return { needsBase: true };
-  const fingerprint = fileFingerprint || null;
-  const mediaCurrent = !refresh && previous?.media && previous.media.file_fingerprint === fingerprint;
-  const danmakuCurrent = !refresh && currentDanmaku(previous?.danmaku, previous?.schema_version);
+  const ids = { series_id: seriesId, source, episode_id: episodeId, index: episodeIndex };
+  let snapshot = await readSidecar(file);
+  validateEpisodeSidecar(snapshot.data, ids, 'episode');
+  snapshot = await splitEpisodeSidecar(file, snapshot, check, ids);
+  let base = snapshot.data;
+  const preserve = part => options.preserveMetadata?.(episodeId, part);
+  const fingerprint = options.fileFingerprint || null;
   const supported = supportsEpisodeDiscussion(episode);
-  const usePublic = !refresh && complete(previous?.public) && (!supported || previous.public.source === VIDEO_DETAIL_SOURCE);
-  if (!writeBase && (!usePublic || probeMedia && !mediaCurrent)) return { needsBase: true };
-  const fetchComments = supported && fetchers.comments;
-  const useComments = !refresh && complete(previous?.comments) && (!fetchComments || previous.comments.source === 'official');
-  const baseCurrent = previous?.quality === (quality || null) && previous.source_provider === (sourceProvider || null)
-    && (!probeMedia || mediaCurrent) && usePublic;
-  if ((!writeBase || baseCurrent) && (!writeDetails || danmakuCurrent && useComments)) return { complete: true };
-  let details;
-  const readDetails = () => details ??= fetchers.publicDetails(seriesId, episodeId, {
+  const mediaCurrent = !refresh && base?.media && base.media.file_fingerprint === fingerprint;
+  const publicCurrent = !refresh && complete(base?.public) && (!supported || base.public.source === VIDEO_DETAIL_SOURCE);
+  const baseCurrent = publicCurrent && (!probeMedia || mediaCurrent);
+  if (stage === 'details' && !baseCurrent && !preserve('base')) return { needsBase: true };
+
+  const report = {};
+  if (stage !== 'details' && !preserve('base') &&
+      !(baseCurrent && base.quality === (quality || null) && base.source_provider === (sourceProvider || null))) {
+    const [publicData, media] = await Promise.all([
+      publicCurrent ? base.public : supported
+        ? loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal }) : unsupported(),
+      probeMedia && !mediaCurrent ? probeMedia(savePath).catch(() => null)
+        .then(info => info && { ...info, file_fingerprint: fingerprint }) : base?.media || null,
+    ]);
+    base = { ...ids, kind: 'episode', schema_version: VERSION, title: episode.ep_title || episode.title || '',
+      video: path.basename(savePath), quality: quality || null, source_provider: sourceProvider || null,
+      media: media || (base?.media?.file_fingerprint === fingerprint ? base.media : null),
+      public: keepSuccessful(base?.public, publicData), fetched_at: new Date().toISOString() };
+    await writeSidecar(file, snapshot, base, check);
+    report.public = publicData.status;
+    report.media = media ? 'available' : probeMedia ? 'error' : 'unavailable';
+  }
+  const baseReady = preserve('base') || complete(base?.public) && (!probeMedia || Boolean(base.media));
+  if (stage === 'base' || !baseReady) return { complete: !!baseReady, report };
+
+  const parts = await Promise.allSettled(['comments', 'danmaku'].map(async part => {
+    if (preserve(part)) return true;
+    const target = episodePartPath(file, part);
+    const previous = await readSidecar(target);
+    validateEpisodeSidecar(previous.data, ids, part);
+    const old = previous.data?.[part];
+    const settled = part === 'comments' ? complete(old) && (!fetchers.comments || old.source === 'official')
+      : currentDanmaku(old, previous.data?.schema_version);
+    if (!refresh && settled) return true;
+
+    const { batchId, taskId } = requestContext() || {};
+    const data = await managedRequestOperation({ batchId, taskId, operation: 'metadata', queue: 'discussion', signal },
+      async () => {
+        if (!supported) return unsupported();
+        if (part === 'comments') return legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous: old });
+        const result = await fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: base?.media?.duration_seconds,
+          signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)),
+          fresh: refresh || Boolean(old && old.status !== 'pending'),
+        }).catch(() => null);
+        return buildDanmaku(old, result);
+      });
+    const value = refresh && part === 'comments' ? keepSuccessful(old, data) : data;
+    await writeSidecar(target, previous, episodePartDocument(base || { ...ids, schema_version: VERSION }, part, value), check);
+    report[part] = data.status;
+    return part === 'comments' ? complete(value) : settledDanmaku(value);
+  }));
+  const failure = parts.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  return { complete: parts.every(result => result.value), report };
+}
+
+async function legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous }) {
+  const fetchComments = fetchers.comments;
+  const readPreview = () => fetchers.publicDetails(seriesId, episodeId, {
     episodeIndex, reviewsLimit: 1000,
-  }).catch(() => null);
-  const publicData = !writeBase || usePublic ? previous.public : supported
-    ? loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal })
-    : unsupported();
-  const readPreview = () => readDetails().then(result => publicEpisodeOutcome(result,
+  }).catch(() => null).then(result => publicEpisodeOutcome(result,
     value => value.episode_reviews && publicReviews(value.episode_reviews, true), '官网未提供本集的公开评论'));
-  const initialDiscussion = () => supported ? { status: 'pending' } : unsupported();
-  let comments = writeDetails ? (useComments ? previous.comments : unsupported()) : previous?.comments ?? initialDiscussion();
-  if (writeDetails && !useComments && supported) {
-    comments = fetchComments ? fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
-      const current = buildEpisodeComments(result, episodeId);
-      const previousComments = previous?.comments;
-      if (current.status !== 'available' && previousComments?.source === 'official' && previousComments.items?.length) {
-        const byId = new Map();
-        for (const item of [...previousComments.items, ...current.items]) {
-          const key = item.id || JSON.stringify([item.author, item.created_at, item.content]);
-          byId.set(key, item);
-        }
-        return { ...current, status: 'partial', total: current.total ?? previousComments.total,
-          captured_count: byId.size, items: [...byId.values()] };
-      }
-      if (current.status === 'available' || current.items.length) return current;
-      const preview = previous?.comments?.items?.length ? previous.comments : await readPreview();
-      if (!preview.items?.length) return current;
-      return { ...current, total: current.total ?? preview.total, status: 'partial',
-        captured_count: preview.items.length, items: preview.items, source: preview.source || 'web' };
-    }) : readPreview();
-  }
-  const media = writeBase && !mediaCurrent && probeMedia ? probeMedia(savePath).catch(() => null)
-    .then(info => info && { ...info, file_fingerprint: fingerprint }) : previous?.media || null;
-  let danmaku = previous?.danmaku ?? initialDiscussion();
-  if (writeDetails && !danmakuCurrent) {
-    danmaku = supported ? Promise.resolve(media).then(info => fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: info?.duration_seconds,
-      signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)),
-      fresh: refresh || Boolean(previous?.danmaku && previous.danmaku.status !== 'pending'),
-    })).catch(() => null).then(result => buildDanmaku(previous?.danmaku, result)) : unsupported();
-  }
-  const [resolvedPublic, resolvedComments, resolvedDanmaku, resolvedMedia] = await Promise.all([publicData, comments, danmaku, media]);
-  const document = {
-    kind: 'episode', schema_version: writeDetails ? VERSION : previous?.schema_version ?? VERSION,
-    series_id: seriesId, source, episode_id: episodeId, index: episode.vid_index,
-    title: episode.ep_title || episode.title || '', video: path.basename(savePath), quality: quality || null,
-    source_provider: sourceProvider || null, media: resolvedMedia || (refresh && previous?.media?.file_fingerprint === fingerprint ? previous.media : null),
-    public: keepSuccessful(previous?.public, resolvedPublic),
-    comments: refresh ? keepSuccessful(previous?.comments, resolvedComments) : resolvedComments, danmaku: resolvedDanmaku,
-    fetched_at: new Date().toISOString(),
-  };
-  const updated = writeBase ? document : {
-    ...previous, schema_version: VERSION, comments: document.comments, danmaku: document.danmaku, fetched_at: document.fetched_at,
-  };
-  await writeSidecar(file, snapshot, updated, check);
-  return {
-    complete: (!writeBase || complete(document.public) && (!probeMedia || Boolean(document.media)))
-      && (!writeDetails || complete(document.comments) && settledDanmaku(document.danmaku)),
-    report: {
-      ...(writeBase && { public: resolvedPublic.status, media: resolvedMedia ? 'available' : probeMedia ? 'error' : 'unavailable' }),
-      ...(writeDetails && { comments: resolvedComments.status, danmaku: resolvedDanmaku.status }),
-    },
-  };
+  if (!fetchComments) return readPreview();
+  return fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
+    const current = buildEpisodeComments(result, episodeId);
+    if (current.status !== 'available' && previous?.source === 'official' && previous.items?.length)
+      return mergeEpisodeComments(previous, { ...current, status: 'partial' });
+    if (current.status === 'available' || current.items.length) return current;
+    const preview = previous?.items?.length ? previous : await readPreview();
+    if (!preview.items?.length) return current;
+    return { ...current, total: current.total ?? preview.total, status: 'partial',
+      captured_count: preview.items.length, items: preview.items, source: preview.source || 'web' };
+  });
 }
 
 async function exportDownloadMetadata(options) {
@@ -364,7 +425,7 @@ async function exportDownloadMetadata(options) {
   const seriesFile = path.join(path.dirname(savePath), idNamed ? `${downloadIdName(seriesId)}_metadata.json` : 'series.metadata.json');
   if (input.stage === 'details') {
     const result = await exportEpisode(episodeFile, input);
-    if (result.complete && !input.preserveMetadata?.('')) {
+    if (result.complete && !input.preserveMetadata?.('', 'base')) {
       const { data } = await readSeriesSidecar(seriesFile, seriesId, source);
       if (!complete(data?.public)) return { episode: result.report, complete: false, needsBase: true };
     }
@@ -388,4 +449,5 @@ async function exportDownloadMetadata(options) {
 }
 
 module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
-  buildEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar };
+  buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
+  episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete };

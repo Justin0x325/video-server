@@ -6,35 +6,24 @@ Python 提供 HTTP 入口，转发到同机的 Node 下载进程。Node 负责�
 
 ## 红果请求限速
 
-默认每个 Worker 均匀放行每分钟 120 笔红果 API 请求，有待发请求时每 500 毫秒放行一笔。搜索、目录、分集、取源和基础资料走常规队列，单集评论、弹幕及单集评论的官网预览走另一条队列。两类请求都在等待时按 3:1 分配名额。只剩一类时可以使用所有可用名额。每页评论或弹幕、重试和重定向都按实际 HTTP 请求计数。视频 CDN 沿用视频下载并发，拥有独立的冷却。
+单个 Node Worker 使用一个 HTTP Scheduler，内部按业务目的维护四条独立的队列，按各自 QPS 匀速发出请求。下载任务并发沿用现有设置。配置通过 `setup.sh` 的启动环境或 systemd 的 `worker.env` 生效，取值为 0.001 至 1000。
 
-| Worker 环境变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `HG_UPSTREAM_REQUESTS_PER_MINUTE` | `120` | 每分钟 API 请求数，范围 0–9999。也可指定正整数区间（如 `20-40`），每分钟从区间内选一个额度并匀速放行。设为 `0` 关闭统一调度。 |
-| `HG_UPSTREAM_REQUEST_RATIO` | `3:1` | 常规 API 请求与单集评论和弹幕请求的名额比例，两边各允许 1–99。 |
+| 队列 | Worker 环境变量 | 默认 QPS | 请求入口 |
+| --- | --- | --- | --- |
+| Media Direct | `HG_MEDIA_DIRECT_QPS` | 1 | `main.js` 的下载目录核对、批量扫描、播放地址查询及 `requestMedia` 的直链传输。 |
+| Media HLS | `HG_MEDIA_HLS_QPS` | 8 | `hls-media.js` 的清单、子清单、分片、初始化段、密钥和其他媒体资源。 |
+| Metadata | `HG_METADATA_QPS` | 1.5 | 整剧及单集详情、分集目录查询、元数据任务的前置核对，以及基础资料采集。 |
+| Comments / Danmaku | `HG_DISCUSSION_QPS` | 0.5 | `danmaku.js` 按页请求评论和弹幕，兼容补录的官网评论预览也走此队列。 |
 
-`setup.sh` 和热榜脚本继承启动终端中的变量，systemd 从 `worker.env` 读取。每个独立 Worker 使用自己的额度，同时运行多个 Worker 时需要分别分配出口预算。
+独立的搜索、分类浏览和榜单查询使用现有查询路径。下载任务里的分类扫描和目录核对属于介质获取。播放地址返回前无法确定媒体格式，取源和设备注册走 Media Direct，确认格式后按实际传输方式排队。一次核对同时服务介质和元数据时使用 Media Direct。媒体链路需要的 HTTPS DNS 解析沿用该请求的队列，普通系统 DNS 查询由运行时处理。
 
-使用区间时，Worker 的 `/v1/health` 在 `upstream.requestsPerMinute` 显示当前额度，并在 `upstream.requestsPerMinuteRange` 显示设置的上下限。
+重试、分页和 Axios 实际跟随的每次重定向分别计入额度。HLS 按清单顺序暂存同一集的资源，之后由 FFmpeg 读取本地文件。收到 HTTP 429 时按实际请求 Host 写入 SQLite 冷却，媒体传输使用共享的 CDN Host 作用域。遵守 `Retry-After`，缺失或无效时分级退避，到期只放行一个探测请求。其他 Host 可继续使用队列。可通过 `/v1/health` 的 `upstream.queues` 查看 QPS 和等待数，通过 `upstream.cooldowns` 查看冷却和恢复时间。旧版每分钟总额度和 3:1 配置已由四个 QPS 变量替代。旧 CDN Host 冷却继续有效。
 
-收到 429 时，同类接口遵守 `Retry-After`，缺失或无效时使用有上限的退避。冷却写入同一资料目录的 SQLite，到期先放行一个探测请求。延期不消耗批次、分集或元数据任务的失败重试次数。鉴权后的 `/v1/health` 与红果批次详情通过 `upstream` 提供队列和冷却状态，延期任务保留其 `retryAt`。
-
-HTTP 搜索、剧目和目录查询最多等待 35 秒，包含排队时间。超时返回 HTTP 503 和 `UPSTREAM_REQUEST_TIMEOUT`。客户端断开时取消该调用的等待，共用同一上游请求的其他调用继续等待。共用请求返回 429 时，各调用方均可取得同一个 `retryAt`。App 播放、详情、搜索以及单集评论和弹幕请求获准发送时刷新签名。
-
-Worker 为每笔请求输出 `[Upstream]` JSON 日志，包括接口类别、线路、耗时、状态码和结果，并记录冷却开始、延长、探测和恢复。有关联任务时包含批次或分集任务 ID。可在前台输出、systemd journal 或热榜脚本的日志文件中查询。
+HTTP 交互查询的 35 秒请求上限仍生效。客户端断开时取消该调用的等待，共用上游请求的其他调用仍可继续。带签名的采集请求获准发送时刷新签名。Worker 使用 `[Upstream]` 日志记录队列、Host、线路、结果、耗时和可用的任务 ID，以及冷却和探测事件。
 
 ## 可选 Linux SDK 取源
 
-Linux x86_64 可以从固定上游提交单独构建播放 helper。构建需要 Git、可创建 venv 的 Python 3，以及 GitHub 和 PyPI 访问。运行 helper 时，首次初始化需要访问红果接口和上游指定的 APK 资源站。helper 将校验过的资源和游客设备资料保存在 `HG_DOWNLOAD_SERVICE_DATA/linux-sdk-playback/`。
-
-```bash
-bash scripts/build-linux-sdk-playback.sh
-HG_UPSTREAM_REQUESTS_PER_MINUTE=0 HG_LINUX_SDK_PLAYBACK="$(pwd -P)/.runtime/hongguo-sdk-playback" bash setup.sh
-```
-
-常驻部署时，在 systemd 的 `worker.env` 中设置同一个绝对路径和 `HG_UPSTREAM_REQUESTS_PER_MINUTE=0`，确保 Worker 用户有执行权限，然后重启 Worker。启用后的默认顺序是 OpenHongGuo、App、Linux SDK、官网。上游限流、拒绝匿名访问或拒绝设备注册时跳过 Linux SDK。固定上游 helper 使用直连，Worker 配置常规代理或下载代理池时自动跳过该路线。
-
-首次使用或缓存缺项时，helper 有最多 4 分钟完成注册、资源初始化和取源。设备档案及资源文件齐备后，单次 helper 仍为 18 秒。同一 Worker 最多运行一个 helper。helper 正忙、超时或失败时继续尝试后续路线。构建脚本的 `ping` 只检查可执行文件能否启动和应答。部署验收应在 Linux x86_64 上用独立资料目录检查一次空缓存下的单集取源，再检查缓存齐备后的取源。
+现有 Linux SDK helper 的内部 HTTP 传输无法接受 Node Scheduler 准入，当前 Worker 会跳过该可选路线。默认红果取源仍使用 OpenHongGuo、App 和官网。OpenHongGuo 的 HTTP 由仓库注入的 Axios transport 发出，适用对应业务队列。
 
 ## 一键启动
 
@@ -134,7 +123,7 @@ curl --fail-with-body -sS -H "Authorization: Bearer $HG_PYTHON_SERVICE_TOKEN" ht
 | --- | --- |
 | 1–7 | 健康检查、搜索、分集目录、整剧元数据、单集基础资料、分类和红果榜单。 |
 | 8–12 | 按节目批量提交、任务状态、历史记录、检查更新和执行更新。 |
-| 13–16 | 就绪成品、单集 MP4、单集 JSON 和整剧 JSON。文件可直接读完用于验收，也可保存到指定文件。 |
+| 13–18 | 就绪成品、单集 MP4、单集基础 JSON、整剧 JSON、单集评论 JSON 和单集弹幕 JSON。文件可直接读完用于验收，也可保存到指定文件。 |
 
 默认连接 `http://127.0.0.1:8080`，密钥从 `HG_PYTHON_SERVICE_TOKEN` 或本地 `.runtime/api-token` 获取，也可以传 `--token-file`。远端地址可含反向代理前缀。使用 HTTPS 时会验证服务端证书。
 
@@ -322,7 +311,7 @@ curl --get 'http://127.0.0.1:8080/v1/series' \
 | `xifan` | `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo`，从 `episodeList` 取指定一集的目录字段。 |
 | `hema` | `GET https://www.kuaikaw.cn/drama/{bookId}`，从页面的 `chapterList` 取指定一集的目录字段。 |
 
-单集查询的响应范围限于基础资料。**评论和弹幕仅通过下载任务采集和交付**，由后台写到视频同目录的 `<集号>_<分集ID>_metadata.json`。查询接口清单不设评论或弹幕接口。
+单集查询的响应范围限于基础资料。**评论和弹幕仅通过下载任务采集和交付**，由后台分别写到 `<集号>_<分集ID>_comments.json` 和 `<集号>_<分集ID>_danmaku.json`。查询接口清单不设评论或弹幕接口。
 
 ### 分类与榜单
 
@@ -388,9 +377,9 @@ Node 独立执行整剧介质下载和元数据采集，两者分别记录进度
 | 介质下载 | 根据 `source` 和 `seriesId` 获取分集目录，选择片源、下载并校验 MP4。只提交介质任务时，视频完成即交付。时长、分辨率和编码等实测值由介质校验产生，可随成品交付。 |
 | 元数据采集 | 根据 `source`、`seriesId` 和指定的采集范围生成整剧或分集 JSON。上游取数复用[整剧元数据](#整剧元数据)和[单集元数据](#单集元数据)记录的能力。基础资料可以在本地没有 MP4 时独立采集。 |
 
-需要视频和资料的业务流程可以组合两个 Node 操作。调用方通过整剧下载流程取得评论和弹幕，后台采集后随分集 JSON 交付。两种操作可以复用已取得的分集目录。
+需要视频和资料的业务流程可以组合两个 Node 操作。调用方通过整剧下载流程取得评论和弹幕，后台采集后按独立 JSON 文件交付。两种操作可以复用已取得的分集目录。
 
-任务拆分沿用[现有请求限速](#红果请求限速)。整剧和分集基础详情、视频取源 API 共用常规请求队列。单集评论、弹幕以及单集评论的官网预览走另一条请求队列。两队列继续共享总额度，同时有请求等待时按 `HG_UPSTREAM_REQUEST_RATIO` 分配，默认 `3:1`。实际视频文件的 CDN 传输继续由视频下载并发和独立冷却控制。
+四类上游请求按业务目的分别限速。分集基础资料完成后先发布基础 JSON，再独立采集和发布评论、弹幕。 [四类请求队列](#红果请求限速)
 
 兼容单剧和分类批次仍在视频发布后登记元数据待采。新版任务按提交时选定的 `outputs` 执行。
 
@@ -407,7 +396,7 @@ Node 独立执行整剧介质下载和元数据采集，两者分别记录进度
 | 整剧和单集基础资料 | 见[整剧元数据](#整剧元数据)和[单集元数据](#单集元数据)。 |
 | 红果单集评论与弹幕 | 共用 `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/{episodeId}/v1/`，评论按分页游标读取，弹幕按时间窗口读取。已有限制的官网评论预览来自 `GET https://hongguoduanju.com/player/{seriesId}/{episodeId}`。 |
 
-红果默认按 OpenHongGuo、App、官网顺序取源。旧预加载回退及可选 Linux SDK 继续由现有取源策略管理。调用方提交和查询任务时，服务端从任务记录返回结果。上游取数在 Worker 执行任务时发生。
+红果默认按 OpenHongGuo、App、官网顺序取源。旧预加载回退继续由现有取源策略管理。调用方提交和查询任务时，服务端从任务记录返回结果。上游取数在 Worker 执行任务时发生。
 
 #### 任务状态查询
 
@@ -436,14 +425,15 @@ Node 独立执行整剧介质下载和元数据采集，两者分别记录进度
         "status": "running",
         "seriesMetadataStatus": "completed",
         "targetEpisodes": 75,
-        "completedEpisodes": 20
+        "completedEpisodes": 20,
+        "parts": {"base": {"completed": 75}, "comments": {"completed": 20, "pending": 55}, "danmaku": {"completed": 25, "pending": 50}}
       }
     }
   ]
 }
 ```
 
-`targetEpisodes` 是本次确认的目标集数，目录尚在核对时为 `null`。`completedEpisodes` 统计已完成交付的分集产物。介质和元数据按各自的目标统计，响应只包含本次申请的产物类型。失败或等待重试时，在对应类型里返回 `error` 和可用的 `retryAt`。逐集可交付文件通过[成品列表](#就绪成品列表与文件读取)查询。
+`targetEpisodes` 是本次确认的目标集数，目录尚在核对时为 `null`。`completedEpisodes` 统计已完成交付的分集产物。介质和元数据按各自的目标统计，响应只包含本次申请的产物类型。失败或等待重试时，在对应类型里返回 `error` 和可用的 `retryAt`。 `metadata.parts` 按 `base`、`comments`、`danmaku` 汇总各状态的分集数。逐集可交付文件通过[成品列表](#就绪成品列表与文件读取)查询。
 
 对外任务契约提供提交和查询。限流等待、自动重试和重启续跑由 Node 管理，暂停、恢复和取消不纳入目标对外契约。
 
@@ -451,7 +441,7 @@ Node 独立执行整剧介质下载和元数据采集，两者分别记录进度
 
 更新分介质和元数据两层，检查与执行分开。介质检查通过[分集目录](#分集目录)读取上游清单，按 `episodeId` 对比上次确认的清单，并结合 SQLite 产物台账区分新增集、新解锁集及旧集缺失。补齐旧集的介质属于补缺。元数据检查区分新剧集缺资料、旧 JSON 未采全，以及需要刷新的整剧或分集资料。元数据取数沿用上述上游映射。查询新集时避免逐集扫描历史评论和弹幕，旧集讨论数据可按需刷新。
 
-1. 向 `POST /v1/download-jobs/{id}/check-update` 提交可选 JSON，例如 `{"outputs":["metadata"],"refreshSeriesMetadata":true,"refreshEpisodeMetadata":false}`。省略 `outputs` 时沿用原批次的类型，两个刷新参数默认均为 `false`。显式刷新时会把已就绪的对应元数据也纳入更新计划。
+1. 向 `POST /v1/download-jobs/{id}/check-update` 提交可选 JSON，例如 `{"outputs":["metadata"],"refreshSeriesMetadata":true,"refreshEpisodeMetadata":false}`。省略 `outputs` 时沿用原批次的类型，两个刷新参数默认均为 `false`。显式刷新时会把已就绪的对应元数据也纳入更新计划。可用 `{"outputs":["metadata"],"metadataParts":["comments"]}` 只补未完成的评论，或者用 `metadataParts:["danmaku"]` 只补弹幕。带 `refreshEpisodeMetadata:true` 时刷新选中的部分。通过该方式重试时，服务优先复用已就绪的基础文件及可恢复的分页游标。
 2. 用原 `jobId` 查询任务，等到 `preview.status` 为 `ready`。`preview.series` 按剧目返回 `newEpisodes`、`unlockedEpisodes`、介质和元数据补齐计划，以及整剧 JSON 是否需要更新。
 3. 向 `POST /v1/download-jobs/{id}/apply-update` 提交 `previewId`，可传 `outputs` 限定本次执行的类型。响应返回新 `jobId`，重复确认相同范围复用该任务。Worker 入队前复核分集归属和台账。
 
@@ -500,9 +490,11 @@ with urlopen(request, timeout=10) as response:
   <节目编号>_metadata.json
   <集号>_<分集编号>.mp4
   <集号>_<分集编号>_metadata.json
+  <集号>_<分集编号>_comments.json
+  <集号>_<分集编号>_danmaku.json
 ```
 
-Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后，按 `source` 和 `seriesId` 直接查询 SQLite 台账中状态为就绪的记录，生成该剧的成品列表。调用方取某个文件时，服务端才从固定根目录打开并读取对应文件。评论和弹幕随分集 JSON 提供。查询无须经过 Node 或按批次查找文件。
+Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后，按 `source` 和 `seriesId` 直接查询 SQLite 台账中状态为就绪的记录，生成该剧的成品列表。调用方取某个文件时，服务端才从固定根目录打开并读取对应文件。评论和弹幕分别读取各自的 JSON。查询无须经过 Node 或按批次查找文件。
 
 #### 就绪成品列表与文件读取
 
@@ -516,12 +508,14 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
 | 所需文件 | `type` | `episodeId` | 响应类型 |
 | --- | --- | --- | --- |
 | 单集视频 | `media` | 必传 | `video/mp4` |
-| 单集元数据 | `metadata` | 必传 | `application/json` |
+| 单集基础信息 | `metadata` | 必传 | `application/json` |
+| 单集评论 | `comments` | 必传 | `application/json` |
+| 单集弹幕 | `danmaku` | 必传 | `application/json` |
 | 整剧元数据 | `metadata` | 省略 | `application/json` |
 
 例如 `GET /v1/artifacts/file?seriesId=7609630308928867352&episodeId=7609630308928867353&type=media` 返回第 1 集的 MP4。接口鉴权后核对产物已登记为就绪且仍可读，再直接返回原始文件。文件缺失、已下架、未就绪或分集不属于所传剧目时返回 HTTP 404。参数无效时返回 HTTP 400。
 
-下面是 `GET /v1/artifacts?source=hongguo&seriesId=7609630308928867352` 的示例。整剧 JSON 和第 1 集的两份成品已就绪，第 2 集只有视频已就绪。
+下面是 `GET /v1/artifacts?source=hongguo&seriesId=7609630308928867352` 的示例。整剧 JSON 和第 1 集的 MP4、基础资料和评论已就绪，第 2 集只有视频已就绪。
 
 ```json
 {
@@ -533,13 +527,17 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
       "index": 1,
       "episodeId": "7609630308928867353",
       "mediaReady": true,
-      "metadataReady": true
+      "metadataReady": true,
+      "commentsReady": true,
+      "danmakuReady": false
     },
     {
       "index": 2,
       "episodeId": "7609630308928867354",
       "mediaReady": true,
-      "metadataReady": false
+      "metadataReady": false,
+      "commentsReady": false,
+      "danmakuReady": false
     }
   ]
 }
@@ -559,12 +557,14 @@ SQLite 同时维护任务记录和固定成品根目录的本地产物台账。�
 
 #### 分集元数据就绪判定
 
-分集 JSON 的交付要求同时完成基础资料、评论和弹幕。Node 在 SQLite 按来源、剧目、分集和采集项记录进度、停止原因及可恢复的采集位置。采到的数据先持久化，再推进进度，便于重启后继续处理未完成的部分。
+基础文件保留原有分集标识、集号、标题、`public` 和可用的 `media` 字段。评论及弹幕文件保留原有分区字段，外层含 `kind`、`schema_version`、`source`、`series_id`、`episode_id`、`index` 和 `fetched_at`，内容分别位于 `comments` 和 `danmaku`。整剧 JSON 结构沿用原版。
 
-- 评论以已遍历到上游明确的末页为完成依据。弹幕以到达明确的末页或扫完整集已知时间轴为完成依据，同时要求结果完整。上游明确返回零条且已确认采集范围结束时，可以交付空列表。
-- 页数或条数上限、预览截断、游标停滞、上游不可用和请求失败保留各自的原因，属于未采全的结果。采集进度保留在本地，分集 JSON 暂不进入就绪列表。
-- 三项都完成并写出校验通过的最终 JSON 后，Node 才在 SQLite 的产物台账标记该文件就绪。视频和整剧 JSON 各自发布，独立出现在就绪列表。
-- 当前只有红果接入完整的分集评论和弹幕采集。西饭和河马可以生成整剧 JSON，分集元数据会记录来源缺项。
+基础文件成功写出后独立登记，调用方可立即读取。新版任务在同一条 `output_metadata` 记录的 `parts` 中保存各部分状态、重试时间和错误。`output_checkpoints` 保存基础资料、评论分页游标和弹幕时间游标。中断时接着处理未完成的部分。评论和弹幕允许 `partial`，其他状态为 `pending`、`running`、`completed` 和 `failed`。如果基础资料失败，讨论采集等待其恢复。
+
+- 评论以遍历到上游明确的末页为完成依据。弹幕通过上游明确的末页或已验证视频的完整时间轴判断。没有视频时可以按游标采集，只有已确认末页才能登记弹幕就绪。缺游标、游标停滞、预览或截断均保留为未完成。
+- 当前只有红果支持完整的分集评论和弹幕。西饭和河马仍可生成整剧和分集基础 JSON，讨论部分报告来源未接入。
+
+已登记的旧合并 JSON 可由 Python 兼容读取，`type=metadata` 提取基础信息，`type=comments` 和 `type=danmaku` 提取原有完整区段。旧文件在再次采集时原子拆分，原始合并文档另存为 `*_metadata.combined.json`。路径或文件归属冲突会保留原文件并报告错误。旧消费者如需三份数据，按相应类型分别读取。
 
 #### 兼容批次的成品与采集
 
@@ -572,11 +572,11 @@ SQLite 同时维护任务记录和固定成品根目录的本地产物台账。�
 
 旧批次的成品目录可能为 `<下载目录>/<来源>/<分类>/<题材>/<节目编号>/`，无题材时省略该层。旧目录可继续复用及读取，已有成品保留原路径及相应的 JSON 文件名。集号不补零。西饭和河马的复合编号在路径中做兼容编码，超长编号保留前缀并追加哈希。
 
-整剧文件包含剧名、简介、封面 URL、题材、更新状态和分集目录。红果文件另外保存官网已提供的演员资料、热度、榜单、备案号、季分组、官网可播集数、公开时间、评分及评分人数、点赞数、收藏数和公开剧评。分集文件还包含实际视频时长、宽高、编码、帧率、码率、文件大小、音频规格以及可用的分集点赞、评论和弹幕。
+整剧文件包含剧名、简介、封面 URL、题材、更新状态和分集目录。红果文件另外保存官网已提供的演员资料、热度、榜单、备案号、季分组、官网可播集数、公开时间、评分及评分人数、点赞数、收藏数和公开剧评。分集基础文件含可用的媒体实测值和公开计数，评论和弹幕保存到独立文件。
 
 弹幕包含播放时间、文本、颜色、位置，以及来源提供的弹幕 ID、发布时间、点赞数和回复数。`received_count` 为本轮接口返回条数，`captured_count` 与兼容字段 `total` 为累计保存条数，`source_total` 未获知时为 `null`。`stop_reason` 记录最后一次采集如何结束，`timeline_end` 表示已扫到本地视频的时间轴末尾。剧评的 `limited` 表示公开预览，弹幕的 `partial` 或 `truncated` 表示采集未结束或触发本地护栏。每轮弹幕采集最多 40 页或 3,000 条，连续空页在来源明确还有下一页且游标前进时仍会继续。
 
-已校验的视频会先标记为完成，并在同一次 SQLite 写入中登记元数据待采。基础队列先写出整剧和分集 JSON，包括整剧详情页提供的剧评预览，以及分集点赞数和评论总数。随后由独立后台队列只补红果的单集评论条目和弹幕，写回单集 JSON。尚未采集的条目标记为 `pending`。
+已校验的视频会先标记为完成，并在同一次 SQLite 写入中登记元数据待采。基础队列先写出整剧和分集 JSON，包括整剧详情页提供的剧评预览，以及分集点赞数和评论总数。随后由独立后台队列只补红果的单集评论条目和弹幕，分别写出单集评论和弹幕 JSON。尚未采集的条目标记为 `pending`。
 
 SQLite 保留每次提交的交付记录和正在处理的任务。启动时仅恢复已登记的待采或待重试元数据。补采时视频已经移除、变更或位于当前输出目录之外的条目记为 `skipped`，`metadataSkipReason` 分别为 `video_missing`、`video_changed`、`outside_output`，原视频交付记录保留。用户可以在交付后自行移动或删除文件。新批次按本次输出目录和分集 ID 查重，已有可校验视频的分集只补缺少的 JSON，缺视频的分集由该次提交安排下载。
 

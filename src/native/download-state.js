@@ -3,6 +3,17 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
+const METADATA_PARTS = ['base', 'comments', 'danmaku'];
+const artifactKind = part => part === 'base' ? 'metadata' : part;
+
+function metadataParts(row) {
+  if (row.parts) return JSON.parse(row.parts);
+  if (!row.episode) return null;
+  const payload = JSON.parse(row.payload);
+  return Object.fromEntries(['base', ...(payload.parts || METADATA_PARTS).filter(part => part !== 'base')]
+    .map(part => [part, { status: ['completed', 'failed'].includes(row.status) ? row.status : 'pending' }]));
+}
+
 const PENDING_METADATA = `json_extract(payload, '$.status') = 'completed'
   AND json_extract(payload, '$.metadata.status') IN ('pending', 'retry')`;
 
@@ -83,6 +94,10 @@ function openDownloadState(file) {
         batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL, PRIMARY KEY (batch, series)
       );
     `);
+    if (!db.prepare('PRAGMA table_info(output_metadata)').all().some(column => column.name === 'parts'))
+      db.exec('ALTER TABLE output_metadata ADD COLUMN parts TEXT');
+    if (!db.prepare('PRAGMA table_info(artifacts)').all().some(column => column.name === 'representation'))
+      db.exec("ALTER TABLE artifacts ADD COLUMN representation TEXT NOT NULL DEFAULT 'legacy'");
     if (!db.prepare('PRAGMA table_info(download_batch_items)').all().some(column => column.name === 'confirmed')) {
       db.exec(`BEGIN IMMEDIATE;
         ALTER TABLE download_batch_items ADD COLUMN confirmed TEXT;
@@ -156,20 +171,20 @@ function openDownloadState(file) {
     };
   }
   const putArtifact = db.prepare(`INSERT INTO artifacts
-    (source, series_id, episode_id, kind, episode_index, relative_path, size, identity, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready')
+    (source, series_id, episode_id, kind, episode_index, relative_path, size, identity, status, representation)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)
     ON CONFLICT (source, series_id, episode_id, kind) DO UPDATE SET
       episode_index=excluded.episode_index, relative_path=excluded.relative_path, size=excluded.size,
-      identity=excluded.identity, status='ready' WHERE artifacts.status != 'deleting'`);
+      identity=excluded.identity, status='ready', representation=excluded.representation WHERE artifacts.status != 'deleting'`);
   function saveArtifact(row) {
     if (!putArtifact.run(row.source, row.seriesId, row.episodeId, row.kind, row.index, row.relativePath,
-      row.size, JSON.stringify(row.identity)).changes) throw new Error('该成品正在删除');
+      row.size, JSON.stringify(row.identity), row.representation || 'legacy').changes) throw new Error('该成品正在删除');
   }
   const readArtifact = db.prepare(`SELECT * FROM artifacts WHERE source=? AND series_id=? AND episode_id=? AND kind=?`);
   const writeOutputPlan = db.prepare('INSERT OR IGNORE INTO output_plans VALUES (?, ?, ?)');
   const writeMetadataWork = db.prepare(`INSERT OR IGNORE INTO output_metadata
     (batch,series,episode,payload) VALUES (?,?,?,?)`);
-  const finishMetadataWork = db.prepare(`UPDATE output_metadata SET status=?, retry_at=?, attempts=?, error=?
+  const finishMetadataWork = db.prepare(`UPDATE output_metadata SET status=?, retry_at=?, attempts=?, error=?, parts=?
     WHERE batch=? AND series=? AND episode=?`);
   const writeBatch = db.prepare('INSERT INTO download_batches VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload');
   const saveBatch = batch => writeBatch.run(batch.id, JSON.stringify(batch));
@@ -346,11 +361,22 @@ function openDownloadState(file) {
         .get(row.batch, row.series, row.episode, part);
       return found ? JSON.parse(found.payload) : null;
     },
-    saveMetadataWork(row, result, artifact) {
+    previousMetadataCheckpoint(row, part) {
+      const found = db.prepare(`SELECT checkpoint.payload FROM output_checkpoints AS checkpoint
+        JOIN output_metadata AS work USING (batch,series,episode)
+        WHERE checkpoint.batch!=? AND checkpoint.series=? AND checkpoint.episode=? AND checkpoint.part=?
+          AND work.status='failed' ORDER BY work.rowid DESC LIMIT 1`)
+        .get(row.batch, row.series, row.episode, part);
+      return found ? JSON.parse(found.payload) : null;
+    },
+    saveMetadataWork(row, result, artifacts = [], part) {
       transaction(() => {
         finishMetadataWork.run(result.status, result.retryAt || 0, result.attempts || 0, result.error || null,
-          row.batch, row.series, row.episode);
-        if (artifact) saveArtifact(artifact);
+          result.parts ? JSON.stringify(result.parts) : null, row.batch, row.series, row.episode);
+        for (const artifact of Array.isArray(artifacts) ? artifacts : [artifacts]) saveArtifact(artifact);
+        if (part && result.parts[part].status === 'completed')
+          db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=? AND part=?')
+            .run(row.batch, row.series, row.episode, part);
         if (result.status === 'completed')
           db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?').run(row.batch, row.series, row.episode);
       });
@@ -539,4 +565,4 @@ function readDownloadSnapshot(file) {
   } finally { db.close(); }
 }
 
-module.exports = { DOWNLOAD_STATE_FILE, openDownloadState, readDownloadSnapshot };
+module.exports = { DOWNLOAD_STATE_FILE, openDownloadState, readDownloadSnapshot, METADATA_PARTS, metadataParts, artifactKind };

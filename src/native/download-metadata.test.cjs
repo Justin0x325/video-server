@@ -3,13 +3,23 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { exportDownloadMetadata } = require('./download-metadata');
+const { exportDownloadMetadata, episodePartPath, readSidecar, writeSidecar } = require('./download-metadata');
 const { fetchEpisodeComments } = require('./danmaku');
 
 const videoDetail = (seriesId, ...episodes) => ({ series_id: seriesId, episodes });
 const episodeCounts = (vid, index, likes, comments) => ({
   vid, vid_index: index, like_count: likes, comment_count: comments,
 });
+
+async function readEpisode(file) {
+  const json = async name => JSON.parse(await fs.readFile(name, 'utf8'));
+  const result = await json(file);
+  for (const part of ['comments', 'danmaku']) {
+    try { result[part] = (await json(episodePartPath(file, part)))[part]; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return result;
+}
 
 test('base sidecars publish before episode discussions and only discussions are fetched during backfill', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-stages-'));
@@ -49,13 +59,16 @@ test('base sidecars publish before episode discussions and only discussions are 
   assert.equal(JSON.parse(series).public.reviews.items[0].content, '整剧剧评');
   const base = JSON.parse(await read('E1.metadata.json'));
   assert.equal(base.public.comment_count, 9);
-  assert.equal(base.comments.status, 'pending');
-  assert.equal(base.danmaku.status, 'pending');
+  assert.equal(base.comments, undefined);
+  assert.equal(base.danmaku, undefined);
+  await assert.rejects(read('E1.comments.json'), { code: 'ENOENT' });
+  await assert.rejects(read('E1.danmaku.json'), { code: 'ENOENT' });
   calls.length = 0;
   assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).complete, true);
   assert.deepEqual(calls.sort(), ['comments', 'danmaku']);
   assert.equal(await read('series.metadata.json'), series);
-  const enriched = JSON.parse(await read('E1.metadata.json'));
+  const enriched = await readEpisode(path.join(folder, 'E1.metadata.json'));
+  assert.deepEqual(JSON.parse(await read('E1.metadata.json')), base);
   assert.deepEqual(enriched.public, base.public);
   assert.deepEqual(enriched.media, base.media);
   assert.equal(enriched.comments.status, 'available');
@@ -97,7 +110,7 @@ test('ID filenames keep existing episode metadata and refill the missing sidecar
   await exportDownloadMetadata(options);
   assert.equal(episodeReads, 2);
   assert.equal(seriesReads, 2);
-  assert.deepEqual((await fs.readdir(folder)).sort(), [episodeFile, seriesFile].map(file => path.basename(file)).sort());
+  assert.deepEqual((await fs.readdir(folder)).sort(), [episodeFile, seriesFile, episodePartPath(episodeFile, 'comments'), episodePartPath(episodeFile, 'danmaku')].map(file => path.basename(file)).sort());
   assert.equal(JSON.parse(await fs.readFile(episodeFile, 'utf8')).episode_id, vid);
   await fs.writeFile(episodeFile, '{broken');
   assert.equal((await exportDownloadMetadata(options)).complete, true);
@@ -155,18 +168,18 @@ test('exports a shared series document and per-episode metadata, and retries onl
   assert.equal(series.public.rating, 8.8);
   assert.equal(series.public.favorite_count, 47);
   assert.equal(series.public.reviews.items[0].avatar, 'https://example.com/a');
-  const episode = await read('E1.metadata.json');
+  const episode = await readEpisode(path.join(folder, 'E1.metadata.json'));
   assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 12, comment_count: 82 });
   assert.equal(episode.comments.limited, true);
   assert.equal(episode.comments.items[0].content, '评论');
   assert.equal(episode.comments.items[0].likes, 3);
   assert.equal(episode.danmaku.status, 'error');
-  const second = await read('E2.metadata.json');
+  const second = await readEpisode(path.join(folder, 'E2.metadata.json'));
   assert.equal(second.danmaku.items[0].time, 4.5);
   assert.deepEqual(second.public, { status: 'available', source: 'video_detail', like_count: 0, comment_count: 0 });
   failDanmaku = false;
   await exportDownloadMetadata(input('7654321', 1));
-  assert.equal((await read('E1.metadata.json')).danmaku.items[0].text, '弹幕');
+  assert.equal((await readEpisode(path.join(folder, 'E1.metadata.json'))).danmaku.items[0].text, '弹幕');
   assert.equal(seriesRequests, 1);
   assert.equal(commentsRequests, 2);
 });
@@ -205,10 +218,12 @@ test('upgrades old metadata and preserves old danmaku while retrying a truncated
   };
   const read = name => fs.readFile(name, 'utf8').then(JSON.parse);
   await exportDownloadMetadata(inputs);
-  const first = await read(episodeFile);
+  const first = await readEpisode(episodeFile);
   assert.equal(first.schema_version, 2);
   assert.equal(first.danmaku.status, 'partial');
   assert.equal(first.danmaku.total, 2);
+  const legacy = await read(episodeFile.replace(/\.json$/, '.combined.json'));
+  assert.equal(legacy.danmaku.items[1].text, '只在旧数据中');
   assert.equal(first.danmaku.stop_reason, 'request_error');
   assert.equal(first.media.duration_seconds, 81);
   assert.equal(first.source_provider, 'web');
@@ -218,7 +233,7 @@ test('upgrades old metadata and preserves old danmaku while retrying a truncated
 
   await exportDownloadMetadata(inputs);
   await exportDownloadMetadata(inputs);
-  const second = await read(episodeFile);
+  const second = await readEpisode(episodeFile);
   assert.equal(second.danmaku.status, 'available');
   assert.equal(second.danmaku.captured_count, 3);
   assert.equal(second.danmaku.received_count, 2);
@@ -270,12 +285,13 @@ test('retries episode counts from video detail independently of web comments and
       async danmaku() { danmakuRequests++; return { success: true, items: [{ time: 1, text: '弹幕' }] }; },
     },
   };
-  const read = () => fs.readFile(path.join(folder, 'E1.metadata.json'), 'utf8').then(JSON.parse);
+  const read = () => readEpisode(path.join(folder, 'E1.metadata.json'));
   await exportDownloadMetadata(options);
   let episode = await read();
   assert.deepEqual(episode.public, { status: 'error', source: 'video_detail', code: 'VIDEO_DETAIL_REQUEST_FAILED',
     reason: '红果分集详情请求失败', http_status: 503 });
-  assert.equal(episode.comments.code, 'EPISODE_COMMENTS_UNAVAILABLE');
+  assert.equal(episode.comments, undefined);
+  assert.equal(danmakuRequests, 0);
   phase = 'mismatch';
   await exportDownloadMetadata(options);
   episode = await read();
@@ -326,7 +342,7 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   await exportDownloadMetadata(input);
   await exportDownloadMetadata(input);
   assert.deepEqual(cursors, ['', 'cursor-1', 'cursor-2', 'cursor-3', 'cursor-4']);
-  const episode = JSON.parse(await fs.readFile(file, 'utf8'));
+  const episode = await readEpisode(file);
   assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 21, comment_count: 400 });
   assert.deepEqual(episode.comments, {
     status: 'available', source: 'official', total: 400, limited: true, pages: 5, received_count: 10,
@@ -358,7 +374,7 @@ test('preserves prior official comments when another attempt only fetches part o
   assert.equal((await exportDownloadMetadata(input)).complete, false);
   rows = [row('1', 'updated'), row('4', 'new')];
   assert.equal((await exportDownloadMetadata(input)).complete, false);
-  const { comments } = JSON.parse(await fs.readFile(file, 'utf8'));
+  const { comments } = await readEpisode(file);
   assert.equal(comments.status, 'partial');
   assert.equal(comments.captured_count, 4);
   assert.deepEqual(comments.items.map(({ id, content }) => [id, content]), [
@@ -394,8 +410,24 @@ test('explicit refresh rereads successful fields once per directory and keeps da
   assert.equal(a.episode.public, 'error');
   assert.equal(seriesCalls, 2);
   const series = JSON.parse(await fs.readFile(path.join(folder, 'series.metadata.json'), 'utf8'));
-  const episode = JSON.parse(await fs.readFile(path.join(folder, 'E1.metadata.json'), 'utf8'));
+  const episode = await readEpisode(path.join(folder, 'E1.metadata.json'));
   assert.equal(series.public.rating, 2);
   assert.equal(episode.public.like_count, 9);
   assert.equal(episode.danmaku.total, 2);
+});
+
+test('concurrent sidecar writers cannot overwrite a newer complete document', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-race-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const p = path.join(folder, 'metadata.json');
+  await fs.writeFile(p, '{"revision":0}');
+  const snapshot = await readSidecar(p);
+  const [newer, stale] = await Promise.allSettled([
+    writeSidecar(p, snapshot, { revision: 1, contents: ['complete'] }, () => {}),
+    writeSidecar(p, snapshot, { revision: 2 }, () => {}),
+  ]);
+  assert.equal(newer.status, 'fulfilled');
+  assert.match(stale.reason.message, /文件已变化/);
+  assert.deepEqual(JSON.parse(await fs.readFile(p)), { revision: 1, contents: ['complete'] });
+  assert.deepEqual(await fs.readdir(folder), ['metadata.json']);
 });

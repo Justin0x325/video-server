@@ -29,79 +29,40 @@ function harness(t, state, adapter, options = requestSettings({})) {
   return { client, scheduler, records };
 }
 
-test('shared quota sends basic metadata with general requests and keeps comments in their own queue', async t => {
+test('four independent queues pace attempts and redirects, while search and catalog bypass them', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
   const state = openDownloadState(':memory:');
-  t.after(() => state.close());
   const sent = [];
   const { client, records, scheduler } = harness(t, state, async config => {
-    sent.push([config.url, Date.now()]);
-    if (config.url === web) return httpResult(config, 302, { location: '/api/search/redirected' });
-    return httpResult(config);
-  });
-  t.after(() => scheduler.close());
-  const request = (url, fields) => managedRequestOperation(fields, async () => {
-    const budget = boundedSignal(undefined, 500);
-    try { return await client.get(url, { signal: budget.signal }); }
-    finally { budget.dispose(); }
-  });
-
-  await request(app, { batchId: 'first' });
-  const pending = [
-    request(app, { taskId: 'episode-1', batchId: 'first' }),
-    request(app, { taskId: 'episode-2', batchId: 'second' }),
-    request(detail, { taskId: 'basic-1', operation: 'metadata' }),
-    request(web, { batchId: 'second' }),
-    request(comments, { taskId: 'metadata-1', operation: 'metadata' }),
-  ];
+    sent.push([new URL(config.url).pathname, Date.now()]);
+    return config.url.endsWith('/redirect') ? httpResult(config, 302, { location: '/segment' }) : httpResult(config);
+  }, { qps: { direct: 1, hls: 4, metadata: 2, discussion: 0.5 } });
+  t.after(() => { scheduler.close(); state.close(); });
+  const go = (operation, name, extra) => managedRequestOperation({ operation }, () =>
+    client.get('https://media.example/' + name, extra));
+  const direct = go('playback', 'look-up');
+  const hls = go('media', 'redirect', { hgQueue: 'hls' });
+  const meta = go('episodes', 'detail');
+  const chat = go('metadata', 'discussion', { hgQueue: 'discussion' });
+  await Promise.all([direct, meta, chat]);
+  const waiting = [go('playback', 'retry'), go('metadata', 'base'), go('metadata', 'next-page', { hgQueue: 'discussion' })];
+  await Promise.all([go('search', 'search'), go('catalog', 'category')]);
+  assert.deepEqual(sent, ['look-up', 'redirect', 'detail', 'discussion', 'search', 'category'].map(name => ['/' + name, 10000]));
   await turn();
-  for (let slot = 0; slot < 6; slot++) {
-    t.mock.timers.tick(500);
-    await turn();
-  }
-  await Promise.all(pending);
-  assert.deepEqual(sent.map(([url]) => url), [app, app, app, detail, comments, web, 'https://hongguoduanju.com/api/search/redirected']);
-  assert.deepEqual(sent.map(([, at]) => at), [10000, 10500, 11000, 11500, 12000, 12500, 13000]);
-  assert.equal(records.length, 7);
-  assert.equal(records[1].batchId, 'first');
-  assert.equal(records[2].batchId, 'second');
-  assert.equal(records[3].taskId, 'basic-1');
-  assert.equal(records[4].taskId, 'metadata-1');
-  assert.equal(records[5].outcome, 'redirect');
-  assert.equal(records[1].durationMs, 0, 'queue time does not count as network duration');
+  for (const ms of [250, 250, 500, 1000]) { t.mock.timers.tick(ms); await turn(); }
+  await Promise.all([hls, ...waiting]);
+  assert.deepEqual(sent.slice(6), [['/segment', 10250], ['/base', 10500], ['/retry', 11000], ['/next-page', 12000]]);
+  assert.deepEqual(records.map(row => row.queue), ['direct', 'hls', 'metadata', 'discussion', 'hls', 'metadata', 'direct', 'discussion']);
+  assert.equal(records[1].outcome, 'redirect');
+  assert.equal(records.at(-1).durationMs, 0);
+  assert.deepEqual(Object.keys(scheduler.snapshot().queues), ['direct', 'hls', 'metadata', 'discussion']);
 });
 
-test('an optional rate range draws a new quota each minute and paces requests within it', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
-  const setting = rate => requestSettings({ HG_UPSTREAM_REQUESTS_PER_MINUTE: rate });
-  assert.deepEqual(setting('20-40'), { minimumPerMinute: 20, perMinute: 40, weights: [3, 1] });
-  for (const invalid of ['40-20', '0-40', '20-10000']) assert.throws(() => setting(invalid), /HG_UPSTREAM_REQUESTS_PER_MINUTE/);
-  const state = openDownloadState(':memory:');
-  const draws = [0, 0.9999];
-  const sent = [];
-  const { client, records, scheduler } = harness(t, state, async config => {
-    sent.push(Date.now());
-    return httpResult(config);
-  }, { ...setting('20-40'), random: () => draws.shift() });
-  t.after(() => { scheduler.close(); state.close(); });
-  await client.get(app);
-  assert.equal(scheduler.snapshot().requestsPerMinute, 20);
-  assert.deepEqual(scheduler.snapshot().requestsPerMinuteRange, [20, 40]);
-  const waiting = Array.from({ length: 21 }, () => client.get(app));
-  await turn();
-  for (let slot = 0; slot < 20; slot++) {
-    t.mock.timers.tick(3000);
-    await turn();
-  }
-  assert.deepEqual(sent, Array.from({ length: 21 }, (_, index) => 10000 + index * 3000));
-  assert.equal(scheduler.snapshot().requestsPerMinute, 40);
-  t.mock.timers.tick(1499);
-  await turn();
-  assert.equal(sent.length, 21);
-  t.mock.timers.tick(1);
-  await Promise.all(waiting);
-  assert.equal(sent.at(-1), 71500);
-  assert.deepEqual(records.filter(row => row.event === 'request_rate_selected').map(row => row.requestsPerMinute), [20, 40]);
+test('queue QPS is independently configurable', () => {
+  assert.deepEqual(requestSettings({ HG_MEDIA_HLS_QPS: '12', HG_METADATA_QPS: '0.25' }).qps,
+    { direct: 1, hls: 12, metadata: 0.25, discussion: 0.5 });
+  for (const invalid of ['', '0', '-0.1', '1001', 'NaN'])
+    assert.throws(() => requestSettings({ HG_DISCUSSION_QPS: invalid }), /HG_DISCUSSION_QPS/);
 });
 
 test('episode comments and danmaku sign with the clock at dispatch after waiting for a slot', async t => {
@@ -115,9 +76,9 @@ test('episode comments and danmaku sign with the clock at dispatch after waiting
         Number(config.headers.get('X-Khronos'))]);
     }
     return httpResult(config, 200, {}, { code: 0, data: { data_list: [], common_list_info: { has_more: false } } });
-  }, requestSettings({ HG_UPSTREAM_REQUESTS_PER_MINUTE: '1' }));
+  }, requestSettings({ HG_DISCUSSION_QPS: String(1 / 60) }));
   t.after(() => { scheduler.close(); state.close(); });
-  await client.get(app);
+  await client.get(app, { hgQueue: 'discussion' });
   const vid = '12345678', seriesId = '12345679';
   const pending = [
     managedRequestOperation({ operation: 'metadata' }, () => fetchEpisodeComments({ vid, seriesId, transport: client.post })),
@@ -125,7 +86,7 @@ test('episode comments and danmaku sign with the clock at dispatch after waiting
       duration: 1000, transport: client.post })),
   ];
   await turn();
-  assert.equal(scheduler.snapshot().waiting, 2);
+  assert.equal(scheduler.snapshot().queues.discussion.waiting, 2);
   assert.deepEqual(sent, []);
   for (let slot = 0; slot < 2; slot++) {
     t.mock.timers.tick(60_000);
@@ -138,7 +99,7 @@ test('episode comments and danmaku sign with the clock at dispatch after waiting
   ]);
 });
 
-test('429 survives SQLite reopen, covers different playback routes and admits only one probe', async t => {
+test('429 survives SQLite reopen, isolates CDN hosts and admits only one probe', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
   const directory = mkdtempSync(join(tmpdir(), 'hg-rate-test-'));
   const file = join(directory, 'state.sqlite');
@@ -154,36 +115,31 @@ test('429 survives SQLite reopen, covers different playback routes and admits on
     rmSync(directory, { recursive: true, force: true });
   });
 
-  const request = (url, label) => managedRequestOperation({ operation: 'playback' }, async () => {
-    try { return await result.client.get(url, { hgRoute: label }); }
-    catch (_) { return { url: null }; } // Exercise adapters that convert upstream errors into a failed result.
-  });
-  await assert.rejects(request(app, 'openhongguo'), { code: RATE_LIMITED, group: 'playback', retryAt: 70000 });
+  const request = (url, queue = 'direct') => result.client.get(url, { hgQueue: queue });
+  const firstHost = 'https://media.example/first';
+  const otherHost = 'https://other.example/first';
+  await assert.rejects(request(firstHost), { code: RATE_LIMITED, group: 'cdn:media.example', retryAt: 70000 });
   assert.equal(result.records[0].status, 429);
   assert.equal(result.records[1].event, 'cooldown_started');
   result.scheduler.close();
   state.close();
-  state = null;
-
   state = openDownloadState(file);
+
   let finishProbe;
   const probe = new Promise(resolve => { finishProbe = resolve; });
   result = harness(t, state, async config => {
     sent++;
-    if (config.url === oldApp) await probe;
+    if (config.url === firstHost) await probe;
     return httpResult(config);
   });
-  await assert.rejects(request(oldApp, 'app'), { code: RATE_LIMITED, retryAt: 70000 });
-  assert.equal(sent, 1);
-  await result.client.get(comments);
-  assert.equal(sent, 2, 'a different class can still send');
+  await assert.rejects(request('https://media.example/another', 'hls'), { code: RATE_LIMITED, retryAt: 70000 });
+  await request(otherHost);
+  assert.equal(sent, 2, 'another host can send on the same queue');
   t.mock.timers.tick(60000);
-  const recovering = request(oldApp, 'app');
-  const concurrent = request(app, 'openhongguo');
+  const recovering = request(firstHost);
+  const concurrent = request('https://media.example/next', 'hls');
   await turn();
-  t.mock.timers.tick(500);
-  await turn();
-  assert.equal(sent, 3, 'second playback call must wait for the probe');
+  assert.equal(sent, 3, 'other queue must also wait for the same host probe');
   finishProbe();
   await Promise.all([recovering, concurrent]);
   assert.equal(sent, 4);
@@ -203,14 +159,14 @@ test('a cancelled waiter never reaches the adapter or takes a quota slot', async
   });
   t.after(() => scheduler.close());
 
-  await client.get(app);
+  await client.get(app, { hgQueue: 'direct' });
   const controller = new AbortController();
-  const cancelled = assert.rejects(client.get(oldApp, { signal: controller.signal }), { code: 'ERR_CANCELED' });
-  const wanted = client.get(web);
+  const cancelled = assert.rejects(client.get(oldApp, { signal: controller.signal, hgQueue: 'direct' }), { code: 'ERR_CANCELED' });
+  const wanted = client.get(web, { hgQueue: 'direct' });
   await turn();
   controller.abort();
   await cancelled;
-  t.mock.timers.tick(500);
+  t.mock.timers.tick(1000);
   await wanted;
   assert.deepEqual(sent, [app, web]);
   assert.equal(records.length, 2);
@@ -224,7 +180,7 @@ test('App playback refreshes signed headers after a minute in the queue', async 
   }));
   const { fetchAppPlayUrl } = require('./app-source');
   const state = openDownloadState(':memory:');
-  const scheduler = createRequestScheduler({ state, perMinute: 1, weights: [3, 1], log() {} });
+  const scheduler = createRequestScheduler({ state, qps: requestSettings({ HG_MEDIA_DIRECT_QPS: String(1 / 60) }).qps, log() {} });
   const adapter = axios.defaults.adapter;
   const interceptor = installRequestScheduler(axios, scheduler);
   t.after(() => { axios.interceptors.request.eject(interceptor); axios.defaults.adapter = adapter; scheduler.close(); state.close(); });
@@ -238,19 +194,18 @@ test('App playback refreshes signed headers after a minute in the queue', async 
     } } };
     return httpResult(config, 200, {}, JSON.stringify({ code: 0, data: { 12345678: { video_model: model } } }));
   };
-  await axios.get(web);
+  await axios.get(web, { hgQueue: 'direct' });
   const playback = managedRequestOperation({ operation: 'playback' }, () => fetchAppPlayUrl('12345678', { quality: '1080p' }));
   await turn();
-  assert.equal(scheduler.snapshot().waiting, 1);
+  assert.equal(scheduler.snapshot().queues.direct.waiting, 1);
   t.mock.timers.tick(60000);
   assert.equal((await playback).source, 'app');
   assert.deepEqual(observed, [[now / 1000 + 60, now / 1000 + 60]]);
 });
 
-test('shared catalog waiters receive the same cooldown after the initiating caller disconnects', async t => {
-  const { browseList } = require('./catalog');
+test('shared metadata waiters receive the same cooldown after the initiating caller disconnects', async t => {
   const state = openDownloadState(':memory:');
-  const scheduler = createRequestScheduler({ state, perMinute: 30, weights: [3, 1], log() {} });
+  const scheduler = createRequestScheduler({ state, log() {} });
   const adapter = axios.defaults.adapter;
   const interceptor = installRequestScheduler(axios, scheduler);
   t.after(() => { axios.interceptors.request.eject(interceptor); axios.defaults.adapter = adapter; scheduler.close(); state.close(); });
@@ -261,7 +216,9 @@ test('shared catalog waiters receive the same cooldown after the initiating call
     finish = () => resolve(httpResult(config, 429, { 'retry-after': '60' }));
   });
   const controller = new AbortController();
-  const browse = signal => managedRequestOperation({ operation: 'catalog', signal }, () => browseList({ category: 'real-drama' }));
+  const pending = new Map();
+  const browse = signal => managedRequestOperation({ operation: 'metadata', signal },
+    () => joinSharedRequest(pending, 'same-series', () => axios.get(detail)));
   const cancelled = assert.rejects(browse(controller.signal), { code: 'ERR_CANCELED' });
   const waiting = [browse(), browse()];
   const cooldowns = Promise.allSettled(waiting);
@@ -287,10 +244,10 @@ test('shared queue time pauses both callers but time spent on the wire counts', 
     return new Promise(resolve => { finish = () => resolve(httpResult(config)); });
   });
   t.after(() => { scheduler.close(); state.close(); });
-  await client.get(app);
+  await client.get(app, { hgQueue: 'direct' });
 
   const pending = new Map();
-  const lookup = () => managedRequestOperation({ operation: 'search' }, async () => {
+  const lookup = () => managedRequestOperation({ operation: 'playback' }, async () => {
     const before = requestTime();
     await joinSharedRequest(pending, 'same-title', () => client.get(web));
     return requestTime() - before;
@@ -302,10 +259,56 @@ test('shared queue time pauses both callers but time spent on the wire counts', 
   const second = lookup();
   await turn();
   assert.equal(requests, 0);
-  t.mock.timers.tick(400);
+  t.mock.timers.tick(900);
   await turn();
   assert.equal(requests, 1);
   t.mock.timers.tick(300);
   finish();
   assert.deepEqual(await Promise.all([first, second]), [300, 300]);
+});
+
+test('HLS obtains admission for the playlist and each segment and finishes each body in order', async t => {
+  const { remuxHls } = require('./hls-media');
+  const { resolveFfmpeg } = require('./media-inspection');
+  const { spawnSync } = require('node:child_process');
+  const fs = require('node:fs/promises');
+  const { Readable } = require('node:stream');
+  const ffmpeg = resolveFfmpeg('ffmpeg');
+  const root = await fs.mkdtemp(join(tmpdir(), 'hg-hls-scheduler-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  if (!ffmpeg) return t.skip('FFmpeg is unavailable');
+  const manifest = join(root, 'input.m3u8');
+  const generated = spawnSync(ffmpeg, ['-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=10',
+    '-t', '3', '-threads', '1', '-c:v', 'libx264', '-g', '10', '-f', 'hls', '-hls_time', '1', manifest]);
+  assert.equal(generated.status, 0, generated.stderr?.toString());
+  const expected = ['input.m3u8', ...(await fs.readFile(manifest, 'utf8')).split('\n').filter(line => line.endsWith('.ts'))];
+  assert.equal(expected.length, 4);
+  const state = openDownloadState(':memory:');
+  const scheduler = createRequestScheduler({ state, qps: requestSettings({ HG_MEDIA_HLS_QPS: '100' }).qps, log() {} });
+  const ownAdapter = axios.defaults.adapter;
+  const interceptor = installRequestScheduler(axios, scheduler);
+  t.after(() => { axios.interceptors.request.eject(interceptor); axios.defaults.adapter = ownAdapter; scheduler.close(); state.close(); });
+  const trace = [];
+  axios.defaults.adapter = async config => {
+    const name = new URL(config.url).pathname.slice(1);
+    const data = await fs.readFile(join(root, name));
+    trace.push('start:' + name);
+    const stream = Readable.from((async function* () {
+      await turn();
+      yield data;
+      trace.push('end:' + name);
+    })());
+    return httpResult(config, 200, { 'content-length': String(data.length) }, stream);
+  };
+  const logs = [];
+  const originalSend = scheduler.send;
+  scheduler.send = (...args) => {
+    logs.push(args[0].queue);
+    return originalSend(...args);
+  };
+  const output = join(root, 'result.mp4');
+  await remuxHls({ url: 'https://media.example/input.m3u8', ffmpeg, output });
+  assert.deepEqual(trace, expected.flatMap(name => ['start:' + name, 'end:' + name]));
+  assert.deepEqual(logs, expected.map(() => 'hls'));
+  assert.ok((await fs.stat(output)).size > 0);
 });
