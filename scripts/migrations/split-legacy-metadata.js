@@ -9,6 +9,9 @@ const { selectionSource } = require('../../src/native/selection-model.mjs');
 const { idEpisodeFilename, isIdNamedEpisode } = require('../../src/native/download-names');
 const { artifactFingerprint, sameArtifactFingerprint, artifactRecord, relativeArtifactPath } = require('../../src/native/artifact-files');
 const { episodePartPath, validateEpisodeSidecar, discussionComplete } = require('../../src/native/download-metadata');
+const { fileIdentityStillSameObject, legacyFileMatches, validateDirectoryIdentity } = require('../../src/native/file-identity');
+const { pathConflicts } = require('../../src/native/download-task-view');
+const { nasDirectoryIdentityCurrent } = require('../../src/native/nas-export');
 
 const BACKUP = '.metadata-migration-backup';
 const PARTS = ['comments', 'danmaku'];
@@ -105,11 +108,33 @@ const blocked = row => row && ['deleted', 'deleting'].includes(row.status);
 const storedFingerprint = row => row && { size: row.size, identity: JSON.parse(row.identity) };
 const matchesRow = (row, file, snap) => row?.relative_path === file && sameArtifactFingerprint(storedFingerprint(row), snap.stat);
 
-function taskHints(db, root) {
-  const hints = new Map();
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_tasks'").get()) return hints;
-  for (const { payload } of db.prepare('SELECT payload FROM download_tasks').iterate()) {
+function movedOriginalMatches(root, archiveFile, archive, row) {
+  const directory = path.dirname(archiveFile);
+  for (const name of fs.readdirSync(directory)) {
+    if (!name.startsWith('.original-')) continue;
+    const file = path.join(directory, name);
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile() || !sameArtifactFingerprint(storedFingerprint(row), artifactFingerprint(stat))) continue;
+    if (snapshot(root, file)?.bytes.equals(archive.bytes)) return true;
+  }
+  return false;
+}
+
+function readTasks(db, root, configuredRoot) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_tasks'").get()) return [];
+  return db.prepare('SELECT payload FROM download_tasks').all().map(({ payload }) => {
     const task = JSON.parse(payload);
+    if (!path.isAbsolute(task.savePath || '')) return task;
+    const rel = path.relative(configuredRoot, task.savePath);
+    const inside = rel && !path.isAbsolute(rel) && !rel.split(path.sep).includes('..');
+    if (inside) task.savePath = path.join(root, rel);
+    return task;
+  });
+}
+
+function taskHints(tasks) {
+  const hints = new Map();
+  for (const task of tasks) {
     const info = task.hongguoInfo;
     if (!info?.series_id || !info.vid || !path.isAbsolute(task.savePath || '') || !/\.mp4$/i.test(task.savePath)) continue;
     const modern = isIdNamedEpisode(task.savePath, String(info.series_id), info.vid, info.vid_index);
@@ -117,6 +142,57 @@ function taskHints(db, root) {
     hints.set(file, info);
   }
   return hints;
+}
+
+function verifiedMedia(root, task, ids) {
+  const file = task.savePath;
+  const artifact = artifactRecord(root, file, { ...ids, kind: 'media' });
+  if (artifact.size <= 100 * 1024) throw new Error('视频文件不完整');
+  const nas = task.nasDestination;
+  if (nas) {
+    for (const directory of [nas.root, nas.directory])
+      validateDirectoryIdentity({ directory, device: nas.device }, path.join(directory, 'directory-check'));
+    relativeArtifactPath(nas.directory, file);
+    if (!nasDirectoryIdentityCurrent(nas)) throw new Error('NAS 下载目录已变化');
+  } else if (task.directoryIdentity) {
+    validateDirectoryIdentity(task.directoryIdentity, file);
+  }
+  if (!(task.fileIdentity ? fileIdentityStillSameObject(task.fileIdentity, file) : legacyFileMatches(task, file)))
+    throw new Error('视频文件身份无法确认');
+  if (!sameArtifactFingerprint(artifact, artifactRecord(root, file, { ...ids, kind: 'media' })))
+    throw new Error('视频文件在核对期间发生变化');
+  return artifact;
+}
+
+function importExistingMedia(tasks, root, lookup, put, dryRun, stats) {
+  const completed = tasks.filter(task => task.status === 'completed');
+  const conflicts = pathConflicts(completed);
+  const planned = new Set();
+  for (const task of completed) {
+    const info = task.hongguoInfo;
+    const seriesId = String(info?.series_id || '');
+    const episodeId = String(info?.vid || '');
+    const index = Number(info?.vid_index);
+    const source = selectionSource(seriesId);
+    if (!source || !episodeId || !Number.isSafeInteger(index) || index < 1 ||
+        !path.isAbsolute(task.savePath || '') || !/\.mp4$/i.test(task.savePath)) continue;
+    const key = [source, seriesId, episodeId, 'media'];
+    const target = JSON.stringify(key);
+    if (planned.has(target) || lookup.get(...key)) continue;
+    let artifact;
+    try {
+      if (task.pathConflict || conflicts.get(task.savePath)?.has(task)) throw new Error('视频保存路径冲突');
+      artifact = verifiedMedia(root, task, { seriesId, episodeId, index });
+    } catch (_) {
+      stats.skipped++;
+      continue;
+    }
+    if (!dryRun) put.run(...key, index, artifact.relativePath, artifact.size,
+      JSON.stringify(artifact.identity), 'ready', null);
+    planned.add(target);
+    stats.media++;
+    stats.artifacts++;
+  }
 }
 
 function idsFor(data, row, file, hint) {
@@ -179,7 +255,7 @@ function targets(original, ids, file, recordedAt) {
   return result;
 }
 
-function migrate(db, root, dryRun, stats) {
+function migrate(db, root, configuredRoot, dryRun, stats) {
   const columns = db.prepare('PRAGMA table_info(artifacts)').all();
   if (!columns.length) throw new Error('数据库中没有 artifacts 成果台账');
   const hasTime = columns.some(column => column.name === 'collected_at');
@@ -198,13 +274,16 @@ function migrate(db, root, dryRun, stats) {
   const candidates = new Set(listed.keys());
   for (const file of filenames(root)) candidates.add(relative(file).replace(INLINE_BACKUP, '$1.json'));
   if (archiveStat) for (const file of filenames(archiveDir)) candidates.add(path.relative(archiveDir, file));
-  const hints = taskHints(db, root);
+  const tasks = readTasks(db, root, configuredRoot);
+  const hints = taskHints(tasks);
   const put = !dryRun && db.prepare(`INSERT INTO artifacts
     (source,series_id,episode_id,kind,episode_index,relative_path,size,identity,status,collected_at)
     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,series_id,episode_id,kind) DO UPDATE SET
     episode_index=excluded.episode_index,relative_path=excluded.relative_path,size=excluded.size,
     identity=excluded.identity,status=excluded.status,collected_at=excluded.collected_at`);
   const retire = !dryRun && db.prepare(`UPDATE artifacts SET status='deleted' WHERE source=? AND series_id=? AND episode_id=? AND kind='metadata'`);
+
+  importExistingMedia(tasks, root, lookup, put, dryRun, stats);
 
   for (const rel of candidates) {
     let transaction = false;
@@ -281,8 +360,13 @@ function migrate(db, root, dryRun, stats) {
             row.status === status && (row.collected_at ?? null) === (collectedAt ?? null)) continue;
         changes.push({ ...item, existing, data, collectedAt, status, write: !existing || rewrite });
       }
-      const removeBase = activeCombined && !wanted.some(item => item.kind === 'metadata');
-      if (!changes.length && !removeBase) { stats.skipped++; continue; }
+      const discussionOnly = !wanted.some(item => item.kind === 'metadata');
+      const moveOriginal = activeCombined && discussionOnly;
+      const recoverRetirement = baseRow && discussionOnly && !active && original === archive;
+      if (recoverRetirement && !movedOriginalMatches(root, archiveFile, archive, baseRow))
+        throw new Error('无法根据归档确认旧基础成果的文件身份');
+      const retireBase = baseRow && (moveOriginal || recoverRetirement);
+      if (!changes.length && !moveOriginal && !retireBase) { stats.skipped++; continue; }
       if (!dryRun) {
         db.exec('BEGIN IMMEDIATE');
         transaction = true;
@@ -301,20 +385,20 @@ function migrate(db, root, dryRun, stats) {
           if (!matchesRow(saved, info.relativePath, result) || saved.status !== change.status ||
               saved.collected_at !== (change.collectedAt ?? null)) throw new Error('成果台账验证失败');
         }
-        if (removeBase) {
+        if (moveOriginal) {
           if (!sameSnapshot(snapshot(root, file)?.stat, active.stat)) throw new Error('原始文件发生变化');
           const retained = path.join(path.dirname(archiveFile), '.original-' + randomUUID());
           fs.renameSync(file, retained);
           syncDirectory(file);
           syncDirectory(retained);
-          retire.run(...key);
         }
+        if (retireBase) retire.run(...key);
         db.exec('COMMIT');
         transaction = false;
       }
       for (const change of changes)
         stats[change.kind === 'metadata' ? (ids.episodeId ? 'episodeMetadata' : 'seriesMetadata') : change.kind]++;
-      stats.artifacts += changes.length + Number(removeBase && !!baseRow);
+      stats.artifacts += changes.length + Number(!!retireBase);
     } catch (error) {
       if (transaction) db.exec('ROLLBACK');
       stats.failed++;
@@ -341,13 +425,13 @@ function main() {
   const { app } = createNodeDownloadPlatform();
   app.setPath('userData', stateDir);
   if (!dryRun && !app.requestSingleInstanceLock()) throw new Error('请先停止使用此资料目录的 Worker 或其他脚本');
-  const stats = { dryRun, combined: 0, seriesMetadata: 0, episodeMetadata: 0, comments: 0, danmaku: 0,
+  const stats = { dryRun, combined: 0, media: 0, seriesMetadata: 0, episodeMetadata: 0, comments: 0, danmaku: 0,
     artifacts: 0, skipped: 0, failed: 0 };
   let db;
   try {
     db = new DatabaseSync(stateFile, { readOnly: dryRun });
     db.exec('PRAGMA busy_timeout=3000');
-    migrate(db, root, dryRun, stats);
+    migrate(db, root, path.resolve(outputDir), dryRun, stats);
   } finally {
     db?.close();
     app.releaseSingleInstanceLock();

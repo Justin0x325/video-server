@@ -548,16 +548,6 @@ function openDownloadState(file) {
   const listCooldowns = db.prepare('SELECT scope, until, attempts FROM upstream_cooldowns');
   const clearCooldown = db.prepare('DELETE FROM upstream_cooldowns WHERE scope=?');
   return {
-    needsArtifactImport() { return !db.prepare('SELECT 1 FROM initialized WHERE id=3').get(); },
-    importArtifacts(artifacts, complete) {
-      transaction(() => {
-        if (!this.needsArtifactImport()) return;
-        for (const row of artifacts) {
-          if (!readArtifact.get(row.source, row.seriesId, row.episodeId, row.kind)) saveArtifact(row);
-        }
-        if (complete) db.prepare('INSERT INTO initialized VALUES (3)').run();
-      });
-    },
     getArtifact(source, seriesId, episodeId, kind) { return readArtifact.get(source, seriesId, episodeId, kind); },
     markArtifactDeleting(source, seriesId, episodeId, kind) {
       return db.prepare(`UPDATE artifacts SET status='deleting' WHERE source=? AND series_id=? AND episode_id=? AND kind=?

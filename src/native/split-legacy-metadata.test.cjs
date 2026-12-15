@@ -8,6 +8,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 const { artifactRecord, sameArtifactFingerprint } = require('./artifact-files');
 const { openDownloadState } = require('./download-state');
+const { readFileIdentity } = require('./file-identity');
 
 const series = '7609630308928867352';
 const episode = '7609630308928867353';
@@ -67,7 +68,7 @@ test('preview is read-only, migration preserves data and timestamps, and rerun k
   const oldDb = fs.readFileSync(m.database);
   const dry = m.run('--dry-run');
   assert.equal(dry.code, 0, dry.stderr);
-  assert.deepEqual(dry.stats, { dryRun: true, combined: 1, seriesMetadata: 1, episodeMetadata: 1, comments: 1,
+  assert.deepEqual(dry.stats, { dryRun: true, combined: 1, media: 0, seriesMetadata: 1, episodeMetadata: 1, comments: 1,
     danmaku: 1, artifacts: 4, skipped: 0, failed: 0 });
   assert.deepEqual(fs.readFileSync(m.database), oldDb);
   assert.deepEqual(fs.readFileSync(m.file), m.raw);
@@ -177,4 +178,87 @@ test('an earlier .combined.json backup cannot turn a split wrapper timestamp int
   const row = m.query("SELECT * FROM artifacts WHERE kind='comments'")[0];
   assert.equal(row.collected_at, null);
   assert.equal(JSON.parse(fs.readFileSync(commentsPath)).fetched_at, timestamp);
+});
+
+for (const kind of ['comments', 'danmaku']) {
+  test(`retry retires stale metadata after a deferred COMMIT failure with only ${kind}`, t => {
+    const { public: _public, comments, danmaku, ...ids } = original;
+    const m = setup(t, { ...ids, [kind]: { comments, danmaku }[kind] });
+    const db = new DatabaseSync(m.database);
+    db.exec(`CREATE TABLE migration_test_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE migration_test_child (id INTEGER REFERENCES migration_test_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fail_commit AFTER UPDATE OF status ON artifacts
+      WHEN NEW.kind='metadata' AND NEW.status='deleted' BEGIN
+        INSERT INTO migration_test_child VALUES (1);
+      END;`);
+    const initial = m.query("SELECT identity FROM artifacts WHERE kind='metadata'")[0].identity;
+    const first = m.run();
+    assert.equal(first.code, 1);
+    assert.match(first.stderr, /FOREIGN KEY constraint failed/);
+    assert.equal(fs.existsSync(m.file), false);
+    assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+    const copies = fs.readdirSync(path.dirname(m.archive)).filter(name => name.startsWith('.original-'));
+    assert.equal(copies.length, 1);
+    assert.deepEqual(fs.readFileSync(path.join(path.dirname(m.archive), copies[0])), m.raw);
+    assert.equal(m.query("SELECT status FROM artifacts WHERE kind='metadata'")[0].status, 'ready');
+    const split = m.file.replace('_metadata.json', `_${kind}.json`);
+    const identity = fs.statSync(split, { bigint: true }).ino;
+
+    db.exec('DROP TRIGGER fail_commit');
+    db.close();
+    assert.equal(m.run('--dry-run').stats.artifacts, 2);
+    assert.equal(m.query("SELECT status FROM artifacts WHERE kind='metadata'")[0].status, 'ready');
+    const recovered = m.run();
+    assert.equal(recovered.code, 0, recovered.stderr);
+    assert.equal(recovered.stats.artifacts, 2);
+    const rows = m.query('SELECT kind,status,identity FROM artifacts ORDER BY kind');
+    assert.equal(rows.find(row => row.kind === 'metadata').status, 'deleted');
+    assert.equal(rows.find(row => row.kind === 'metadata').identity, initial);
+    assert.equal(rows.find(row => row.kind === kind).status, kind === 'comments' ? 'ready' : 'partial');
+    assert.equal(fs.statSync(split, { bigint: true }).ino, identity);
+    assert.equal(fs.existsSync(m.file), false);
+    assert.equal(m.run().stats.artifacts, 0);
+    assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+  });
+}
+
+test('migration registers verified historical media absent from artifacts, even after the old import marker', t => {
+  const m = setup(t);
+  const db = new DatabaseSync(m.database);
+  db.exec(`CREATE TABLE initialized (id INTEGER PRIMARY KEY);
+    INSERT INTO initialized VALUES (3);
+    CREATE TABLE download_tasks(id TEXT PRIMARY KEY,payload TEXT NOT NULL);`);
+  const file = path.join(m.sub, `1_${episode}.mp4`);
+  fs.writeFileSync(file, Buffer.alloc(103 * 1024, 33));
+  const task = {
+    savePath: file, status: 'completed', fileIdentity: readFileIdentity(file),
+    hongguoInfo: { series_id: series, vid: episode, vid_index: 1 },
+  };
+  const write = db.prepare('INSERT INTO download_tasks VALUES (?,?)');
+  write.run('video', JSON.stringify(task));
+  write.run('video-duplicate', JSON.stringify(task));
+
+  const replaced = path.join(m.sub, 'replaced.mp4');
+  fs.writeFileSync(replaced, Buffer.alloc(103 * 1024, 44));
+  const previous = readFileIdentity(replaced);
+  fs.writeFileSync(replaced + '.new', Buffer.alloc(103 * 1024, 44));
+  fs.renameSync(replaced + '.new', replaced);
+  write.run('replaced', JSON.stringify({ ...task, savePath: replaced, fileIdentity: previous,
+    hongguoInfo: { ...task.hongguoInfo, vid: '7609630308928867354', vid_index: 2 } }));
+  db.close();
+
+  const preview = m.run('--dry-run');
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(preview.stats.media, 1);
+  assert.equal(m.query("SELECT * FROM artifacts WHERE kind='media'").length, 0);
+  const apply = m.run();
+  assert.equal(apply.code, 0, apply.stderr);
+  assert.equal(apply.stats.media, 1);
+  const [row] = m.query("SELECT * FROM artifacts WHERE kind='media'");
+  assert.equal(row.episode_id, episode);
+  assert.equal(row.relative_path, path.relative(m.root, file));
+  assert.equal(row.status, 'ready');
+  assert.equal(row.collected_at, null);
+  assert.equal(m.run().stats.media, 0);
+  assert.equal(m.query("SELECT * FROM artifacts WHERE kind='media'").length, 1);
 });

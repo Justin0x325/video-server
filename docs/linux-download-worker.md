@@ -573,7 +573,7 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
 
 #### SQLite 本地产物台账与任务记录
 
-SQLite 同时维护任务记录和固定成品根目录的 `artifacts` 台账。任务记录按每次提交保存执行结果。`artifacts` 按来源、节目、分集和类型保存相对路径、文件身份和当前可用状态。`kind` 区分介质、基础信息、评论和弹幕。首次使用台账时，Worker 在后台分批核对既有 SQLite 下载记录，符合就绪标准的文件逐批进入台账。
+SQLite 同时维护任务记录和固定成品根目录的 `artifacts` 台账。任务记录按每次提交保存执行结果。`artifacts` 按来源、节目、分集和类型保存相对路径、文件身份和当前可用状态。`kind` 区分介质、基础信息、评论和弹幕。历史成果通过[一次性迁移](#历史合并元数据迁移)补登记。Worker 会在新成果发布时更新台账。
 
 每件产物校验并发布到最终路径后，Node 在同一个 SQLite 事务中更新本次任务的完成进度和本地产物台账的就绪状态。最后一件必交产物就绪时，同步确认整剧任务完成。文件已落盘但事务未提交时，重启恢复先核对文件，再补提交两份记录。成品列表和读取接口都核对台账中的文件身份。目标文件缺失或发生变化时不会列为就绪，Worker 在下次核对该目标时将失效记录标记为 `invalid`，后续采集可重新登记。历史批次结果仍反映当时的执行结果。
 
@@ -614,11 +614,11 @@ node scripts/migrations/split-legacy-metadata.js --data-dir /srv/hongguo/state -
 | `<集号>_<分集ID>_metadata.json` | 基础 JSON 沿用原名。同目录按现有后缀写 `_comments.json` 和 `_danmaku.json`。 |
 | `<原视频名>.metadata.json` | 基础 JSON 沿用原名。同目录按原命名写 `.comments.json` 和 `.danmaku.json`。 |
 
-合并原件按原相对路径归档在成品根目录的 `.metadata-migration-backup/`，保留原始字节。只迁移已有内容。符合现有完整性要求的评论和弹幕登记为 `ready`，已有部分内容登记为 `partial` 并可继续补采。已下架的成果不会恢复。采集时间优先使用对应区段的 `fetched_at`，随后使用可信的文件级时间，未知时间写入 `NULL`。
+脚本还核对既有 SQLite 下载记录中已完成且尚未登记的视频。通过路径、文件身份和挂载校验的视频会补登记，采集时间保持未知。合并原件按原相对路径归档在成品根目录的 `.metadata-migration-backup/`，保留原始字节。只迁移已有内容。符合现有完整性要求的评论和弹幕登记为 `ready`，已有部分内容登记为 `partial` 并可继续补采。已下架的成果不会恢复。采集时间优先使用对应区段的 `fetched_at`，随后使用可信的文件级时间，未知时间写入 `NULL`。
 
-脚本逐文件原子发布，并在同一个 SQLite 事务内按 `(source, series_id, episode_id, kind)` 更新路径、大小、文件身份、状态和时间。每份文件都会核对 JSON 与台账。标准输出提供 `combined`、`seriesMetadata`、`episodeMetadata`、`comments`、`danmaku`、`artifacts`、`skipped` 和 `failed` 计数。存在失败时退出码为 1，标准错误逐条包含文件和原因。预览中的计数表示预计变更。
+脚本逐文件原子发布，并在同一个 SQLite 事务内按 `(source, series_id, episode_id, kind)` 更新路径、大小、文件身份、状态和时间。每份文件都会核对 JSON 与台账。标准输出提供 `combined`、`media`、`seriesMetadata`、`episodeMetadata`、`comments`、`danmaku`、`artifacts`、`skipped` 和 `failed` 计数。存在失败时退出码为 1，标准错误逐条包含文件和原因。预览中的计数表示预计变更。
 
-若中断发生在文件发布后、SQLite 提交前，直接重跑同一命令。脚本从归档核对已发布的文件并补登记。遇到归属冲突、已有不同内容的目标或不安全路径时，保留原件和目标，核实文件及台账后再重跑。失败归零后启动服务，可用 `GET /v1/artifacts` 和 `GET /v1/artifacts/file` 查看迁移后的就绪成果。
+若中断发生在文件发布后、SQLite 提交前，直接重跑同一命令。脚本从归档核对已发布的文件并补登记。只有评论或弹幕的合并文件在移走后中断时，重跑会核对迁出的原件，并将指向旧路径的基础元数据记录标记为 `deleted`。遇到归属冲突、已有不同内容的目标或不安全路径时，保留原件和目标，核实文件及台账后再重跑。失败归零后启动服务，可用 `GET /v1/artifacts` 和 `GET /v1/artifacts/file` 查看迁移后的就绪成果。
 
 #### 兼容批次的成品与采集
 

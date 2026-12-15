@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const path = require('node:path');
 const fsp = require('node:fs/promises');
 const { createHash } = require('node:crypto');
 
@@ -107,4 +108,17 @@ function legacyFileMatches(task, file) {
   } catch (_) { return false; }
 }
 
-module.exports = { readFileIdentity, readFileIdentityAsync, sameFileObject, fileIdentityStillSameObject, legacyFileMatches };
+function validateDirectoryIdentity(identity, file) {
+  try {
+    const stat = fs.lstatSync(identity.directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== identity.device
+      || fs.realpathSync(identity.directory) !== identity.directory
+      || fs.realpathSync(path.dirname(file)) !== identity.directory) throw new Error();
+    // shortcut: same path+device can be a fresh replacement; the inode disambiguates on stable-ID filesystems.
+    if (Number.isSafeInteger(identity.ino) && identity.ino > 0
+      && Number.isSafeInteger(stat.ino) && stat.ino > 0
+      && stat.ino !== identity.ino) throw new Error();
+  } catch (_) { throw new Error('下载目录不可用或挂载已变化，已保留文件和任务记录；请确认原目录后重试'); }
+}
+
+module.exports = { readFileIdentity, readFileIdentityAsync, sameFileObject, fileIdentityStillSameObject, legacyFileMatches, validateDirectoryIdentity };

@@ -56,7 +56,7 @@ const { createOutputMetadataWorker } = require('./src/native/output-metadata-wor
 const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./src/native/download-names');
 const { setDeviceIdentityFile: setDanmakuIdentityFile } = require('./src/native/danmaku');
 
-const { readFileIdentity, readFileIdentityAsync, sameFileObject, fileIdentityStillSameObject, legacyFileMatches } = require('./src/native/file-identity');
+const { readFileIdentity, readFileIdentityAsync, sameFileObject, fileIdentityStillSameObject, legacyFileMatches, validateDirectoryIdentity } = require('./src/native/file-identity');
 const { resolveFfmpeg, probeVideoInfo, probeDownloadedMedia } = require('./src/native/media-inspection');
 
 const { localMediaEnv } = require('./src/native/child-env');
@@ -1228,19 +1228,6 @@ function fileIdentityMatches(identity, file) {
     return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'birthtimeNs', 'contentHash']
       .every(key => identity?.[key] === current[key]);
   } catch (_) { return false; }
-}
-
-function validateDirectoryIdentity(identity, file) {
-  try {
-    const stat = fs.lstatSync(identity.directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== identity.device
-      || fs.realpathSync(identity.directory) !== identity.directory
-      || fs.realpathSync(path.dirname(file)) !== identity.directory) throw new Error();
-    // shortcut: same path+device can be a fresh replacement; the inode disambiguates on stable-ID filesystems.
-    if (Number.isSafeInteger(identity.ino) && identity.ino > 0
-      && Number.isSafeInteger(stat.ino) && stat.ino > 0
-      && stat.ino !== identity.ino) throw new Error();
-  } catch (_) { throw new Error('下载目录不可用或挂载已变化，已保留文件和任务记录；请确认原目录后重试'); }
 }
 
 /** 同步核验 NAS 根目录、目标目录的设备与真实路径，防止错挂载同名文件被误认。 */
@@ -2994,27 +2981,6 @@ function isTaskInFlight(task) {
   return task.status === 'pending' || task.status === 'downloading' || runningDownloads.has(task.id);
 }
 
-async function importExistingArtifacts(state, signal) {
-  if (!state.needsArtifactImport()) return;
-  const tasks = downloadTasks.filter(task => task.status === 'completed' && task.savePath);
-  const conflicts = pathConflicts(downloadTasks);
-  for (let offset = 0; offset < tasks.length && !signal.aborted; offset += 20) {
-    const artifacts = [];
-    for (const task of tasks.slice(offset, offset + 20)) {
-      if (task.status !== 'completed' || !task.savePath || !pathInside(serviceOptions.root, task.savePath)
-          || !hasCompleteTaskFile(task, conflicts)) continue;
-      try {
-        if (!readVerifiedTaskIdentity(task)) continue;
-        const media = mediaArtifact(task);
-        if (media) artifacts.push(media, ...completeMetadataArtifacts(task));
-      } catch (error) { console.warn('[Artifacts] 现有成品暂未登记:', safeErrorText(error.message)); }
-    }
-    state.importArtifacts(artifacts, false);
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  if (!signal.aborted) state.importArtifacts([], true);
-}
-
 // ===== 动态取源策略：签名包热更新，只允许声明式官方请求配置 =====
 let appSourcePacks = null;
 
@@ -3065,8 +3031,6 @@ async function startWorker() {
     console.log('[Download Service]', downloadService.address().port);
     setDanmakuIdentityFile(path.join(serviceOptions.dataDir, 'danmaku-client.json'));
     metadataController = new AbortController();
-    void importExistingArtifacts(state, metadataController.signal).catch(error =>
-      console.warn('[Artifacts] 现有成品登记未完成:', safeErrorText(error?.message || error)));
     outputMetadataWorker = createOutputMetadataWorker({ state, root: serviceOptions.root, signal: metadataController.signal,
       runUnproxied: withoutDownloadProxy,
       isEnabled: source => source === 'hongguo' || getCurrentSettings().builtin_sources?.[source] !== false,
