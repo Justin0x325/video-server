@@ -1,3 +1,4 @@
+const { RATE_LIMITED, requestTimeout } = require('./request-signal');
 const axios = require('axios');
 const store = require('../store');
 const { isPublicMediaUrl, webMediaRequestOptions } = require('./web-media-guard');
@@ -51,7 +52,7 @@ function cancelRequests(value) {
   if (requests) for (const controller of requests) controller.abort();
 }
 
-async function request(source, params, draft = false) {
+async function request(source, params, draft = false, options = {}) {
   const check = () => {
     if (!draft && assertEnabled(source.id).url !== source.url) throw new Error('来源配置已变更，请重新加载');
   };
@@ -63,9 +64,10 @@ async function request(source, params, draft = false) {
   const controller = new AbortController();
   const requests = activeRequests.get(source.id) || new Set();
   activeRequests.set(source.id, requests); requests.add(controller);
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = requestTimeout(() => controller.abort(), 12000);
   try {
     const response = await axios.get(url.href, {
+      ...(options.metadata && { hgQueue: 'metadata' }),
       // Proxy selection follows app settings; the selected proxy owns final destination DNS.
       ...guard, adapter: 'http', timeout: 12000, signal: controller.signal,
       maxContentLength: 8 * 1024 * 1024, maxBodyLength: 1024,
@@ -89,12 +91,13 @@ async function request(source, params, draft = false) {
     }
     return data;
   } catch (error) {
+    if (error.code === RATE_LIMITED) throw error;
     // Never forward remote messages or Axios diagnostics containing signed URLs.
     if (/^(自定义源|该自定义源|来源配置)/.test(error.message)) throw error;
     throw new Error(controller.signal.aborted || ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)
       ? '自定义源请求已取消或超时，请重试' : '自定义源请求失败，请检查公网接口与网络');
   } finally {
-    clearTimeout(timer); requests.delete(controller);
+    timer(); requests.delete(controller);
     if (!requests.size && activeRequests.get(source.id) === requests) activeRequests.delete(source.id);
   }
 }
@@ -146,9 +149,9 @@ async function searchSeries(keyword, { source, page = 1 } = {}) {
   } catch (error) { return { success: false, error: error.message }; }
 }
 
-async function detail(seriesId) {
+async function detail(seriesId, options) {
   const id = parseId(seriesId), source = assertEnabled(id.id);
-  const data = await request(source, { ids: id.vodId });
+  const data = await request(source, { ids: id.vodId }, false, options);
   if (data.list.length !== 1 || String(data.list[0]?.vod_id) !== id.vodId) throw new Error('自定义源返回的剧集与请求不一致');
   const item = data.list[0];
   if (!normalizeItem(item, source)) throw new Error('自定义源详情无效');
@@ -176,8 +179,8 @@ function mediaLines(item) {
   })).filter(line => line.episodes.length);
 }
 
-async function fetchEpisodeList(seriesId) {
-  const { id, source, item } = await detail(seriesId);
+async function fetchEpisodeList(seriesId, options) {
+  const { id, source, item } = await detail(seriesId, options);
   const lines = mediaLines(item).sort((a, b) => b.episodes.length - a.episodes.length);
   if (!lines.length) throw new Error('该剧没有可直接播放的 MP4 或 M3U8 分集，不支持网页解析');
   const normalized = normalizeItem(item, source), seen = new Set();

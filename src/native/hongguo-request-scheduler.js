@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 'use strict';
 
-const { AsyncLocalStorage } = require('node:async_hooks');
 const { AxiosError, AxiosHeaders, getAdapter } = require('axios');
 const { abortError, throwIfAborted, pauseRequestClock, requestContext,
   managedRequestOperation, rememberUpstreamDeferral, RATE_LIMITED } = require('./request-signal');
 
 const MAX_TIMER_MS = 2147483647;
-const adapters = new AsyncLocalStorage();
 const BACKOFF_MS = [30000, 60000, 120000, 300000];
 
 const DEFAULT_QPS = { direct: 1, hls: 8, metadata: 1.5, discussion: 0.5 };
@@ -27,15 +25,12 @@ function requestSettings(env = process.env) {
 }
 
 function requestClass(url, context, config) {
-  const queue = config.hgQueue || context?.queue || ({
-    playback: 'direct', media: 'direct', episodes: 'metadata', metadata: 'metadata',
-  })[context?.operation];
+  const queue = config.hgQueue;
   if (!queue) return null;
-  const media = config.hgRoute !== 'dns' && (config.hgQueue === 'hls' || config.hgQueue === 'direct' || context?.operation === 'media');
-  const category = config.hgCommentPreview ? 'discussion' : queue;
-  if (!Object.hasOwn(DEFAULT_QPS, category)) throw new Error('HTTP 请求队列无效');
+  if (!Object.hasOwn(DEFAULT_QPS, queue)) throw new Error('HTTP 请求队列无效');
+  const media = queue === 'direct' || queue === 'hls';
   const route = media ? 'cdn' : config.hgRoute || context?.route || (/hongguoduanju\.com$/.test(url.hostname) ? 'web' : 'http');
-  return { queue: category, group: (media ? 'cdn:' : 'api:') + url.hostname, route };
+  return { queue, group: (media ? 'cdn:' : 'api:') + url.hostname, route };
 }
 
 function retryAfterMillis(value, now) {
@@ -55,8 +50,8 @@ function cooldownError(group, until) {
     { code: RATE_LIMITED, group, retryAt: until });
 }
 
-function defer(error, kind) {
-  if (kind.route !== 'dns') rememberUpstreamDeferral(error);
+function defer(error) {
+  rememberUpstreamDeferral(error);
   throw error;
 }
 
@@ -190,7 +185,7 @@ function createRequestScheduler({ state, qps = DEFAULT_QPS, log = console.log, n
   async function send(kind, options, operation, { redirect = false } = {}) {
     let probing;
     try { probing = await acquire(kind, options); }
-    catch (error) { if (error.code === RATE_LIMITED) defer(error, kind); throw error; }
+    catch (error) { if (error.code === RATE_LIMITED) defer(error); throw error; }
     const start = now();
     const context = requestContext();
     const labels = { queue: kind.queue, group: kind.group, route: kind.route, method: String(options.method || 'GET').toUpperCase(),
@@ -215,7 +210,7 @@ function createRequestScheduler({ state, qps = DEFAULT_QPS, log = console.log, n
     try {
       if (status === 429) {
         response.data?.destroy?.();
-        defer(cooldownError(kind.group, block(kind.group, response, probing)), kind);
+        defer(cooldownError(kind.group, block(kind.group, response, probing)));
       }
       if (probing && (status || !options.signal?.aborted)) {
         if (status >= 200 && status < 400) {
@@ -226,7 +221,7 @@ function createRequestScheduler({ state, qps = DEFAULT_QPS, log = console.log, n
           }
         } else {
           response?.data?.destroy?.();
-          defer(cooldownError(kind.group, block(kind.group, response, true)), kind);
+          defer(cooldownError(kind.group, block(kind.group, response, true)));
         }
       }
     } finally {
@@ -277,9 +272,8 @@ function installRequestScheduler(axios, scheduler) {
             headers.delete('Content-Length');
             request = { ...hop, url: refreshedUrl.href, headers, data: refreshed.body };
           }
-          return adapters.run(scope.queue,
-            () => adapter({ ...request, maxRedirects: 0,
-              validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) }));
+          return adapter({ ...request, maxRedirects: 0,
+            validateStatus: status => (maxRedirects > 0 && REDIRECTS.has(status)) || !validate || validate(status) });
         });
         if (!maxRedirects || !REDIRECTS.has(response.status) || !response.headers.location) {
           if (validate && !validate(response.status)) {
@@ -319,4 +313,4 @@ function installRequestScheduler(axios, scheduler) {
   });
 }
 
-module.exports = { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS, currentHttpQueue: () => adapters.getStore() };
+module.exports = { requestSettings, createRequestScheduler, installRequestScheduler, managedRequestOperation, RATE_LIMITED, MAX_TIMER_MS };

@@ -1,3 +1,4 @@
+const { RATE_LIMITED, requestTimeout } = require('./request-signal');
 // Public page routes/schema adapted from wanglinsaputra/Rest-Api-ReelShort (MIT).
 // See THIRD-PARTY-NOTICES.md for the pinned source and license.
 const axios = require('axios');
@@ -31,10 +32,11 @@ async function request(route, params = {}, options = {}) {
   const remaining = Number(options.deadline) > 0 ? options.deadline - Date.now() : 10000;
   if (remaining <= 0) throw new Error('ReelShort 加载超时，请重试');
   const timeout = Math.min(10000, remaining), controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = requestTimeout(() => controller.abort(), timeout);
   try {
     const url = ORIGIN + route;
     const response = await axios.get(url, {
+      ...(options.metadata && { hgQueue: 'metadata' }),
       ...webMediaRequestOptions(url), maxRedirects: 0, params,
       headers: { 'User-Agent': UA, Referer: ORIGIN + '/', 'Accept-Language': 'en-US,en;q=0.9' },
       timeout, signal: controller.signal, responseType: 'text', maxContentLength: 4 * 1024 * 1024,
@@ -45,13 +47,14 @@ async function request(route, params = {}, options = {}) {
     if (!data?.props?.pageProps || typeof data.props.pageProps !== 'object') throw new Error('ReelShort 官网数据格式已变化，请等待适配');
     return data.props.pageProps;
   } catch (error) {
+    if (error.code === RATE_LIMITED) throw error;
     const status = error.response?.status;
     if (status === 403 || status === 451) throw new Error(`ReelShort 当前地区或网络暂不可用（HTTP ${status}）`);
     if (status === 429) throw new Error('ReelShort 请求过于频繁，请稍后重试');
     if (error.message?.startsWith('ReelShort ')) throw error;
     throw new Error(controller.signal.aborted || ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)
       ? 'ReelShort 加载超时，请重试' : 'ReelShort 连接失败，请检查网络或稍后重试');
-  } finally { clearTimeout(timer); }
+  } finally { timer(); }
 }
 
 function mediaUrl(value) {
@@ -119,16 +122,16 @@ async function search(keyword, page = 1, options = {}) {
   } catch (error) { return { success: false, error: error.message }; }
 }
 
-async function detail(seriesId) {
+async function detail(seriesId, options) {
   const id = parseId(seriesId);
-  const props = await request(`/movie/${id.slug}-${id.bookId}`), data = props.data;
+  const props = await request(`/movie/${id.slug}-${id.bookId}`, {}, options), data = props.data;
   if (!data || !Array.isArray(data.online_base) || data.online_base.length > 10000
     || ((data.book_id || data._id) && String(data.book_id || data._id) !== id.bookId)) throw new Error('ReelShort 返回的剧集与请求不一致');
   return { id, data };
 }
 
-async function fetchEpisodeList(seriesId) {
-  const { data } = await detail(seriesId);
+async function fetchEpisodeList(seriesId, options) {
+  const { data } = await detail(seriesId, options);
   const series_title = text(data.book_title), cover = mediaUrl(data.book_pic), seen = new Map();
   if (!series_title) throw new Error('ReelShort 缺少剧集标题，请等待适配');
   const episodes = data.online_base.filter(ep => Number.isSafeInteger(Number(ep.serial_number)) && Number(ep.serial_number) > 0

@@ -72,15 +72,13 @@ function resolvePublicAddresses(hostname) {
   if (cached) publicDnsCache.delete(key);
   if (publicDnsPending.has(key)) return publicDnsPending.get(key);
   const axios = require('axios');
-  const { currentHttpQueue, RATE_LIMITED } = require('./hongguo-request-scheduler');
-  const queue = currentHttpQueue();
   const controller = new AbortController();
-  // Race the resolvers through the same queue as the request that requires DNS.
+  // Race the resolvers independently of content admission.
   const pending = Promise.any(['https://1.1.1.1/dns-query', 'https://223.5.5.5/resolve'].map(async endpoint => {
     const { status, data } = await axios.get(endpoint, {
       params: { name: hostname, type: 'A' }, headers: { Accept: 'application/dns-json' }, signal: controller.signal,
       httpsAgent: new https.Agent({ keepAlive: false }), proxy: false, timeout: 4000,
-      maxRedirects: 0, maxContentLength: 65536, hgRoute: 'dns', ...(queue && { hgQueue: queue }),
+      maxRedirects: 0, maxContentLength: 65536, hgRoute: 'dns',
     });
     const rows = (data?.Answer || []).filter(item => item.type === 1);
     if (status !== 200 || data?.Status !== 0 || !rows.length || rows.some(item => isIP(item.data) !== 4 || !isPublicAddress(item.data)))
@@ -94,10 +92,7 @@ function resolvePublicAddresses(hostname) {
     while (publicDnsCache.size > PUBLIC_DNS_CACHE_LIMIT) publicDnsCache.delete(publicDnsCache.keys().next().value);
     return result.addresses;
   }).catch(error => {
-    const blocked = error.errors?.filter(item => item.code === RATE_LIMITED)
-      .reduce((later, item) => !later || item.retryAt > later.retryAt ? item : later, null);
-    if (blocked) require('./request-signal').rememberUpstreamDeferral(blocked);
-    throw blocked || error.errors?.find(item => item.code === 'ERR_WEB_MEDIA_ADDRESS') || error.errors?.[0] || error;
+    throw error.errors?.find(item => item.code === 'ERR_WEB_MEDIA_ADDRESS') || error.errors?.[0] || error;
   }).finally(() => {
     controller.abort();
     publicDnsPending.delete(key);

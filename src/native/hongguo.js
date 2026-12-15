@@ -652,7 +652,7 @@ function fetchAppEpisodeDetails(seriesId, { signal } = {}) {
   return cachedRequest(key, 60000, async requestSignal => {
     const budget = boundedSignal(requestSignal, APP_DETAIL_LIST_TIMEOUT_MS);
     try {
-      return await require('./app-source').fetchAppEpisodeList(seriesId, { signal: budget.signal });
+      return await require('./app-source').fetchAppEpisodeList(seriesId, { signal: budget.signal, metadata: true });
     } finally {
       budget.dispose();
     }
@@ -661,10 +661,10 @@ function fetchAppEpisodeDetails(seriesId, { signal } = {}) {
 
 async function fetchEpisodeList(seriesId, options = {}) {
   if (String(seriesId).startsWith('dramabox:')) return require('./dramabox').fetchEpisodeList(seriesId, options);
-  if (String(seriesId).startsWith('reelshort:')) return require('./reelshort').fetchEpisodeList(seriesId);
-  if (String(seriesId).startsWith('custom:')) return require('./custom-source').fetchEpisodeList(seriesId);
-  if (String(seriesId).startsWith('hema:')) return require('./hema').fetchEpisodeList(seriesId);
-  if (String(seriesId).startsWith('xifan:')) return require('./xifan').fetchEpisodeList(seriesId);
+  if (String(seriesId).startsWith('reelshort:')) return require('./reelshort').fetchEpisodeList(seriesId, options);
+  if (String(seriesId).startsWith('custom:')) return require('./custom-source').fetchEpisodeList(seriesId, options);
+  if (String(seriesId).startsWith('hema:')) return require('./hema').fetchEpisodeList(seriesId, options);
+  if (String(seriesId).startsWith('xifan:')) return require('./xifan').fetchEpisodeList(seriesId, options);
   if (String(options.content_type || options.contentType || '') === '1003') {
     return require('./hongguo-creator-album').fetchCreatorAlbum(seriesId, { deadline: requestTime() + 15000 });
   }

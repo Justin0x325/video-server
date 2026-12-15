@@ -18,16 +18,10 @@ const HELPER_ENV_KEYS = ['HOME', 'LANG', 'LC_ALL',
 // Cache layout from the pinned helper. The helper still verifies the contents.
 const SDK_ASSETS = [['libmetasec_ml.so', 4501136], ['sdk-app-config.encoded', 304]];
 let active = false;
-let requestSchedulingEnabled = false;
-
-function setSdkRequestScheduling(enabled) {
-    requestSchedulingEnabled = enabled;
-}
-
 function isSdkPlaybackEnabled(vid) {
     const { env } = process;
     // The pinned helper sets trust_env=False on every HTTP client.
-    return !requestSchedulingEnabled && process.platform === 'linux' && process.arch === 'x64'
+    return process.platform === 'linux' && process.arch === 'x64'
         && path.isAbsolute(env.HG_LINUX_SDK_PLAYBACK || '')
         && path.isAbsolute(env.HG_DOWNLOAD_SERVICE_DATA || '')
         && (vid === undefined || /^[1-9]\d{7,23}$/.test(vid))
@@ -130,4 +124,4 @@ async function resolveSdkPlayback(vid, { contentType, signal }) {
     }
 }
 
-module.exports = { isSdkPlaybackEnabled, resolveSdkPlayback, SDK_COLD_TIMEOUT_MS, setSdkRequestScheduling };
+module.exports = { isSdkPlaybackEnabled, resolveSdkPlayback, SDK_COLD_TIMEOUT_MS };

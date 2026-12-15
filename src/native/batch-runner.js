@@ -44,8 +44,12 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
   async function step() {
     if (closed || !canWork()) return false;
     const slots = capacity();
+    const metadataOnly = batch => batch.origin?.type === 'outputs' && !batch.origin.outputs.includes('media');
+    const planning = batch => slots === 0 && !metadataOnly(batch) &&
+      (batch.origin?.type === 'outputs' && batch.origin.outputs.includes('metadata') || batch.origin?.metadataIndependent);
     const jobs = state.listBatches().filter(batch => !batch.paused && !batch.cancelledAt && batch.phase !== 'settled'
-      && !(batch.retryAt > now()) && (batch.phase !== 'submit' || slots > 0 || (batch.origin?.type === 'outputs' && !batch.origin.outputs.includes('media'))));
+      && !(batch.retryAt > now()) && (batch.phase !== 'submit' || slots > 0 || metadataOnly(batch)
+        || planning(batch) && state.nextUnplannedItem?.(batch.id)));
     if (!jobs.length) return false;
     const last = jobs.findIndex(batch => batch.id === lastBatchId);
     const job = jobs[(last + 1) % jobs.length];
@@ -108,7 +112,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
       onChange();
       return true;
     }
-    const entry = state.nextItem(job.id);
+    const entry = planning(job) ? state.nextUnplannedItem(job.id) : state.nextItem(job.id);
     if (!entry) {
       const { update, ...current } = job;
       const finishedAt = now();
@@ -120,11 +124,12 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, ins
     }
     try {
       if (!entry.detail) {
-        entry.detail = await readDetail(entry.item, job);
+        entry.detail = await readDetail(entry.item, job, stillCurrent);
         if (!stillCurrent()) return false;
         episodeDirectory(entry.detail, entry.item.seriesId);
         // Preserve this episode order across a restart, even if the source has changed since admission.
         state.saveItem(job.id, { ...entry, status: 'pending' });
+        if (planning(job)) { onChange(); return true; }
       }
       let { available } = episodeDirectory(entry.detail, entry.item.seriesId);
       let skipped = [];

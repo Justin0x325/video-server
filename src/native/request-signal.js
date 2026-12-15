@@ -34,8 +34,8 @@ async function managedRequestOperation(fields, operation) {
 }
 
 function sharedRequestOperation(signal, operation, onWait) {
-    const { batchId, taskId, route, queue, operation: kind } = requestContext() || {};
-    return managedRequestOperation({ batchId, taskId, route, queue, operation: kind, signal, onWait }, operation);
+    const { batchId, taskId, route, operation: kind } = requestContext() || {};
+    return managedRequestOperation({ batchId, taskId, route, operation: kind, signal, onWait }, operation);
 }
 
 async function joinSharedRequest(pending, key, load) {

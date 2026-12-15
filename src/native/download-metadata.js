@@ -389,14 +389,14 @@ async function exportEpisode(file, options) {
   return { complete: parts.every(result => result.value), report };
 }
 
-async function legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous }) {
+async function legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous, resume, checkpoint }) {
   const fetchComments = fetchers.comments;
   const readPreview = () => fetchers.publicDetails(seriesId, episodeId, {
     episodeIndex, reviewsLimit: 1000,
   }).catch(() => null).then(result => publicEpisodeOutcome(result,
     value => value.episode_reviews && publicReviews(value.episode_reviews, true), '官网未提供本集的公开评论'));
   if (!fetchComments) return readPreview();
-  return fetchComments({ seriesId, vid: episodeId, signal }).catch(() => null).then(async result => {
+  return fetchComments({ seriesId, vid: episodeId, signal, resume, checkpoint }).catch(() => null).then(async result => {
     const current = buildEpisodeComments(result, episodeId);
     if (current.status !== 'available' && previous?.source === 'official' && previous.items?.length)
       return mergeEpisodeComments(previous, { ...current, status: 'partial' });
@@ -450,4 +450,4 @@ async function exportDownloadMetadata(options) {
 
 module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
   buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete };
+  episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete, legacyComments };

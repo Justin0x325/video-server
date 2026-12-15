@@ -10,7 +10,7 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
     ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 1000, withDirectory: !directory, fresh: refresh })
     : null;
   if (details && !details.success) throw Object.assign(new Error(details.error), { code: details.code });
-  const series = directory || (details?.directory?.complete ? details.directory : await hongguo.fetchEpisodeList(seriesId));
+  const series = directory || (details?.directory?.complete ? details.directory : await hongguo.fetchEpisodeList(seriesId, { metadata: source !== 'hongguo' }));
   readEpisodeDirectory(series, seriesId);
   const { document } = await buildSeriesMetadata({
     source, seriesId, series, catalogRefreshed: refresh, fetchers: { publicDetails: async () => details },
@@ -31,7 +31,7 @@ async function readEpisodeMetadata({ source, seriesId, episodeId, signal }) {
     }
   }
   if (!directory) {
-    directory = await hongguo.fetchEpisodeList(seriesId);
+    directory = await hongguo.fetchEpisodeList(seriesId, { metadata: source !== 'hongguo' });
     readEpisodeDirectory(directory, seriesId);
   }
   const episode = directory.episodes.find(row => String(row.vid) === episodeId);

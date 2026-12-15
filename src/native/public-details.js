@@ -59,11 +59,11 @@ function parsePublicDetails(html, seriesId, vid = '', options = {}) {
     sourceUrl: vid ? `${SITE}/player/${seriesId}/${playerId}` : `${SITE}/detail?series_id=${seriesId}` };
 }
 
-function fetchPage(url, commentPreview) {
+function fetchPage(url, queue) {
   // Axios defaults preserve the app's configured proxy; no cookies or account headers are added.
   return axios.get(url, { timeout: 10000, signal: requestTimeoutSignal(10000),
     maxRedirects: 0, responseType: 'text', maxContentLength: 8 * 1024 * 1024,
-    ...(commentPreview && { hgCommentPreview: true }),
+    ...(queue && { hgQueue: queue }),
     headers: { 'User-Agent': UA, Referer: `${SITE}/` } });
 }
 
@@ -104,7 +104,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
     try {
       let response;
       try {
-        response = await fetchPage(url, !!vid);
+        response = await fetchPage(url, vid ? 'discussion' : options.metadata === false ? null : 'metadata');
       } catch (error) {
         if (!vid || error.response?.status !== 404) throw error;
         const { resolvePublicPlayerEpisodeId } = require('./hongguo');
@@ -117,7 +117,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
         playerId = resolved.playerId;
         sourceUrl = `${SITE}/player/${seriesId}/${playerId}`;
         stage = 'episode_page';
-        response = await fetchPage(sourceUrl, true);
+        response = await fetchPage(sourceUrl, 'discussion');
       }
       const data = parsePublicDetails(response.data, seriesId, vid, { reviewsLimit, playerId });
       if (!vid && options.withDirectory) {

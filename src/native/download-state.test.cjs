@@ -554,3 +554,22 @@ test('startup selects only explicitly pending metadata and ignores completed vid
     assert.deepEqual(retry.metadata, { status: 'retry', stage: 'details', retryAt: 1234 });
   } finally { database.close(); }
 });
+
+test('an occupied media queue does not stop planning metadata for subsequent series', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const id = 'combined', planned = [];
+  state.createBatch({ id, run: 'test', phase: 'submit', origin: { type: 'outputs', outputs: ['media', 'metadata'] } },
+    ['111', '222'].map(seriesId => ({ item: { seriesId } })));
+  const worker = createBatchRunner({
+    state, canWork: () => true, capacity: () => 0,
+    async readDetail(item) { planned.push(item.seriesId); return { series: item.seriesId }; },
+    episodeDirectory() { return { available: [{ vid: '12345', vid_index: 1 }] }; },
+    admit: () => assert.fail('media queue is occupied'), onChange() {}, onFailure: assert.fail,
+  });
+  assert.equal(await worker.step(), true);
+  assert.equal(await worker.step(), true);
+  assert.equal(await worker.step(), false);
+  assert.deepEqual(planned, ['111', '222']);
+  assert.equal(state.countItems(id).pending, 2);
+});

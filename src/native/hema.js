@@ -1,3 +1,4 @@
+const { RATE_LIMITED, requestTimeout } = require('./request-signal');
 const axios = require('axios');
 const { isPublicMediaUrl } = require('./web-media-guard');
 
@@ -29,8 +30,9 @@ async function request(apiPath, body, options = {}) {
   if (remaining <= 0) throw new Error('河马加载超时，请重试');
   const timeout = Math.min(10000, remaining);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = requestTimeout(() => controller.abort(), timeout);
   const requestOptions = {
+    ...(options.metadata && { hgQueue: 'metadata' }),
     headers: { 'User-Agent': 'Mozilla/5.0', Accept: body ? 'application/json' : 'text/html',
       'Content-Type': 'application/json', pname: 'www.kuaikaw.cn', Origin: ORIGIN, Referer: `${ORIGIN}/` },
     timeout, signal: controller.signal, maxRedirects: 0, maxContentLength: 8 * 1024 * 1024,
@@ -40,9 +42,10 @@ async function request(apiPath, body, options = {}) {
     const response = body ? await axios.post(ORIGIN + apiPath, body, requestOptions) : await axios.get(ORIGIN + apiPath, requestOptions);
     return response.data;
   } catch (error) {
+    if (error.code === RATE_LIMITED) throw error;
     throw new Error(controller.signal.aborted || error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT'
       ? '河马加载超时，请重试' : '河马来源暂不可用，请稍后重试');
-  } finally { clearTimeout(timer); }
+  } finally { timer(); }
 }
 
 function normalizeBooks(books) {
@@ -125,9 +128,9 @@ async function search(keyword, page = 1, options = {}) {
   } catch (error) { return { success: false, error: error.message }; }
 }
 
-async function detail(seriesId) {
+async function detail(seriesId, options) {
   const { bookId } = parseId(seriesId);
-  const html = await request(`/drama/${bookId}`);
+  const html = await request(`/drama/${bookId}`, undefined, options);
   const match = typeof html === 'string' && html.match(/<script\b[^>]*\bid=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
   let result;
   try { result = JSON.parse(match?.[1]).props.pageProps; }
@@ -146,8 +149,8 @@ async function detail(seriesId) {
   return result;
 }
 
-async function fetchEpisodeList(seriesId) {
-  const result = await detail(seriesId);
+async function fetchEpisodeList(seriesId, options) {
+  const result = await detail(seriesId, options);
   const series_title = plainText(result.bookInfoVo.bookName) || '未命名短剧';
   const cover = httpsUrl(result.bookInfoVo.coverWap);
   const episodes = result.chapterList.map((episode, index) => ({

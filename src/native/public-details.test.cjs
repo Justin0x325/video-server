@@ -48,7 +48,7 @@ test('50与1000条缓存独立，同上限并发去重，失败后可重新请�
   let fail = false;
   t.mock.method(axios, 'get', async (url, options) => {
     calls++;
-    assert.equal(options.hgCommentPreview, undefined);
+    assert.equal(options.hgQueue, 'metadata');
     if (fail) throw new Error('offline');
     return { data: html(new URL(url).searchParams.get('series_id')) };
   });
@@ -73,7 +73,7 @@ test('50与1000条缓存独立，同上限并发去重，失败后可重新请�
 test('同源同剧锁集跳转明确不可获取，不跟随或返回其他分集评论', async t => {
   t.mock.method(axios, 'get', async (url, options) => {
     assert.equal(options.maxRedirects, 0);
-    assert.equal(options.hgCommentPreview, true);
+    assert.equal(options.hgQueue, 'discussion');
     throw { response: { status: 302, headers: { location: `/player/${SID}/1234567?pc_locked_episode=${VID}` } } };
   });
   const result = await fetchPublicDetails(SID, VID);

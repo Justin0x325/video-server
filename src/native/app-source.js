@@ -861,6 +861,7 @@ async function fetchAppEpisodeList(seriesId, options = {}) {
     const req = refreshSignature();
     const response = await requestJson(req.url, {
         method: 'POST',
+        ...(options.metadata && { hgQueue: 'metadata' }),
         headers: req.headers,
         data: req.body,
         refreshSignature,

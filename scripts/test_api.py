@@ -206,8 +206,19 @@ def json_checks(endpoint, data, query, submitted):
                 else:
                     require(not value.get("truncated") and value.get("stop_reason") in ("source_end", "timeline_end"), "弹幕尚未采全")
     elif endpoint.name == "job":
-        require(data.get("jobId") == submitted and isinstance(data.get("series"), list)
-                and isinstance(data.get("counts"), dict), "缺少新版任务 ID、剧目清单或计数")
+        require(data.get("jobId", data.get("id")) == submitted and isinstance(data.get("counts"), dict),
+                "缺少任务 ID 或计数")
+        if "jobId" in data:
+            require(isinstance(data.get("series"), list), "缺少剧目清单")
+        if "tasks" in data:
+            tasks = data["tasks"]
+            require(isinstance(tasks, dict) and set(tasks) == {"media", "metadata", "comments", "danmaku"}, "缺少四类批次任务")
+            for kind, task in tasks.items():
+                require(isinstance(task, dict) and task.get("batchId") == submitted and task.get("taskType") == kind
+                        and "episodeId" not in task, "批次任务归属无效")
+                counters = ("target", "completed", "failed", "partial", "pending", "running", "skipped")
+                require(all(type(task.get(name)) is int and task[name] >= 0 for name in counters)
+                        and sum(task[name] for name in counters[1:]) == task["target"], "批次任务进度无效")
     elif endpoint.name == "job-history":
         require(isinstance(data.get("jobs"), list) and "nextBefore" in data, "缺少任务列表或历史游标")
     elif endpoint.name == "check-update":

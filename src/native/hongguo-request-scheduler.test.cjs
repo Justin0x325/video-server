@@ -40,22 +40,49 @@ test('four independent queues pace attempts and redirects, while search and cata
   t.after(() => { scheduler.close(); state.close(); });
   const go = (operation, name, extra) => managedRequestOperation({ operation }, () =>
     client.get('https://media.example/' + name, extra));
-  const direct = go('playback', 'look-up');
+  const direct = go('media', 'direct-file', { hgQueue: 'direct' });
   const hls = go('media', 'redirect', { hgQueue: 'hls' });
-  const meta = go('episodes', 'detail');
+  const meta = go('metadata', 'detail', { hgQueue: 'metadata' });
   const chat = go('metadata', 'discussion', { hgQueue: 'discussion' });
   await Promise.all([direct, meta, chat]);
-  const waiting = [go('playback', 'retry'), go('metadata', 'base'), go('metadata', 'next-page', { hgQueue: 'discussion' })];
-  await Promise.all([go('search', 'search'), go('catalog', 'category')]);
-  assert.deepEqual(sent, ['look-up', 'redirect', 'detail', 'discussion', 'search', 'category'].map(name => ['/' + name, 10000]));
+  const waiting = [go('media', 'retry', { hgQueue: 'direct' }), go('metadata', 'base', { hgQueue: 'metadata' }),
+    go('metadata', 'next-page', { hgQueue: 'discussion' })];
+  const excluded = [['search', 'search'], ['catalog', 'category'], ['episodes', 'directory'], ['playback', 'playback'],
+    ['playback', 'registration'], ['metadata', 'dns'], ['metadata', 'validate']];
+  await Promise.all(excluded.map(([operation, name]) => go(operation, name)));
+  const initialPaths = ['direct-file', 'redirect', 'detail', 'discussion', ...excluded.map(([, name]) => name)];
+  assert.deepEqual(sent, initialPaths.map(name => ['/' + name, 10000]));
   await turn();
   for (const ms of [250, 250, 500, 1000]) { t.mock.timers.tick(ms); await turn(); }
   await Promise.all([hls, ...waiting]);
-  assert.deepEqual(sent.slice(6), [['/segment', 10250], ['/base', 10500], ['/retry', 11000], ['/next-page', 12000]]);
+  assert.deepEqual(sent.slice(initialPaths.length), [['/segment', 10250], ['/base', 10500], ['/retry', 11000], ['/next-page', 12000]]);
   assert.deepEqual(records.map(row => row.queue), ['direct', 'hls', 'metadata', 'discussion', 'hls', 'metadata', 'direct', 'discussion']);
   assert.equal(records[1].outcome, 'redirect');
   assert.equal(records.at(-1).durationMs, 0);
   assert.deepEqual(Object.keys(scheduler.snapshot().queues), ['direct', 'hls', 'metadata', 'discussion']);
+});
+
+test('different providers share a quota for the same type of wire request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const state = openDownloadState(':memory:');
+  const sent = [];
+  const { client, scheduler } = harness(t, state, async config => {
+    sent.push([config.hgQueue, new URL(config.url).hostname, Date.now()]);
+    return httpResult(config);
+  }, { qps: { direct: 10, hls: 10, metadata: 10, discussion: 10 } });
+  t.after(() => { scheduler.close(); state.close(); });
+  const hosts = ['hongguoduanju.com', 'xifan.example', 'hema.example', 'reelshort.com', 'dramabox.com', 'custom.example'];
+  const calls = [];
+  for (const queue of ['direct', 'hls', 'metadata']) {
+    calls.push(...hosts.map(host => managedRequestOperation({ operation: 'search' },
+      () => client.get(`https://${host}/fixture`, { hgQueue: queue }))));
+  }
+  await turn();
+  for (let i = 1; i < hosts.length; i++) { t.mock.timers.tick(100); await turn(); }
+  await Promise.all(calls);
+  for (const queue of ['direct', 'hls', 'metadata']) {
+    assert.deepEqual(sent.filter(([part]) => part === queue), hosts.map((host, i) => [queue, host, 10000 + i * 100]));
+  }
 });
 
 test('queue QPS is independently configurable', () => {
@@ -172,7 +199,7 @@ test('a cancelled waiter never reaches the adapter or takes a quota slot', async
   assert.equal(records.length, 2);
 });
 
-test('App playback refreshes signed headers after a minute in the queue', async t => {
+test('App playback keeps its signed upstream path outside the direct transfer queue', async t => {
   const now = 1800000000000;
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
   t.mock.method(require('./playback-device'), 'getPlaybackDevice', async () => ({
@@ -197,10 +224,9 @@ test('App playback refreshes signed headers after a minute in the queue', async 
   await axios.get(web, { hgQueue: 'direct' });
   const playback = managedRequestOperation({ operation: 'playback' }, () => fetchAppPlayUrl('12345678', { quality: '1080p' }));
   await turn();
-  assert.equal(scheduler.snapshot().queues.direct.waiting, 1);
-  t.mock.timers.tick(60000);
+  assert.equal(scheduler.snapshot().queues.direct.waiting, 0);
   assert.equal((await playback).source, 'app');
-  assert.deepEqual(observed, [[now / 1000 + 60, now / 1000 + 60]]);
+  assert.deepEqual(observed, [[now / 1000, now / 1000]]);
 });
 
 test('shared metadata waiters receive the same cooldown after the initiating caller disconnects', async t => {
@@ -218,7 +244,7 @@ test('shared metadata waiters receive the same cooldown after the initiating cal
   const controller = new AbortController();
   const pending = new Map();
   const browse = signal => managedRequestOperation({ operation: 'metadata', signal },
-    () => joinSharedRequest(pending, 'same-series', () => axios.get(detail)));
+    () => joinSharedRequest(pending, 'same-series', () => axios.get(detail, { hgQueue: 'metadata' })));
   const cancelled = assert.rejects(browse(controller.signal), { code: 'ERR_CANCELED' });
   const waiting = [browse(), browse()];
   const cooldowns = Promise.allSettled(waiting);
@@ -249,7 +275,7 @@ test('shared queue time pauses both callers but time spent on the wire counts', 
   const pending = new Map();
   const lookup = () => managedRequestOperation({ operation: 'playback' }, async () => {
     const before = requestTime();
-    await joinSharedRequest(pending, 'same-title', () => client.get(web));
+    await joinSharedRequest(pending, 'same-title', () => client.get(web, { hgQueue: 'direct' }));
     return requestTime() - before;
   });
 
@@ -311,4 +337,39 @@ test('HLS obtains admission for the playlist and each segment and finishes each 
   assert.deepEqual(trace, expected.flatMap(name => ['start:' + name, 'end:' + name]));
   assert.deepEqual(logs, expected.map(() => 'hls'));
   assert.ok((await fs.stat(output)).size > 0);
+});
+
+test('provider detail transports opt into Metadata only to obtain delivered data', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const state = openDownloadState(':memory:');
+  const scheduler = createRequestScheduler({ state, qps: requestSettings({ HG_METADATA_QPS: '100' }).qps, log() {} });
+  const restore = axios.defaults.adapter;
+  const id = installRequestScheduler(axios, scheduler);
+  t.after(() => { axios.interceptors.request.eject(id); axios.defaults.adapter = restore; scheduler.close(); state.close(); });
+  const customId = 'b6e000aa-0000-4000-8000-000000000001';
+  t.mock.method(require('../store'), 'getSettings', () => ({
+    custom_sources: [{ id: customId, enabled: true, name: 'Fixture', url: 'https://custom.example/vod' }],
+  }));
+  const sources = [
+    ['xifan', 'xifan:jiuzhou:253'], ['hema', 'hema:253'], ['reelshort', 'reelshort:253:fixture'],
+    ['dramabox', 'dramabox:1234567'], ['custom-source', `custom:${customId}:253`],
+  ];
+  const attempts = [];
+  const adapter = async config => {
+    attempts.push(config.hgQueue);
+    return httpResult(config, 200, {}, '{}');
+  };
+  const replace = axios.interceptors.request.use(config => { config.adapter = adapter; return config; });
+  t.after(() => axios.interceptors.request.eject(replace));
+  await Promise.allSettled(sources.map(([module, id]) => managedRequestOperation({ operation: 'metadata' },
+    () => require('./' + module).fetchEpisodeList(id))));
+  assert.deepEqual(attempts, sources.map(() => undefined));
+  attempts.length = 0;
+  const limited = Promise.allSettled(sources.map(([module, id]) =>
+    require('./' + module).fetchEpisodeList(id, { metadata: true })));
+  await turn();
+  assert.deepEqual(attempts, ['metadata']);
+  for (let i = 1; i < sources.length; i++) { t.mock.timers.tick(10); await turn(); }
+  await limited;
+  assert.deepEqual(attempts, sources.map(() => 'metadata'));
 });

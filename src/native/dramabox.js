@@ -1,3 +1,4 @@
+const { RATE_LIMITED, requestTimeout } = require('./request-signal');
 // Adapted from zuomeizuoyang/shortdrama-player, commit 081e7ee7 (MIT).
 // Public English SSR only; no account, signing key, unlock API or preview fallback.
 const axios = require('axios');
@@ -23,9 +24,10 @@ async function request(route, params = {}, options = {}) {
   const remaining = Number(options.deadline) > 0 ? options.deadline - Date.now() : 10000;
   if (remaining <= 0) throw new Error('DramaBox 加载超时，请重试');
   const timeout = Math.min(10000, remaining), controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const timer = requestTimeout(() => controller.abort(), timeout);
   try {
     const response = await axios.get(ORIGIN + route, { params, timeout, signal: controller.signal, maxRedirects: 0,
+      ...(options.metadata && { hgQueue: 'metadata' }),
       maxContentLength: 8 * 1024 * 1024, responseType: 'text',
       headers: { 'User-Agent': UA, Referer: ORIGIN + '/', 'Accept-Language': 'en-US,en;q=0.9' } });
     const raw = String(response.data).match(/<script\b(?=[^>]*\bid=["']__NEXT_DATA__["'])[^>]*>([\s\S]*?)<\/script\s*>/i)?.[1];
@@ -34,13 +36,14 @@ async function request(route, params = {}, options = {}) {
     if (!props || typeof props !== 'object' || (props.locale ?? data.locale) !== 'en') throw new Error('DramaBox 官网数据或语言不匹配');
     return props;
   } catch (error) {
+    if (error.code === RATE_LIMITED) throw error;
     const status = error.response?.status;
     if ([403, 451].includes(status)) throw new Error(`DramaBox 当前网络或地区受限（HTTP ${status}），请检查网络分流`);
     if (status === 429) throw new Error('DramaBox 请求过于频繁，请稍后重试');
     if (error.message?.startsWith('DramaBox ')) throw error;
     throw new Error(controller.signal.aborted || ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)
       ? 'DramaBox 加载超时，请重试' : 'DramaBox 连接失败，请检查网络分流或稍后重试');
-  } finally { clearTimeout(timer); }
+  } finally { timer(); }
 }
 function normalizeBook(book) {
   if (!book || !ID.test(String(book.bookId)) || !text(book.bookName || book.name)) return null;

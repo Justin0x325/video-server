@@ -84,7 +84,7 @@ test('manual metadata refresh applies the configured cadence and shares persiste
   const retry = run('0');
   assert.equal(retry.status, 1, retry.stderr);
   assert.match(retry.stderr, /红果上游限流/);
-  assert.deepEqual(calls().slice(beforeRetry).map(([name]) => name), []);
+  assert.deepEqual(calls().slice(beforeRetry).map(([name]) => name), ['video_detail']);
   assert.deepEqual(cooldowns(), cooldown);
 
   const state = openDownloadState(database);

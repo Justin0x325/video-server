@@ -138,9 +138,9 @@ test('interactive requests have a wall deadline and remove their queued upstream
   await client.get(upstream, { hgQueue: 'metadata' });
   const token = 'lookup-timeout-test';
   const server = await startDownloadService({ token, port: 0, root: os.tmpdir(), interactiveTimeout: 50 }, {
-    getSeries: (_query, signal) => managedRequestOperation({ operation: 'episodes', signal }, async () => {
-      await client.get(upstream);
-      return { success: true };
+    getSeriesMetadata: (_query, signal) => managedRequestOperation({ operation: 'metadata', signal }, async () => {
+      await client.get(upstream, { hgQueue: 'metadata' });
+      return { success: true, document: {} };
     }),
   });
   t.after(async () => {
@@ -149,7 +149,7 @@ test('interactive requests have a wall deadline and remove their queued upstream
     server.closeAllConnections();
     await stopped;
   });
-  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/series?seriesId=12345678`, {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/series/metadata?seriesId=12345678`, {
     headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000),
   });
   assert.equal(response.status, 503);
