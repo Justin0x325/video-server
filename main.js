@@ -2144,6 +2144,15 @@ function startDownloadBatchRunner(state) {
           item => item.episodeId === String(episode.vid) && item.index === Number(episode.vid_index));
         const media = job.origin.outputs.includes('media') ? available.filter(episode => selected('media', episode)) : [];
         const metadata = job.origin.outputs.includes('metadata') ? available.filter(episode => selected('metadata', episode)) : [];
+        const expected = new Set(metadata.map(episode => String(episode.vid)));
+        const missingByType = {};
+        for (const target of selection?.metadata || []) {
+          if (expected.has(target.episodeId)) continue;
+          for (const part of target.parts || METADATA_PARTS) {
+            const kind = artifactKind(part);
+            missingByType[kind] = (missingByType[kind] || 0) + 1;
+          }
+        }
         const metadataWork = [
           ...(job.origin.outputs.includes('metadata') && (!selection || selection.seriesMetadata)
             ? [{ source: item.source, episodeId: '', refresh: !!selection?.refreshSeries }] : []),
@@ -2156,7 +2165,7 @@ function startDownloadBatchRunner(state) {
         const admission = batchDetail({ ...detail, episodes: media.length ? media : detail.episodes, metadataOnly: !media.length }, item);
         state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length,
           metadataTotal: metadata.length, mediaChanged: selection ? selection.media.length - media.length : 0,
-          metadataChanged: selection ? selection.metadata.length - metadata.length : 0 }, metadataWork);
+          metadataChanged: selection ? selection.metadata.length - metadata.length : 0, missingByType }, metadataWork);
         outputMetadataWorker?.wake();
         return admission;
       }
@@ -2196,6 +2205,7 @@ function startDownloadBatchRunner(state) {
         && task.savePath && pathInside(job.root, task.savePath))
         .map(task => [String(task.hongguoInfo.vid), task]));
       const remaining = episodes.filter(episode => {
+        state.checkedArtifact(job.root, item.source, item.seriesId, String(episode.vid), 'media', Number(episode.vid_index));
         const existing = completed.get(String(episode.vid));
         const meetsQuality = job.quality === 'auto' || Number.parseInt(existing?.actualQuality, 10) >= Number.parseInt(job.quality, 10);
         if (existing && meetsQuality && taskMatchesEpisode(existing, item.seriesId, episode) && hasCompleteTaskFile(existing, conflicted)) {
@@ -2379,7 +2389,7 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
   const known = new Map((previous || []).map(episode => [String(episode.vid), episode]));
   const options = job.preview.options;
   const media = [], metadata = [], pending = [], newEpisodes = [], unlockedEpisodes = [];
-  const lookup = (episodeId, kind) => currentArtifact(job.root, state.getArtifact(source, seriesId, episodeId, kind));
+  const lookup = (episodeId, kind, index) => state.checkedArtifact(job.root, source, seriesId, episodeId, kind, index);
   const current = new Map(detail.episodes.map(episode => [String(episode.vid), episode]));
   const seriesChanged = previous && (known.size !== current.size || [...current].some(([id, item]) => {
     const prior = known.get(id);
@@ -2395,17 +2405,15 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
     const change = prior?.locked ? 'unlocked' : !prior && previous ? 'new' : 'missing';
     if (change === 'new') newEpisodes.push({ episodeId, index });
     if (change === 'unlocked') unlockedEpisodes.push({ episodeId, index });
-    const ready = lookup(episodeId, 'media');
+    const ready = lookup(episodeId, 'media', index);
     const refresh = options.refreshEpisodeMetadata;
     if (options.outputs.includes('media') && !ready) {
       counts[change === 'new' ? 'new' : 'missing']++;
       media.push({ episodeId, index, change });
     } else if (ready) counts.existing++;
     if (options.outputs.includes('metadata')) {
-      const old = state.getArtifact(source, seriesId, episodeId, 'metadata');
-      const combined = old?.representation === 'legacy' && currentArtifact(job.root, old);
       const parts = (options.metadataParts || (source === 'hongguo' ? METADATA_PARTS : ['base']))
-        .filter(part => refresh || !lookup(episodeId, artifactKind(part)) && !(combined && part !== 'base'));
+        .filter(part => refresh || !state.metadataArtifact(job.root, source, seriesId, episodeId, artifactKind(part), index));
       if (parts.length) metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh, parts });
     }
     if (media.at(-1)?.episodeId === episodeId || metadata.at(-1)?.episodeId === episodeId) pending.push([episodeId, index]);
@@ -2425,15 +2433,9 @@ function serviceDownloadBackend(state) {
   const taskHistory = (job, tasks) => {
     const completed = state.completedTaskIds(job.id);
     const delivered = state.completedTaskMetadata(job.id);
-    const work = job.origin?.type === 'outputs' ? [] : state.metadataWorkForBatch?.(job.id) || [];
-    const bySeries = new Map();
-    for (const item of work) {
-      if (!item.episode) continue;
-      if (!bySeries.has(item.series)) bySeries.set(item.series, new Map());
-      bySeries.get(item.series).set(item.episode, item);
-    }
     return tasks.map(task => {
-      const current = bySeries.get(String(task.hongguoInfo?.series_id))?.get(String(task.hongguoInfo?.vid));
+      const { series_id, vid } = task.hongguoInfo || {};
+      const current = series_id && vid && state.getMetadataWork(job.id, String(series_id), String(vid));
       const metadata = (current && legacyMetadataProgress(current)) || delivered.get(task.id);
       if (task.status !== 'completed' && hasHistoricalCompletion(state, job.id, completed, task)) {
         return { id: task.id, hongguoInfo: task.hongguoInfo, status: 'completed', historicalCompletion: true, metadata };
@@ -2442,21 +2444,22 @@ function serviceDownloadBackend(state) {
     });
   };
   const held = task => !task.historicalCompletion && batchTaskHeld(task) && (task.resumeAfterRestart || task.retryAt || isTaskInFlight(task));
-  const summarizeJob = (job, tasks, series) => {
+  const summarizeJob = (job, series) => {
+    const programs = state.seriesTasks(job.id);
     const counts = { queued: 0, downloading: 0, completed: 0, retrying: 0, failed: 0, held: 0 };
     const metadataCounts = { pending: 0, completed: 0, failed: 0, unknown: 0, skipped: 0 };
-    for (const task of tasks) {
-      if (held(task)) counts.held++;
-      else if (task.status === 'completed' || task.status === 'downloading') counts[task.status]++;
-      else if (task.retryAt) counts.retrying++;
-      else if (task.status === 'pending') counts.queued++;
-      else if (task.status === 'failed' || task.status === 'stopped') counts.failed++;
-      if (task.status === 'completed') {
-        const metadata = task.metadata?.status;
-        if (!metadata) metadataCounts.unknown++;
-        else if (metadata === 'completed' || metadata === 'failed' || metadata === 'skipped') metadataCounts[metadata]++;
-        else metadataCounts.pending++;
-      }
+    let episodeTotal = 0;
+    for (const { media } of programs.values()) {
+      if (!media) continue;
+      const statuses = media.episodeStatuses;
+      counts.queued += statuses.pending || 0;
+      counts.downloading += (statuses.running || 0) + (statuses.downloading || 0);
+      counts.completed += statuses.completed || 0;
+      counts.retrying += media.retrying;
+      counts.failed += (statuses.failed || 0) + (statuses.stopped || 0);
+      counts.held += media.held;
+      episodeTotal += Object.values(statuses).reduce((sum, count) => sum + count, 0);
+      for (const field of Object.keys(metadataCounts)) metadataCounts[field] += media.delivery?.[field] || 0;
     }
     const items = state.countItems(job.id);
     const seriesTotal = items.pending + items.submitted + items.failed;
@@ -2477,61 +2480,45 @@ function serviceDownloadBackend(state) {
       else if (metadataCounts.failed) deliveryStatus = 'completed_with_errors';
     } else if (status === 'completed_with_errors' && metadataCounts.pending) deliveryStatus = 'running';
     return { id: job.id, ...scope, items, seriesTotal, quality: job.quality, createdAt: job.createdAt, phase: job.phase,
-      status, counts, deliveryStatus, metadataCounts, episodeTotal: tasks.length, tasks: state.batchTasks?.(job.id) };
+      status, counts, deliveryStatus, metadataCounts, episodeTotal, tasks: state.batchTasks(job.id, programs) };
   };
-  function summarizeOutputs(job, tasks) {
-    const bySeries = new Map();
-    for (const task of tasks) {
-      const id = String(task.hongguoInfo?.series_id);
-      const matches = bySeries.get(id) || [];
-      matches.push(task);
-      bySeries.set(id, matches);
-    }
-    const stateOf = statuses => statuses.some(value => value === 'running') ? 'running'
-      : statuses.some(value => value === 'completed_with_errors') ? 'completed_with_errors' : 'completed';
+  const publicTasks = (tasks = {}) => Object.fromEntries(Object.entries(tasks).map(([type,
+    { episodeStatuses, delivery, deliveryError, deliveryRetryAt, seriesMetadataStatus, held, retrying, error, ...task }]) =>
+    [type, { ...task, ...(error && { error: safeErrorText(error) }) }]));
+  function summarizeOutputs(job, { summaryOnly = false } = {}) {
+    const programs = state.seriesTasks(job.id);
+    const stateOf = statuses => statuses.includes('running') ? 'running'
+      : statuses.includes('completed_with_errors') ? 'completed_with_errors' : 'completed';
+    const isActive = task => ['pending', 'retry', 'running'].includes(task?.status);
+    const hasErrors = task => ['partial', 'failed'].includes(task?.status);
+    const diagnostics = (error, retryAt) => ({ ...(error && { error: safeErrorText(error) }), ...(retryAt && { retryAt }) });
     const series = state.listBatchItems(job.id, -1, 0).map(({ item, status: admission, error }) => {
       const { seriesId, source } = item;
       const plan = state.outputPlan(job.id, seriesId);
-      const tasks = bySeries.get(seriesId) || [];
-      const row = { source, seriesId, status: 'running' };
-      const diagnostics = (error, retryAt) => ({
-        ...(error && { error: safeErrorText(error) }), ...(retryAt && { retryAt }),
-      });
+      const tasks = programs.get(seriesId) || {};
+      const row = { source, seriesId, tasks: publicTasks(tasks) };
       const admissionError = admission === 'failed' ? error || '剧目目录无法确认' : null;
       if (job.origin.outputs.includes('media')) {
-        const failures = tasks.filter(task => ['failed', 'stopped'].includes(task.status) && !task.retryAt && !held(task));
-        const completed = tasks.filter(task => task.status === 'completed').length;
-        const waiting = tasks.find(task => task.retryAt);
-        const retryAt = waiting?.retryAt || (job.retrySeries === seriesId ? job.retryAt : null);
-        const target = plan?.mediaTotal ?? null;
-        const failure = admissionError || failures[0]?.error || (plan?.mediaChanged ? '部分目标分集已变更' : null);
-        const status = admissionError ? 'completed_with_errors' : admission === 'pending' ||
-          tasks.some(task => task.retryAt || ['pending', 'downloading'].includes(task.status))
-          ? 'running' : failure || completed < target ? 'completed_with_errors' : 'completed';
-        row.media = { status, targetEpisodes: target, completedEpisodes: completed,
-          ...(failures.length && { failedEpisodes: failures.length }),
-          ...diagnostics(failure || waiting?.error || (retryAt && job.error), retryAt) };
+        const media = tasks.media;
+        const failed = media?.failed || 0;
+        const status = admissionError ? 'completed_with_errors' : admission === 'pending' || isActive(media) ? 'running'
+          : hasErrors(media) ? 'completed_with_errors' : 'completed';
+        row.media = { status, targetEpisodes: plan?.mediaTotal ?? null, completedEpisodes: media?.completed || 0,
+          ...(failed && { failedEpisodes: failed }), ...diagnostics(admissionError || media?.error, media?.retryAt) };
       }
       if (job.origin.outputs.includes('metadata')) {
-        const jobs = state.metadataWork({ batch: job.id, series: seriesId });
-        const whole = jobs.find(item => !item.episode);
-        const episodes = jobs.filter(item => item.episode);
-        const parts = Object.fromEntries(METADATA_PARTS.map(part => [part, {}]));
-        for (const item of episodes) {
-          for (const [part, step] of Object.entries(metadataParts(item))) {
-            const totals = parts[part];
-            totals[step.status] = (totals[step.status] || 0) + 1;
-          }
-        }
-        const waiting = jobs.find(item => item.status === 'retry');
-        const failed = jobs.filter(item => item.status === 'failed');
-        const running = jobs.some(item => item.status === 'pending' || item.status === 'retry');
-        const status = running || (!plan && !admissionError) ? 'running'
-          : failed.length || plan?.metadataChanged || (!plan && admissionError) ? 'completed_with_errors' : 'completed';
-        row.metadata = { status, parts, ...(whole && { seriesMetadataStatus: whole.status }),
-          targetEpisodes: plan?.metadataTotal ?? null, completedEpisodes: episodes.filter(item => item.status === 'completed').length,
-          ...diagnostics(failed[0]?.error || waiting?.error || (plan?.metadataChanged && '部分目标分集已变更')
-            || (!plan && admissionError), waiting?.retry_at) };
+        const { metadata, comments, danmaku } = tasks;
+        const parts = { base: metadata?.episodeStatuses || {}, comments: comments?.episodeStatuses || {}, danmaku: danmaku?.episodeStatuses || {} };
+        const delivery = metadata || comments || danmaku;
+        const stages = [metadata, comments, danmaku];
+        const failed = stages.find(hasErrors);
+        const waiting = stages.find(task => task?.retryAt);
+        const status = stages.some(isActive) || (!plan && !admissionError) ? 'running'
+          : failed || plan?.metadataChanged || (!plan && admissionError) ? 'completed_with_errors' : 'completed';
+        row.metadata = { status, parts, ...(delivery?.seriesMetadataStatus && { seriesMetadataStatus: delivery.seriesMetadataStatus }),
+          targetEpisodes: plan?.metadataTotal ?? null, completedEpisodes: delivery?.delivery?.completed || 0,
+          ...diagnostics(delivery?.deliveryError || failed?.error || waiting?.error || (!plan && admissionError),
+            delivery?.deliveryRetryAt || waiting?.retryAt) };
       }
       row.status = stateOf([row.media?.status, row.metadata?.status]);
       return row;
@@ -2539,8 +2526,8 @@ function serviceDownloadBackend(state) {
     return { jobId: job.id, status: stateOf(series.map(item => item.status)),
       counts: { totalSeries: series.length, completedSeries: series.filter(item => item.status === 'completed').length,
         seriesWithErrors: series.filter(item => item.status === 'completed_with_errors').length },
-      series, tasks: state.batchTasks?.(job.id),
-      ...(job.preview && { preview: { ...job.preview, series: state.outputPreviews(job.preview.id) } }),
+      series, tasks: state.batchTasks(job.id, programs),
+      ...(!summaryOnly && job.preview && { preview: { ...job.preview, series: state.outputPreviews(job.preview.id) } }),
     };
   }
   function finishArtifactDeletion(row) {
@@ -2807,26 +2794,26 @@ function serviceDownloadBackend(state) {
     listJobs(options) {
       const { batches, nextBefore } = state.listServiceBatches(options);
       if (!batches.length) return { jobs: [], nextBefore };
-      const taskIndex = indexDurableBatchTasks();
       const seriesById = new Map(seriesRegistry.map(series => [series.series_id, series]));
       const jobs = batches.map(job => {
-        const tasks = taskHistory(job, tasksFor(job, taskIndex));
         if (job.origin.type === 'outputs') {
-          const { series: _series, preview: _preview, ...summary } = summarizeOutputs(job, tasks);
+          const { series: _series, ...summary } = summarizeOutputs(job, { summaryOnly: true });
           return { id: job.id, ...summary };
         }
-        return summarizeJob(job, tasks, seriesById.get(job.origin.seriesId));
+        return summarizeJob(job, seriesById.get(job.origin.seriesId));
       });
       return { jobs, nextBefore };
     },
     getJobSeries(id, { offset, limit }) {
       const job = lookup(id);
       const rows = state.listBatchItems(id, limit + 1, offset);
+      const programs = state.seriesTasks(id);
       const seriesById = new Map(seriesRegistry.map(series => [series.series_id, series]));
       const series = rows.slice(0, limit).map(({ item, status, error }) => {
         const { seriesId } = item;
         const title = item.title && item.title !== seriesId ? item.title : seriesById.get(seriesId)?.series_title || seriesId;
         return { seriesId, title, source: item.source || job.origin.source || job.origin.request?.source || 'hongguo', status,
+          tasks: publicTasks(programs.get(seriesId)),
           ...(error && { error: safeErrorText(error) }) };
       });
       return { id, series, nextOffset: rows.length > limit ? offset + limit : null };
@@ -2834,18 +2821,18 @@ function serviceDownloadBackend(state) {
     getJob(id, { offset = 0, limit } = {}) {
       const job = lookup(id);
       if (!job) return null;
-      if (job.origin.type === 'outputs') return summarizeOutputs(job, taskHistory(job, tasksFor(job)));
+      if (job.origin.type === 'outputs') return summarizeOutputs(job);
       const seriesId = job.origin.seriesId;
       const series = seriesRegistry.find(item => item.series_id === seriesId);
-      const tasks = taskHistory(job, tasksFor(job));
-      const summary = summarizeJob(job, tasks, series);
+      const tasks = tasksFor(job);
+      const summary = summarizeJob(job, series);
       const category = summary.type === 'category';
       if (!category) tasks.sort((a, b) => a.hongguoInfo?.vid_index - b.hongguoInfo?.vid_index);
       const failure = state.failedItems(id, 1, 0)[0];
       const error = job.scan?.error || failure?.error || job.error || batchRunnerError || storageError?.error;
       const episodeLimit = limit ?? (category ? 100 : tasks.length);
       const nextOffset = offset + episodeLimit < tasks.length ? offset + episodeLimit : null;
-      const episodes = tasks.slice(offset, offset + episodeLimit).map(task => ({
+      const episodes = taskHistory(job, tasks.slice(offset, offset + episodeLimit)).map(task => ({
         ...(category && { seriesId: task.hongguoInfo?.series_id, title: task.hongguoInfo?.series_title }),
         index: task.hongguoInfo?.vid_index, status: held(task) ? (job.cancelledAt ? 'cancelled' : 'paused') : task.status,
         ...(task.status === 'completed' && !task.historicalCompletion && { fileId: task.id, actualQuality: task.actualQuality || null }),

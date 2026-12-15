@@ -13,6 +13,7 @@ function relativeArtifactPath(root, file) {
 
 function inspectFile(root, relativePath) {
   const file = path.join(root, relativePath);
+  if (relativeArtifactPath(root, file) !== relativePath) throw new Error('成品相对路径无效');
   const realRoot = fs.realpathSync(root);
   if (fs.realpathSync(file) !== path.join(realRoot, relativePath)) throw new Error('成品路径含符号链接');
   const stat = fs.lstatSync(file, { bigint: true });
@@ -37,6 +38,17 @@ function currentArtifact(root, row) {
     const recorded = JSON.parse(row.identity);
     return size === row.size && Object.keys(identity).every(key => identity[key] === recorded[key]);
   } catch { return false; }
+}
+
+function legacyDiscussionReady(root, row, part) {
+  if (!row || row.representation !== 'legacy' || !row.episode_id) return null;
+  try {
+    const { discussionComplete, validateEpisodeSidecar } = require('./download-metadata');
+    const data = JSON.parse(fs.readFileSync(path.join(root, row.relative_path), 'utf8'));
+    validateEpisodeSidecar(data, { source: row.source, series_id: row.series_id,
+      episode_id: row.episode_id, index: row.episode_index }, 'episode');
+    return discussionComplete(part, data[part]) ? row : null;
+  } catch { return null; }
 }
 
 function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
@@ -76,4 +88,4 @@ function deleteArtifactFile(root, row) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-module.exports = { artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts };
+module.exports = { artifactRecord, currentArtifact, legacyDiscussionReady, deleteArtifactFile, episodeArtifacts };

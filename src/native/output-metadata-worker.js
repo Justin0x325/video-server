@@ -43,7 +43,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
 
   async function publishSeries(row, input, check) {
     const { source, refresh } = input;
-    if (!refresh && currentArtifact(root, state.getArtifact(source, row.series, '', 'metadata'))) return { artifacts: [] };
+    if (!refresh && state.checkedArtifact(root, source, row.series, '', 'metadata')) return { artifacts: [] };
     if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
     const basename = downloadIdName(row.series);
     const directory = await outputDirectory(root, input.directory || path.join(root, basename));
@@ -64,14 +64,13 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     const { source, episode, refresh } = input;
     const refreshPart = refresh && (!input.parts || input.parts.includes(part));
     const record = state.getArtifact(source, row.series, row.episode, 'metadata');
-    const existing = part === 'base' ? record : state.getArtifact(source, row.series, row.episode, part);
     const index = Number(episode.vid_index);
-    if (!refreshPart && existing?.episode_index === index && currentArtifact(root, existing)
-      && existing.representation === 'split') return { artifacts: [] };
+    if (!refreshPart && state.metadataArtifact(root, source, row.series, row.episode, artifactKind(part), index))
+      return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
     const namedVideo = idEpisodeFilename(episode.vid_index, row.episode);
-    const baseFile = record?.status === 'ready' && record.episode_index === index ? path.join(root, record.relative_path)
+    const baseFile = ['ready','invalid'].includes(record?.status) && record.episode_index === index ? path.join(root, record.relative_path)
       : input.baseFile || path.join(input.directory || path.join(root, downloadIdName(row.series)), namedVideo.replace(/\.mp4$/, '_metadata.json'));
     await outputDirectory(root, path.dirname(baseFile));
     const ids = { series_id: row.series, source, episode_id: row.episode, index };
@@ -79,14 +78,29 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       const snapshot = await readSidecar(baseFile);
       validateEpisodeSidecar(snapshot.data, ids, 'episode');
       const migrated = Boolean(snapshot.data?.comments || snapshot.data?.danmaku);
-      return { base: await splitEpisodeSidecar(baseFile, snapshot, check, ids), migrated };
+      const base = await splitEpisodeSidecar(baseFile, snapshot, check, ids);
+      if (migrated || record?.representation === 'legacy') {
+        const valid = [];
+        if ((base.data?.public?.status === 'available' || source !== 'hongguo' && base.data?.public?.status === 'unavailable')
+          && !state.checkedArtifact(root, source, row.series, row.episode, 'metadata', index))
+          valid.push(registered(row, input, 'base', baseFile));
+        for (const discussion of ['comments', 'danmaku']) {
+          const file = episodePartPath(baseFile, discussion);
+          const { data } = await readSidecar(file);
+          validateEpisodeSidecar(data, ids, discussion);
+          if (discussionComplete(discussion, data?.[discussion])
+            && !state.checkedArtifact(root, source, row.series, row.episode, discussion, index)) valid.push(registered(row, input, discussion, file));
+        }
+        if (valid.length) state.registerArtifacts(valid);
+      }
+      return base;
     };
     let preparing = migrations.get(baseFile);
     if (!preparing) {
       preparing = readBase().finally(() => migrations.delete(baseFile));
       migrations.set(baseFile, preparing);
     }
-    const { base, migrated } = await preparing;
+    const base = await preparing;
     const filename = episodePartPath(baseFile, part);
     const snapshot = part === 'base' ? base : await readSidecar(filename);
     validateEpisodeSidecar(snapshot.data, ids, part === 'base' ? 'episode' : part);
@@ -127,18 +141,12 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         }
         doc = episodePartDocument({ ...ids, schema_version: 2 }, part, data);
       }
-      if (JSON.stringify(snapshot.data) !== JSON.stringify(doc)) await writeSidecar(filename, snapshot, doc, check);
+      if ((!result.status || !compatible) && JSON.stringify(snapshot.data) !== JSON.stringify(doc))
+        await writeSidecar(filename, snapshot, doc, check);
       if (result.status === 'partial' && !legacySettled(part, doc[part]))
         throw Object.assign(new Error(result.error || '分集讨论尚未采全'), { partial: true });
     }
     const artifacts = result.status ? [] : [registered(row, input, part, filename)];
-    if (part === 'base' && (migrated || record?.representation === 'legacy')) {
-      for (const discussion of ['comments', 'danmaku']) {
-        const file = episodePartPath(baseFile, discussion);
-        const { data } = await readSidecar(file);
-        if (discussionComplete(discussion, data?.[discussion])) artifacts.push(registered(row, input, discussion, file));
-      }
-    }
     return { ...result, artifacts };
   }
 

@@ -190,6 +190,7 @@ class ServiceTest(unittest.TestCase):
                         self.assertEqual(test_api.main([*single, "--output", str(downloaded)]), 1)
                     media.unlink()
                     media.symlink_to(downloaded)
+                    self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"], [])
                     with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
                         self.assertEqual(test_api.main([*single, "--expect", "404"]), 0)
                         self.assertEqual(test_api.main(single), 1)
@@ -229,6 +230,9 @@ class ServiceTest(unittest.TestCase):
                         self.assertEqual(test_api.main(["--url", f"http://127.0.0.1:{port}", "--endpoint", endpoint,
                                                        "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
             self.assertEqual(file.read_bytes(), content)
+            self.assertTrue(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"][0]["commentsReady"])
+            file.write_bytes(b"broken JSON")
+            self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"], [])
 
 
 class ApiConsoleTest(unittest.TestCase):

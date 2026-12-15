@@ -59,15 +59,30 @@ class LocalArtifacts:
         series_ready = False
         flags = {"media": "mediaReady", "metadata": "metadataReady", "comments": "commentsReady", "danmaku": "danmakuReady"}
         for row in self.read_rows(source, series_id):
-            vid = row["episode_id"]
-            if not vid:
-                series_ready = row["kind"] == "metadata"
+            try:
+                descriptor = self.open_verified(row)
+            except ArtifactError:
                 continue
-            episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
-                                                 **dict.fromkeys(flags.values(), False)})
-            episode[flags[row["kind"]]] = True
-            if row["kind"] == "metadata" and self.is_combined(row):
-                episode["commentsReady"] = episode["danmakuReady"] = True
+            with os.fdopen(descriptor, "rb") as stream:
+                vid = row["episode_id"]
+                if not vid:
+                    series_ready = row["kind"] == "metadata"
+                    continue
+                combined = None
+                if self.is_combined(row):
+                    try:
+                        combined = self.legacy_document(stream)
+                    except ArtifactError:
+                        continue
+                if row["kind"] not in flags:
+                    continue
+                episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
+                                                     **dict.fromkeys(flags.values(), False)})
+                episode[flags[row["kind"]]] = True
+                if combined is not None:
+                    for part in ("comments", "danmaku"):
+                        if self.legacy_part_ready(combined.get(part), part):
+                            episode[flags[part]] = True
         return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready, "episodes": list(episodes.values())}
 
     @contextmanager
@@ -90,42 +105,56 @@ class LocalArtifacts:
             if source != "hongguo" and vid.rsplit(":", 1)[0] != series_id:
                 raise ArtifactError(404, "分集不属于所传剧目")
         rows = self.read_rows(source, series_id, vid, kind)
-        if not rows and kind in {"comments", "danmaku"}:
-            rows = [row for row in self.read_rows(source, series_id, vid, "metadata") if self.is_combined(row)]
-        if not rows:
-            raise ArtifactError(404, "成品未就绪或已下架")
-        row = rows[0]
-        descriptor = self.open_verified(row)
-        with os.fdopen(descriptor, "rb") as stream:
-            if vid and self.is_combined(row):
-                converted = self.legacy_content(stream, kind)
-                yield io.BytesIO(converted), len(converted), "application/json"
-            else:
-                yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
+        if kind in {"comments", "danmaku"}:
+            rows += [row for row in self.read_rows(source, series_id, vid, "metadata") if self.is_combined(row)]
+        for row in rows:
+            try:
+                descriptor = self.open_verified(row)
+            except ArtifactError:
+                continue
+            with os.fdopen(descriptor, "rb") as stream:
+                if vid and self.is_combined(row):
+                    converted = self.legacy_content(stream, kind)
+                    yield io.BytesIO(converted), len(converted), "application/json"
+                else:
+                    yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
+                return
+        raise ArtifactError(404, "成品未就绪或已下架")
 
     @staticmethod
     def is_combined(row):
         return row["kind"] == "metadata" and ("representation" not in row.keys() or row["representation"] == "legacy")
 
     @staticmethod
-    def legacy_content(stream, kind):
+    def legacy_document(stream):
         try:
             data = json.load(stream)
             if not isinstance(data, dict) or data.get("kind") != "episode":
                 raise ValueError()
-            if kind == "metadata":
-                for part in ("comments", "danmaku"):
-                    data.pop(part, None)
-            else:
-                part = data[kind]
-                if part.get("status") != "available" or (kind == "comments"
-                        and (part.get("source") != "official" or part.get("stop_reason") != "source_end")) or (kind == "danmaku"
-                        and (part.get("truncated") or part.get("stop_reason") not in {"source_end", "timeline_end"})):
-                    raise ValueError()
-                fields = ("schema_version", "series_id", "source", "episode_id", "index", "fetched_at")
-                data = {**{field: data.get(field) for field in fields}, "kind": kind, kind: part}
-        except (AttributeError, KeyError, ValueError) as error:
+        except ValueError as error:
             raise ArtifactError(404, "成品未就绪或无法读取") from error
+        return data
+
+    @staticmethod
+    def legacy_part_ready(part, kind):
+        if not isinstance(part, dict) or part.get("status") != "available":
+            return False
+        if kind == "comments":
+            return part.get("source") == "official" and part.get("stop_reason") == "source_end"
+        return not part.get("truncated") and part.get("stop_reason") in {"source_end", "timeline_end"}
+
+    @classmethod
+    def legacy_content(cls, stream, kind):
+        data = cls.legacy_document(stream)
+        if kind == "metadata":
+            for part in ("comments", "danmaku"):
+                data.pop(part, None)
+        else:
+            part = data.get(kind)
+            if not cls.legacy_part_ready(part, kind):
+                raise ArtifactError(404, "成品未就绪或无法读取")
+            fields = ("schema_version", "series_id", "source", "episode_id", "index", "fetched_at")
+            data = {**{field: data.get(field) for field in fields}, "kind": kind, kind: part}
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def open_verified(self, row):

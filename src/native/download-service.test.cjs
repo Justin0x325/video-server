@@ -202,6 +202,12 @@ test('history and batch detail keep an old completion when the same episode is d
     return { status: response.status, body: await response.json() };
   };
   const get = request;
+  const beforePersist = (await get(`/${replacement}`)).body;
+  assert.equal(beforePersist.counts.queued, 1);
+  assert.equal(beforePersist.counts.downloading, 0);
+  state.tasks.update([redownload]);
+  const programs = (await get(`/${replacement}/series`)).body.series;
+  assert.equal(programs[0].tasks.media.running, 1);
   const history = (await get('')).body.jobs;
   assert.deepEqual(history.map(job => [job.id, job.status, job.counts.completed, job.counts.downloading]), [
     [replacement, 'running', 0, 1], [shared, 'completed', 1, 0], [original, 'completed', 1, 0],
@@ -209,9 +215,11 @@ test('history and batch detail keep an old completion when the same episode is d
   assert.deepEqual((await get(`/${original}`)).body.episodes, [{ index: 1, status: 'completed' }]);
   assert.equal((await get(`/${original}/files/${task.id}`)).status, 404);
   Object.assign(redownload, { status: 'failed', error: 'replacement failed' });
+  state.tasks.update([redownload]);
   assert.equal((await get(`/${replacement}`)).body.status, 'completed_with_errors');
   assert.equal((await get(`/${original}`)).body.status, 'completed');
   Object.assign(redownload, { status: 'completed', metadata: { status: 'pending' } });
+  state.tasks.update([redownload]);
   const downloaded = (await get(`/${replacement}`)).body;
   assert.equal(downloaded.status, 'completed');
   assert.equal(downloaded.deliveryStatus, 'downloaded');
@@ -221,22 +229,17 @@ test('history and batch detail keep an old completion when the same episode is d
   redownload.metadata = { status: 'pending', stage: 'details' };
   assert.equal((await get(`/${replacement}`)).body.episodes[0].metadataStage, 'details');
   redownload.metadata = { status: 'completed' };
+  state.tasks.update([redownload]);
   const complete = (await get(`/${replacement}`)).body;
   assert.equal(complete.deliveryStatus, 'completed');
   assert.equal(complete.metadataCounts.completed, 1);
   assert.equal(complete.episodes[0].metadataStage, undefined);
   redownload.metadata = { status: 'skipped', reason: 'video_missing' };
-  const skipped = (await get(`/${replacement}`)).body;
-  assert.equal(skipped.status, 'completed');
-  assert.equal(skipped.deliveryStatus, 'completed');
-  assert.equal(skipped.metadataCounts.skipped, 1);
-  assert.equal(skipped.metadataCounts.failed, 0);
-  assert.equal(skipped.episodes[0].metadataSkipReason, 'video_missing');
-  delete redownload.metadata;
-  const legacy = (await get(`/${replacement}`)).body;
-  assert.equal(legacy.metadataCounts.unknown, 1);
-  assert.equal(legacy.metadataCounts.pending, 0);
-  assert.equal(legacy.deliveryStatus, 'completed');
+  state.tasks.update([redownload]);
+  const recorded = (await get(`/${replacement}`)).body;
+  assert.equal(recorded.deliveryStatus, 'completed');
+  assert.equal(recorded.metadataCounts.completed, 1);
+  assert.equal(recorded.metadataCounts.failed, 0);
 
   redownload.metadata = { status: 'completed' };
   state.tasks.update([redownload]);

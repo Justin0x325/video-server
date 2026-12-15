@@ -209,3 +209,23 @@ test('unsupported discussion reaches skipped without delaying third-party base d
     runtime.tasks('source-unsupported').danmaku.skipped === 1);
   assert.equal(runtime.lookups(), 0, 'the verified directory already supplied base fields');
 });
+
+test('a partial refresh leaves the previously verified discussion file available', async t => {
+  let refreshing = false;
+  const runtime = await setup(t, {
+    comments: async () => commentsDone,
+    danmaku: async () => refreshing
+      ? { success: true, truncated: true, stop_reason: 'page_limit', items: [{ id: 'new', time: 3, text: 'partial' }] }
+      : danmakuDone,
+  });
+  runtime.plan('complete', ['danmaku']);
+  await until(() => runtime.tasks('complete').danmaku.completed === 1);
+  const previous = runtime.key('danmaku');
+  const file = path.join(runtime.root, previous.relative_path);
+  const contents = await fs.readFile(file, 'utf8');
+  refreshing = true;
+  runtime.plan('partial-refresh', ['danmaku'], [{ ...input, refresh: true, legacy: true }]);
+  await until(() => runtime.tasks('partial-refresh').danmaku.status === 'partial');
+  assert.equal(await fs.readFile(file, 'utf8'), contents);
+  assert.ok(currentArtifact(runtime.root, runtime.key('danmaku')));
+});

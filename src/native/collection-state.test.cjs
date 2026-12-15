@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+const { artifactRecord } = require('./artifact-files');
+const { openDownloadState } = require('./download-state');
+
+const first = '7609630308928867352';
+const second = '7609630308928867353';
+const episode = '7609630308928867360';
+const source = 'hongguo';
+const episodeInput = { source, episodeId: episode, episode: { vid_index: 1 } };
+const seriesInput = { source, episodeId: '' };
+
+function setup(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-collection-'));
+  const database = path.join(root, 'state.sqlite');
+  let state = openDownloadState(database);
+  t.after(() => { state.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  function batch(id, programs = [first], outputs = ['media', 'metadata']) {
+    const job = { id, root, run: id, phase: 'submit', trackEpisodes: true, origin: { type: 'outputs', outputs } };
+    state.createBatch(job, programs.map(seriesId => ({ item: { source, seriesId } })));
+    return job;
+  }
+  function save(series, vid, kind, data, representation = 'split', register = true) {
+    const file = path.join(root, `${series}-${vid}-${kind}.json`);
+    fs.writeFileSync(file, JSON.stringify(data));
+    const record = { ...artifactRecord(root, file, { seriesId: series, episodeId: vid, kind, index: vid ? 1 : null }), representation };
+    if (register) state.registerArtifacts([record]);
+    return { file, record };
+  }
+  function read(sql, ...params) {
+    const db = new DatabaseSync(database, { readOnly: true });
+    try { return db.prepare(sql).all(...params).map(row => ({ ...row })); }
+    finally { db.close(); }
+  }
+  function reopen() { state.close(); state = openDownloadState(database); }
+  return { root, database, batch, save, read, reopen, get state() { return state; } };
+}
+
+const episodeDocument = series_id => ({ kind: 'episode', source, series_id, episode_id: episode, index: 1, public: { status: 'available' } });
+const comments = { status: 'available', source: 'official', stop_reason: 'source_end', items: [] };
+const danmaku = { status: 'available', stop_reason: 'timeline_end', truncated: false, items: [] };
+
+function workItems(runtime, batch) {
+  return runtime.read(`SELECT series_id,data_type,target_scope,episode_id,status FROM collection_work_items
+    WHERE batch_id=? ORDER BY series_id,data_type,target_scope,episode_id`, batch);
+}
+
+function settleAdmission(state, batch, seriesId, task, kind) {
+  state.commitItem(batch, { item: { source, seriesId }, status: 'submitted', offset: 1 },
+    [task.id], kind === 'existing' ? 0 : 1, [{ taskId: task.id, kind }]);
+}
+
+test('persisted program tasks represent whole-program metadata and each missing episode target', t => {
+  const runtime = setup(t);
+  const { state } = runtime;
+  runtime.batch('mixed', [first, second]);
+  const { record: localVideo } = runtime.save(first, episode, 'media', 'locally verified');
+  runtime.save(first, '', 'metadata', { source, kind: 'series', series_id: first });
+  runtime.save(first, episode, 'metadata', episodeDocument(first));
+  runtime.save(second, episode, 'metadata', { ...episodeDocument(second), comments, danmaku }, 'legacy');
+  for (const series of [first, second])
+    state.planOutputs('mixed', series, { mediaTotal: 1, metadataTotal: 1 }, [seriesInput, episodeInput]);
+  const taskFor = (id, series, status, admission) => ({ id, status, downloadAttempt: id, desktopBatchId: 'mixed',
+    desktopBatchRun: 'mixed', desktopBatchAdmission: admission, hongguoInfo: { series_id: series, vid: episode, vid_index: 1 } });
+  const local = taskFor('local', first, 'completed', 'existing');
+  const remote = taskFor('remote', second, 'pending', 'download');
+  state.tasks.update([local, remote], [], [localVideo]);
+  settleAdmission(state, 'mixed', first, local, 'existing');
+  settleAdmission(state, 'mixed', second, remote, 'download');
+  assert.deepEqual(workItems(runtime, 'mixed'), [
+    { series_id: first, data_type: 'comments', target_scope: 'episode', episode_id: episode, status: 'pending' },
+    { series_id: first, data_type: 'danmaku', target_scope: 'episode', episode_id: episode, status: 'pending' },
+    { series_id: second, data_type: 'media', target_scope: 'episode', episode_id: episode, status: 'pending' },
+    { series_id: second, data_type: 'metadata', target_scope: 'series', episode_id: '', status: 'pending' },
+  ]);
+  const persisted = runtime.read('SELECT series_id,data_type,status,progress FROM series_tasks WHERE batch_id=? ORDER BY series_id,data_type', 'mixed');
+  assert.equal(persisted.length, 8);
+  assert.equal(state.seriesTasks('mixed').get(first).metadata.completed, 2);
+  assert.equal(state.seriesTasks('mixed').get(first).media.completed, 1);
+  assert.equal(state.seriesTasks('mixed').get(second).comments.completed, 1);
+  assert.equal(state.batchTasks('mixed').media.pending, 1);
+
+  const { record: downloaded } = runtime.save(second, episode, 'media', 'freshly verified', 'split', false);
+  state.tasks.update([{ ...remote, status: 'completed' }], [], [downloaded]);
+  const durable = runtime.read('SELECT status,progress FROM series_tasks WHERE batch_id=? AND series_id=? AND data_type=?', 'mixed', second, 'media')[0];
+  assert.equal(durable.status, 'completed');
+  assert.equal(JSON.parse(durable.progress).completed, 1);
+});
+
+test('work changes persist immediately, restore independent checkpoints, and leave other batches isolated', t => {
+  const runtime = setup(t);
+  const job = runtime.batch('first', [first], ['metadata']);
+  runtime.batch('other', [first], ['metadata']);
+  for (const id of [job.id, 'other']) runtime.state.planOutputs(id, first, { metadataTotal: 1 }, [episodeInput]);
+  const comment = runtime.state.nextMetadataPart('comments');
+  runtime.state.metadataCheckpoint(comment, 'comments', { cursor: 'second-page' });
+  const retryAt = Date.now() + 10_000;
+  runtime.state.saveMetadataPart(comment, { status: 'retry', attempts: 2, retryAt, error: 'temporary' });
+  const base = runtime.state.nextMetadataPart('base');
+  assert.throws(() => runtime.state.saveMetadataPart(base, { status: 'completed' }), /未通过校验/);
+  assert.equal(runtime.state.seriesTasks(job.id).get(first).metadata.completed, 0);
+  const { record } = runtime.save(first, episode, 'metadata', episodeDocument(first), 'split', false);
+  runtime.state.saveMetadataPart(base, { status: 'completed' }, [record]);
+  const dm = runtime.state.nextMetadataPart('danmaku');
+  runtime.state.saveMetadataPart(dm, { status: 'running' });
+  runtime.state.saveBatch({ ...job, paused: true });
+  assert.equal(runtime.state.seriesTasks(job.id).get(first).comments.status, 'paused');
+  assert.equal(runtime.state.seriesTasks('other').get(first).comments.status, 'pending');
+  runtime.reopen();
+  runtime.state.saveBatch(job);
+  const restored = runtime.state.seriesTasks(job.id).get(first);
+  assert.equal(restored.metadata.status, 'completed');
+  assert.equal(restored.danmaku.status, 'pending');
+  assert.equal(restored.comments.status, 'retry');
+  assert.equal(restored.comments.attempts, 2);
+  assert.equal(restored.comments.retryAt, retryAt);
+  assert.deepEqual(runtime.state.metadataCheckpoint(comment, 'comments'), { cursor: 'second-page' });
+  runtime.state.saveBatch({ ...job, cancelledAt: Date.now() });
+  assert.equal(runtime.state.seriesTasks(job.id).get(first).comments.status, 'cancelled');
+  assert.equal(runtime.state.nextMetadataPart('comments').batch, 'other');
+});
+
+test('deleted and changed files are selectively replanned while previous task results stay complete', t => {
+  const runtime = setup(t);
+  const base = runtime.save(first, episode, 'metadata', episodeDocument(first));
+  const cm = runtime.save(first, episode, 'comments', { ...episodeDocument(first), kind: 'comments', comments });
+  runtime.save(first, episode, 'danmaku', { ...episodeDocument(first), kind: 'danmaku', danmaku });
+  runtime.batch('prior', [first], ['metadata']);
+  runtime.state.planOutputs('prior', first, { metadataTotal: 1 }, [episodeInput]);
+  assert.equal(workItems(runtime, 'prior').length, 0);
+  fs.writeFileSync(base.file, 'corrupt JSON');
+  fs.unlinkSync(cm.file);
+  runtime.batch('repair', [first], ['metadata']);
+  runtime.state.planOutputs('repair', first, { metadataTotal: 1 }, [episodeInput]);
+  assert.deepEqual(workItems(runtime, 'repair').map(row => row.data_type), ['comments', 'metadata']);
+  assert.equal(runtime.state.getArtifact(source, first, episode, 'metadata').status, 'invalid');
+  assert.equal(runtime.state.getArtifact(source, first, episode, 'comments').status, 'invalid');
+  assert.equal(runtime.state.getArtifact(source, first, episode, 'danmaku').status, 'ready');
+  assert.equal(runtime.state.seriesTasks('prior').get(first).metadata.completed, 1);
+  assert.equal(runtime.state.seriesTasks('repair').get(first).danmaku.completed, 1);
+});
+
+test('phase-two migration preserves historical media, metadata states and checkpoints on repeated opens', t => {
+  const runtime = setup(t);
+  const job = runtime.batch('history', [first]);
+  const task = { id: 'historical-media', status: 'completed', hongguoInfo: { series_id: first, vid: episode, vid_index: 1 } };
+  const checkpoint = JSON.stringify({ cursor: 'last-completed-page' });
+  const old = new DatabaseSync(runtime.database);
+  try {
+    old.exec('BEGIN; DELETE FROM initialized WHERE id=5; DELETE FROM collection_work_items; DELETE FROM series_tasks;');
+    old.prepare('INSERT INTO download_tasks VALUES (?,?)').run(task.id, JSON.stringify(task));
+    old.prepare('INSERT INTO download_batch_tasks VALUES (?,?)').run(job.id, task.id);
+    old.prepare('INSERT INTO download_batch_task_completions(batch,task) VALUES (?,?)').run(job.id, task.id);
+    old.prepare('UPDATE download_batch_items SET status=? WHERE batch=?').run('submitted', job.id);
+    old.prepare('INSERT INTO output_metadata(batch,series,episode,payload) VALUES (?,?,?,?)')
+      .run(job.id, first, episode, JSON.stringify(episodeInput));
+    for (const [part, status] of [['base', 'completed'], ['comments', 'failed'], ['danmaku', 'running']]) {
+      old.prepare('INSERT INTO output_metadata_work(batch,series,episode,part,status,attempts,retry_at) VALUES (?,?,?,?,?,?,?)')
+        .run(job.id, first, episode, part, status, part === 'comments' ? 3 : 0, 0);
+    }
+    old.prepare('INSERT INTO output_checkpoints VALUES (?,?,?,?,?)').run(job.id, first, episode, 'danmaku', checkpoint);
+    old.exec('COMMIT');
+  } finally { old.close(); }
+  for (let pass = 0; pass < 2; pass++) {
+    runtime.reopen();
+    const migrated = runtime.state.seriesTasks(job.id).get(first);
+    assert.equal(migrated.media.status, 'completed', 'a historical result survives removal of the file');
+    assert.equal(runtime.state.getArtifact(source, first, episode, 'media'), undefined);
+    assert.equal(migrated.metadata.status, 'completed');
+    assert.equal(migrated.comments.status, 'failed');
+    assert.equal(migrated.comments.attempts, 3);
+    assert.equal(migrated.danmaku.status, 'pending');
+    assert.deepEqual(runtime.state.metadataCheckpoint(runtime.state.nextMetadataPart('danmaku'), 'danmaku'), JSON.parse(checkpoint));
+    assert.equal(workItems(runtime, job.id).length, 4);
+    assert.equal(runtime.read('SELECT COUNT(*) AS n FROM output_metadata_work WHERE batch=?', job.id)[0].n, 3);
+  }
+});
