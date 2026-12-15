@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const fs = require('node:fs/promises');
+const { realpathSync } = require('node:fs');
 const path = require('node:path');
 const { readSeriesMetadata } = require('./service-metadata');
 const { fetchAppEpisodeDetails } = require('./hongguo');
@@ -7,7 +8,7 @@ const { fetchEpisodeComments, fetchDanmaku } = require('./danmaku');
 const { buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
   episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete, legacyComments } = require('./download-metadata');
 const { downloadIdName, idEpisodeFilename } = require('./download-names');
-const { artifactRecord, currentArtifact } = require('./artifact-files');
+const { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact } = require('./artifact-files');
 const { METADATA_PARTS, artifactKind } = require('./download-state');
 const { probeDownloadedMedia } = require('./media-inspection');
 const { managedRequestOperation, MAX_TIMER_MS } = require('./hongguo-request-scheduler');
@@ -27,7 +28,6 @@ function failureFor(error, attempts) {
 
 function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLegacy, onProgress, runUnproxied = callback => callback(), log = console.warn }) {
   const running = new Map();
-  const migrations = new Map();
   const storageRetry = new Map();
   let timer;
   const held = row => {
@@ -35,79 +35,115 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     return !batch || batch.paused || batch.cancelledAt;
   };
 
-  function registered(row, input, part, file) {
+  function registered(row, input, part, file, collectedAt) {
     const record = artifactRecord(root, file, { seriesId: row.series, episodeId: row.episode,
       index: input.episode ? Number(input.episode.vid_index) : null, kind: artifactKind(part) });
-    return { ...record, representation: 'split' };
+    const receipt = state.metadataCheckpoint(row, part + ':publication');
+    if (receipt?.relativePath === record.relativePath && !sameArtifactFingerprint(receipt, record))
+      throw new Error('元数据成品发布后发生变化');
+    return { ...record, representation: 'split', collectedAt };
+  }
+
+  function publication(row, part, file, ready, collectedAt) {
+    const relativePath = relativeArtifactPath(root, file);
+    return stat => state.metadataCheckpoint(row, part + ':publication',
+      { relativePath, ...artifactFingerprint(stat), ready, collectedAt });
+  }
+
+  function validateSnapshot(row, part, file, snapshot, record) {
+    if (!snapshot.stat) return null;
+    const relativePath = relativeArtifactPath(root, file);
+    const receipt = state.metadataCheckpoint(row, part + ':publication');
+    if (receipt?.relativePath === relativePath && sameArtifactFingerprint(receipt, artifactFingerprint(snapshot.stat))) return receipt;
+    checkMetadataSnapshot(root, file, snapshot, record);
+    return null;
+  }
+
+  function guardPath(file, check) {
+    const directory = path.dirname(file);
+    return () => {
+      check();
+      if (realpathSync(directory) !== path.join(realpathSync(root), path.relative(root, directory)))
+        throw Object.assign(new Error('元数据目录已变化'), { retryable: false });
+    };
   }
 
   async function publishSeries(row, input, check) {
     const { source, refresh } = input;
-    if (!refresh && state.checkedArtifact(root, source, row.series, '', 'metadata')) return { artifacts: [] };
-    if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
+    const ready = state.checkedArtifact(root, source, row.series, '', 'metadata');
+    if (!refresh && ready) return { artifacts: [] };
+    const record = state.getArtifact(source, row.series, '', 'metadata');
     const basename = downloadIdName(row.series);
-    const directory = await outputDirectory(root, input.directory || path.join(root, basename));
-    const file = path.join(directory, input.seriesFilename || basename + '_metadata.json');
+    const file = ['ready', 'invalid'].includes(record?.status) ? path.join(root, record.relative_path)
+      : path.join(input.directory || path.join(root, basename), input.seriesFilename || basename + '_metadata.json');
+    relativeArtifactPath(root, file);
+    await outputDirectory(root, path.dirname(file));
+    const verify = guardPath(file, check);
     const snapshot = await readSidecar(file);
-    if (snapshot.data && (snapshot.data.series_id !== row.series || snapshot.data.source !== source || snapshot.data.kind !== 'series'))
+    if (snapshot.data !== null && (snapshot.data.series_id !== row.series || snapshot.data.source !== source || snapshot.data.kind !== 'series'))
       throw Object.assign(new Error('剧目元数据文件归属不匹配'), { retryable: false });
+    const receipt = validateSnapshot(row, 'base', file, snapshot, record);
+    if (receipt?.ready) return { artifacts: [registered(row, {}, 'base', file, receipt.collectedAt)] };
+    if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
     let document = state.metadataCheckpoint(row, 'document');
     if (!document) {
-      document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail, refresh });
+      document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail, refresh: refresh || !!record && !snapshot.data });
       state.metadataCheckpoint(row, 'document', document);
     }
-    if (JSON.stringify(snapshot.data) !== JSON.stringify(document)) await writeSidecar(file, snapshot, document, check);
-    return { artifacts: [registered(row, {}, 'base', file)] };
+    let collectedAt;
+    if (JSON.stringify(snapshot.data) !== JSON.stringify(document)) {
+      collectedAt = new Date().toISOString();
+      await writeSidecar(file, snapshot, document, verify, publication(row, 'base', file, true, collectedAt));
+    }
+    return { artifacts: [registered(row, {}, 'base', file, collectedAt)] };
   }
 
   async function publishEpisode(row, input, part, check, attemptSignal) {
     const { source, episode, refresh } = input;
     const refreshPart = refresh && (!input.parts || input.parts.includes(part));
-    const record = state.getArtifact(source, row.series, row.episode, 'metadata');
+    const type = artifactKind(part);
     const index = Number(episode.vid_index);
-    if (!refreshPart && state.metadataArtifact(root, source, row.series, row.episode, artifactKind(part), index))
-      return { artifacts: [] };
+    const ready = state.metadataArtifact(root, source, row.series, row.episode, type, index);
+    if (!refreshPart && ready) return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
+    const kind = part === 'base' ? 'episode' : part;
     const namedVideo = idEpisodeFilename(episode.vid_index, row.episode);
-    const baseFile = ['ready','invalid'].includes(record?.status) && record.episode_index === index ? path.join(root, record.relative_path)
+    const baseRecord = state.getArtifact(source, row.series, row.episode, 'metadata');
+    const record = part === 'base' ? baseRecord : state.getArtifact(source, row.series, row.episode, type);
+    const baseFile = ['ready', 'invalid'].includes(baseRecord?.status) && baseRecord.episode_index === index
+      ? path.join(root, baseRecord.relative_path)
       : input.baseFile || path.join(input.directory || path.join(root, downloadIdName(row.series)), namedVideo.replace(/\.mp4$/, '_metadata.json'));
-    await outputDirectory(root, path.dirname(baseFile));
+    const filename = ['ready', 'invalid'].includes(record?.status) && record.episode_index === index
+      ? path.join(root, record.relative_path) : episodePartPath(baseFile, part);
+    relativeArtifactPath(root, filename);
+    await outputDirectory(root, path.dirname(filename));
+    const verify = guardPath(filename, check);
     const ids = { series_id: row.series, source, episode_id: row.episode, index };
-    const readBase = async () => {
-      const snapshot = await readSidecar(baseFile);
-      validateEpisodeSidecar(snapshot.data, ids, 'episode');
-      const migrated = Boolean(snapshot.data?.comments || snapshot.data?.danmaku);
-      const base = await splitEpisodeSidecar(baseFile, snapshot, check, ids);
-      if (migrated || record?.representation === 'legacy') {
-        const valid = [];
-        if ((base.data?.public?.status === 'available' || source !== 'hongguo' && base.data?.public?.status === 'unavailable')
-          && !state.checkedArtifact(root, source, row.series, row.episode, 'metadata', index))
-          valid.push(registered(row, input, 'base', baseFile));
-        for (const discussion of ['comments', 'danmaku']) {
-          const file = episodePartPath(baseFile, discussion);
-          const { data } = await readSidecar(file);
-          validateEpisodeSidecar(data, ids, discussion);
-          if (discussionComplete(discussion, data?.[discussion])
-            && !state.checkedArtifact(root, source, row.series, row.episode, discussion, index)) valid.push(registered(row, input, discussion, file));
-        }
-        if (valid.length) state.registerArtifacts(valid);
+    let snapshot = await readSidecar(filename);
+    validateEpisodeSidecar(snapshot.data, ids, kind);
+    const receipt = validateSnapshot(row, part, filename, snapshot, record);
+    if (receipt?.ready) return { artifacts: [registered(row, input, part, filename, receipt.collectedAt)] };
+    let collectedAt;
+    if (part === 'base' && (snapshot.data?.comments || snapshot.data?.danmaku)) {
+      collectedAt = record?.collected_at ?? null;
+      const basic = baseComplete(snapshot.data, source);
+      snapshot = await splitEpisodeSidecar(filename, snapshot, verify, ids,
+        publication(row, part, filename, basic && !refreshPart, collectedAt));
+      const inherited = basic ? [registered(row, input, 'base', filename, collectedAt)] : [];
+      for (const discussion of ['comments', 'danmaku']) {
+        if (state.getArtifact(source, row.series, row.episode, discussion)) continue;
+        const file = episodePartPath(filename, discussion);
+        const { data } = await readSidecar(file);
+        validateEpisodeSidecar(data, ids, discussion);
+        if (discussionComplete(discussion, data?.[discussion]))
+          inherited.push(registered(row, input, discussion, file));
       }
-      return base;
-    };
-    let preparing = migrations.get(baseFile);
-    if (!preparing) {
-      preparing = readBase().finally(() => migrations.delete(baseFile));
-      migrations.set(baseFile, preparing);
+      if (inherited.length) state.registerArtifacts(inherited);
     }
-    const base = await preparing;
-    const filename = episodePartPath(baseFile, part);
-    const snapshot = part === 'base' ? base : await readSidecar(filename);
-    validateEpisodeSidecar(snapshot.data, ids, part === 'base' ? 'episode' : part);
+    const force = refreshPart || !!record && !snapshot.data;
     const savedPart = snapshot.data?.[part];
-    const baseAvailable = snapshot.data?.public?.status === 'available' ||
-      (source !== 'hongguo' && snapshot.data?.public?.status === 'unavailable');
-    const compatible = part === 'base' ? baseAvailable : discussionComplete(part, savedPart);
+    const compatible = part === 'base' ? baseComplete(snapshot.data, source) : discussionComplete(part, savedPart);
     if (input.legacy && !refreshPart && !compatible && part !== 'base' && legacySettled(part, savedPart))
       return { status: savedPart.status === 'unavailable' ? 'skipped' : 'partial', error: savedPart.reason };
     let result = {};
@@ -120,7 +156,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         const saved = checkpoint('base');
         doc = saved?.kind === 'episode' ? saved : null;
         if (!doc) {
-          const request = { seriesId: row.series, vid: row.episode, signal: attemptSignal, index: ids.index };
+          const request = { seriesId: row.series, vid: row.episode, signal: attemptSignal, index: ids.index, force };
           const basic = oldDocument?.public || saved || (source === 'hongguo'
             ? await loadEpisodePublic(fetchAppEpisodeDetails, request) : { status: 'unavailable', reason: '来源仅提供分集目录' });
           if (source === 'hongguo' && basic.status !== 'available')
@@ -135,18 +171,20 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         }
       } else {
         const data = discussionComplete(part, oldDocument?.[part]) ? oldDocument[part]
-          : await captureDiscussion(row, input, part, savedPart, refreshPart, checkpoint, attemptSignal);
+          : await captureDiscussion(row, input, part, savedPart, force, checkpoint, attemptSignal);
         if (!discussionComplete(part, data)) {
           result = { status: data.status === 'unavailable' ? 'skipped' : 'partial', error: data.reason || data.stop_reason };
         }
         doc = episodePartDocument({ ...ids, schema_version: 2 }, part, data);
       }
-      if ((!result.status || !compatible) && JSON.stringify(snapshot.data) !== JSON.stringify(doc))
-        await writeSidecar(filename, snapshot, doc, check);
+      if ((!result.status || !compatible) && JSON.stringify(snapshot.data) !== JSON.stringify(doc)) {
+        collectedAt = result.status ? null : new Date().toISOString();
+        await writeSidecar(filename, snapshot, doc, verify, publication(row, part, filename, !result.status, collectedAt));
+      }
       if (result.status === 'partial' && !legacySettled(part, doc[part]))
         throw Object.assign(new Error(result.error || '分集讨论尚未采全'), { partial: true });
     }
-    const artifacts = result.status ? [] : [registered(row, input, part, filename)];
+    const artifacts = result.status ? [] : [registered(row, input, part, filename, collectedAt)];
     return { ...result, artifacts };
   }
 
@@ -168,7 +206,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         ? (await probeDownloadedMedia(path.join(root, media.relative_path)).catch(() => null))?.duration_seconds : undefined;
       if (!(seconds > 0)) seconds = undefined;
       if (input.legacy) {
-        result = await fetchDanmaku({ seriesId: row.series, vid: row.episode, signal, durationSeconds: seconds, fresh: !!previous });
+        result = await fetchDanmaku({ seriesId: row.series, vid: row.episode, signal, durationSeconds: seconds, fresh: refresh || !!previous });
         return buildDanmaku(previous, result);
       }
       result = resume?.success && ['source_end', 'timeline_end'].includes(resume.stop_reason) ? resume
@@ -259,6 +297,10 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   };
   signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
   return { wake, stop: () => Promise.allSettled([...running.values()].map(entry => entry.promise)) };
+}
+
+function baseComplete(data, source) {
+  return data?.public?.status === 'available' || source !== 'hongguo' && data?.public?.status === 'unavailable';
 }
 
 function legacySettled(part, data) {

@@ -373,3 +373,36 @@ test('provider detail transports opt into Metadata only to obtain delivered data
   await limited;
   assert.deepEqual(attempts, sources.map(() => 'metadata'));
 });
+
+test('a failed wire attempt and its retry are both admitted for the same resource type', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10000 });
+  const state = openDownloadState(':memory:');
+  const calls = new Map();
+  const sent = [];
+  const qps = { direct: 1, hls: 4, metadata: 2, discussion: 0.5 };
+  const { client, scheduler, records } = harness(t, state, async config => {
+    const count = (calls.get(config.url) || 0) + 1;
+    calls.set(config.url, count);
+    sent.push([config.hgQueue, Date.now()]);
+    return httpResult(config, config.hgQueue && count === 1 ? 503 : 200);
+  }, { qps });
+  t.after(() => { scheduler.close(); state.close(); });
+
+  const retries = Object.keys(qps).map(async queue => {
+    const request = () => client.get('https://upstream.example/' + queue, { hgQueue: queue });
+    return managedRequestOperation({ operation: 'metadata' }, async () => {
+      await assert.rejects(request(), error => error.response?.status === 503);
+      return request();
+    });
+  });
+  await turn();
+  await managedRequestOperation({ operation: 'media' }, () => client.get('https://upstream.example/resolve-playback'));
+  assert.deepEqual(sent, [...Object.keys(qps).map(queue => [queue, 10000]), [undefined, 10000]]);
+  for (const delay of [250, 250, 500, 1000]) {
+    t.mock.timers.tick(delay);
+    await turn();
+  }
+  await Promise.all(retries);
+  assert.deepEqual(sent.slice(5), [['hls', 10250], ['metadata', 10500], ['direct', 11000], ['discussion', 12000]]);
+  assert.equal(records.length, 8);
+});

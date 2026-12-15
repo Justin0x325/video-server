@@ -7,6 +7,7 @@ const { timingSafeEqual } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { METADATA_PARTS } = require('./download-state');
+const { TYPES, outputsForTypes } = require('./collection-state');
 const { selectionSource } = require('./selection-model.mjs');
 const { withAbort } = require('./request-signal');
 
@@ -73,6 +74,24 @@ function outputTypes(values) {
 }
 
 function batchRequest(body) {
+  if (body?.items !== undefined) {
+    if (['seriesId', 'seriesIds', 'outputs'].some(field => body[field] !== undefined))
+      throw new RequestError(400, 'items 须与旧版提交字段分开使用');
+    if (!Array.isArray(body.items) || !body.items.length) throw new RequestError(400, '请提交非空 items 数组');
+    if (body.items.length > MAX_BATCH_SERIES) throw new RequestError(400, '每批最多提交 500 个剧目');
+    const source = sourceOf(body.source);
+    const typesBySeries = new Map();
+    for (const item of body.items) {
+      const { seriesId } = seriesRequest(source, item?.seriesId);
+      const types = item?.types;
+      if (!Array.isArray(types) || !types.length || types.some(type => !TYPES.includes(type)))
+        throw new RequestError(400, 'types 须指定 media、metadata、comments 或 danmaku');
+      const already = typesBySeries.get(seriesId) || [];
+      typesBySeries.set(seriesId, TYPES.filter(type => already.includes(type) || types.includes(type)));
+    }
+    return { source, seriesIds: [...typesBySeries.keys()], outputs: outputsForTypes([...typesBySeries.values()].flat()),
+      typesBySeries: Object.fromEntries(typesBySeries) };
+  }
   if (body?.seriesIds === undefined && body?.outputs === undefined) return seriesRequest(body?.source, body?.seriesId);
   if (body.seriesId !== undefined || !Array.isArray(body.seriesIds) || !body.seriesIds.length)
     throw new RequestError(400, '请提交非空 seriesIds 数组');

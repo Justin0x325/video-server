@@ -50,6 +50,7 @@ const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporar
 
 const { publishDownloadFile, recoverDownloadPublication } = require('./src/native/download-publication');
 const { artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts } = require('./src/native/artifact-files');
+const { outputTaskTypes, partForType } = require('./src/native/collection-state');
 const { metadataParts, METADATA_PARTS, artifactKind } = require('./src/native/download-state');
 const { createOutputMetadataWorker } = require('./src/native/output-metadata-worker');
 const { downloadIdName, idEpisodeFilename, isIdNamedEpisode } = require('./src/native/download-names');
@@ -773,12 +774,12 @@ function queueDownloadMetadata(task, conflicts, audit = false, batchId) {
   return queued;
 }
 
-function mediaArtifact(task) {
+function mediaArtifact(task, collectedAt) {
   const episode = task.hongguoInfo;
   if (!episode?.series_id || !episode.vid || !task.savePath || !pathInside(serviceOptions.root, task.savePath)) return null;
-  return artifactRecord(serviceOptions.root, task.savePath, {
+  return { ...artifactRecord(serviceOptions.root, task.savePath, {
     seriesId: String(episode.series_id), episodeId: String(episode.vid), index: Number(episode.vid_index), kind: 'media',
-  });
+  }), collectedAt };
 }
 
 function completeMetadataArtifacts(task) {
@@ -819,7 +820,7 @@ function completePublishedDownload(task, verified) {
   delete task.error; delete task.sourceRetries; delete task.sourceRetryLimit; delete task.retryAt;
   delete task.resumeAfterRestart; delete task.resumeRetryAt; delete task.publication;
   if (task.qualityNotice) task.qualityNotice = task.qualityNotice.replace('正在下载', '已下载');
-  try { saveDownloadTasks([task], [], [mediaArtifact(task)].filter(Boolean)); }
+  try { saveDownloadTasks([task], [], [mediaArtifact(task, new Date(task.endTime).toISOString())].filter(Boolean)); }
   catch (error) { task.publication = receipt; throw error; }
   logRankEpisode(task, '视频已校验并发布');
   queueAutomaticMetadata(task);
@@ -1879,7 +1880,7 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
 
   const changes = [...newTasks, ...changedTasks.map(({ task }) => task)];
   try {
-    if (changes.length) saveDownloadTasks(changes, [], changes.filter(task => task.status === 'completed').map(mediaArtifact).filter(Boolean));
+    if (changes.length) saveDownloadTasks(changes, [], changes.filter(task => task.status === 'completed').map(task => mediaArtifact(task)).filter(Boolean));
   }
   catch (error) {
     // An unpersisted submission must not start later through another queue action.
@@ -2108,6 +2109,41 @@ function batchDetail(detail, classification) {
   };
 }
 
+function planSeriesOutputs(state, job, item, detail) {
+  const selection = job.origin.selection?.[item.seriesId];
+  const types = outputTaskTypes(job.origin, item.seriesId);
+  const parts = types.filter(type => type !== 'media').map(partForType);
+  const { available } = selectionBatch.readEpisodeDirectory(detail, item.seriesId);
+  const selected = (kind, episode) => !selection || selection[kind].some(
+    item => item.episodeId === String(episode.vid) && item.index === Number(episode.vid_index));
+  const media = types.includes('media') ? available.filter(episode => selected('media', episode)) : [];
+  const metadata = parts.length ? available.filter(episode => selected('metadata', episode)) : [];
+  const expected = new Set(metadata.map(episode => String(episode.vid)));
+  const missingByType = {};
+  for (const target of selection?.metadata || []) {
+    if (expected.has(target.episodeId)) continue;
+    for (const part of target.parts || METADATA_PARTS) {
+      const kind = artifactKind(part);
+      missingByType[kind] = (missingByType[kind] || 0) + 1;
+    }
+  }
+  const metadataWork = [
+    ...(types.includes('metadata') && (!selection || selection.seriesMetadata)
+      ? [{ source: item.source, episodeId: '', refresh: !!selection?.refreshSeries }] : []),
+    ...metadata.map(episode => {
+      const episodeId = String(episode.vid);
+      const target = selection?.metadata.find(item => item.episodeId === episodeId);
+      return { source: item.source, episodeId, episode, refresh: !!target?.refresh, parts: target?.parts ? parts.filter(part => target.parts.includes(part)) : parts, resumeBatch: job.origin.resumeBatch };
+    }),
+  ];
+  const admission = batchDetail({ ...detail, episodes: media.length ? media : detail.episodes, metadataOnly: !media.length }, item);
+  state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length,
+    metadataTotal: metadata.length, mediaChanged: selection ? selection.media.length - media.length : 0,
+    metadataChanged: selection ? selection.metadata.length - metadata.length : 0, missingByType }, metadataWork);
+  outputMetadataWorker?.wake();
+  return admission;
+}
+
 function startDownloadBatchRunner(state) {
   if (!state) return;
   for (const job of state.listBatches()) if (job.paused) pausedDownloadBatches.add(job.id);
@@ -2137,38 +2173,7 @@ function startDownloadBatchRunner(state) {
         selectionBatch.readEpisodeDirectory(detail, item.seriesId);
         upsertSeriesRegistry(detail);
       }
-      if (job.origin?.type === 'outputs') {
-        const selection = job.origin.selection?.[item.seriesId];
-        const { available } = selectionBatch.readEpisodeDirectory(detail, item.seriesId);
-        const selected = (kind, episode) => !selection || selection[kind].some(
-          item => item.episodeId === String(episode.vid) && item.index === Number(episode.vid_index));
-        const media = job.origin.outputs.includes('media') ? available.filter(episode => selected('media', episode)) : [];
-        const metadata = job.origin.outputs.includes('metadata') ? available.filter(episode => selected('metadata', episode)) : [];
-        const expected = new Set(metadata.map(episode => String(episode.vid)));
-        const missingByType = {};
-        for (const target of selection?.metadata || []) {
-          if (expected.has(target.episodeId)) continue;
-          for (const part of target.parts || METADATA_PARTS) {
-            const kind = artifactKind(part);
-            missingByType[kind] = (missingByType[kind] || 0) + 1;
-          }
-        }
-        const metadataWork = [
-          ...(job.origin.outputs.includes('metadata') && (!selection || selection.seriesMetadata)
-            ? [{ source: item.source, episodeId: '', refresh: !!selection?.refreshSeries }] : []),
-          ...metadata.map(episode => {
-            const episodeId = String(episode.vid);
-            const target = selection?.metadata.find(item => item.episodeId === episodeId);
-            return { source: item.source, episodeId, episode, refresh: !!target?.refresh, parts: target?.parts, resumeBatch: job.origin.resumeBatch };
-          }),
-        ];
-        const admission = batchDetail({ ...detail, episodes: media.length ? media : detail.episodes, metadataOnly: !media.length }, item);
-        state.planOutputs(job.id, item.seriesId, { detail: batchDetail(detail, item), admission, mediaTotal: media.length,
-          metadataTotal: metadata.length, mediaChanged: selection ? selection.media.length - media.length : 0,
-          metadataChanged: selection ? selection.metadata.length - metadata.length : 0, missingByType }, metadataWork);
-        outputMetadataWorker?.wake();
-        return admission;
-      }
+      if (job.origin?.type === 'outputs') return planSeriesOutputs(state, job, item, detail);
       const classification = await classifyBatchItem(item, detail);
       const shaped = batchDetail(detail, classification);
       if (job.origin.metadataIndependent && stillCurrent()) {
@@ -2388,6 +2393,11 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
   const previous = state.outputPlan(job.id, seriesId)?.detail?.episodes;
   const known = new Map((previous || []).map(episode => [String(episode.vid), episode]));
   const options = job.preview.options;
+  const types = job.origin.typesBySeries?.[seriesId];
+  const mediaRequested = options.outputs.includes('media') && (!types || types.includes('media'));
+  const partsForSeries = options.outputs.includes('metadata')
+    ? (options.metadataParts || (source === 'hongguo' ? METADATA_PARTS : ['base']))
+      .filter(part => !types || types.includes(artifactKind(part))) : [];
   const media = [], metadata = [], pending = [], newEpisodes = [], unlockedEpisodes = [];
   const lookup = (episodeId, kind, index) => state.checkedArtifact(job.root, source, seriesId, episodeId, kind, index);
   const current = new Map(detail.episodes.map(episode => [String(episode.vid), episode]));
@@ -2396,7 +2406,8 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
     return !prior || Number(prior.vid_index) !== Number(item.vid_index) || Boolean(prior.locked) !== Boolean(item.locked);
   }));
   const refreshSeries = options.refreshSeriesMetadata || !!seriesChanged;
-  const seriesMetadata = options.outputs.includes('metadata') && (!options.metadataParts || options.refreshSeriesMetadata)
+  const seriesMetadata = options.outputs.includes('metadata') && (!types || types.includes('metadata'))
+    && (!options.metadataParts || options.refreshSeriesMetadata)
     && (refreshSeries || !lookup('', 'metadata'));
   for (const episode of available) {
     const episodeId = String(episode.vid);
@@ -2407,12 +2418,12 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
     if (change === 'unlocked') unlockedEpisodes.push({ episodeId, index });
     const ready = lookup(episodeId, 'media', index);
     const refresh = options.refreshEpisodeMetadata;
-    if (options.outputs.includes('media') && !ready) {
+    if (mediaRequested && !ready) {
       counts[change === 'new' ? 'new' : 'missing']++;
       media.push({ episodeId, index, change });
     } else if (ready) counts.existing++;
-    if (options.outputs.includes('metadata')) {
-      const parts = (options.metadataParts || (source === 'hongguo' ? METADATA_PARTS : ['base']))
+    if (partsForSeries.length) {
+      const parts = partsForSeries
         .filter(part => refresh || !state.metadataArtifact(job.root, source, seriesId, episodeId, artifactKind(part), index));
       if (parts.length) metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh, parts });
     }
@@ -2498,7 +2509,8 @@ function serviceDownloadBackend(state) {
       const tasks = programs.get(seriesId) || {};
       const row = { source, seriesId, tasks: publicTasks(tasks) };
       const admissionError = admission === 'failed' ? error || '剧目目录无法确认' : null;
-      if (job.origin.outputs.includes('media')) {
+      const types = job.origin.typesBySeries ? outputTaskTypes(job.origin, seriesId) : job.origin.outputs;
+      if (types.includes('media')) {
         const media = tasks.media;
         const failed = media?.failed || 0;
         const status = admissionError ? 'completed_with_errors' : admission === 'pending' || isActive(media) ? 'running'
@@ -2506,7 +2518,7 @@ function serviceDownloadBackend(state) {
         row.media = { status, targetEpisodes: plan?.mediaTotal ?? null, completedEpisodes: media?.completed || 0,
           ...(failed && { failedEpisodes: failed }), ...diagnostics(admissionError || media?.error, media?.retryAt) };
       }
-      if (job.origin.outputs.includes('metadata')) {
+      if (types.some(type => type !== 'media')) {
         const { metadata, comments, danmaku } = tasks;
         const parts = { base: metadata?.episodeStatuses || {}, comments: comments?.episodeStatuses || {}, danmaku: danmaku?.episodeStatuses || {} };
         const delivery = metadata || comments || danmaku;
@@ -2560,16 +2572,18 @@ function serviceDownloadBackend(state) {
       return { success: true };
     },
     modernJob: id => lookup(id)?.origin.type === 'outputs',
-    submit({ source, seriesId, seriesIds, outputs, quality, key }) {
+    submit({ source, seriesId, seriesIds, outputs, typesBySeries, quality, key }) {
       ensureQueue();
       const id = jobId(key);
       const existing = lookup(id);
       if (seriesIds) {
-        const origin = { kind: 'service', type: 'outputs', source, seriesIds, outputs, flatOutput: true };
+        const origin = { kind: 'service', type: 'outputs', source, seriesIds, outputs, flatOutput: true,
+          ...(typesBySeries && { typesBySeries }) };
         if (existing) {
           const same = existing.origin.type === 'outputs' && existing.origin.source === source && existing.quality === quality
             && JSON.stringify(existing.origin.seriesIds) === JSON.stringify(seriesIds)
-            && JSON.stringify(existing.origin.outputs) === JSON.stringify(outputs);
+            && seriesIds.every(series => JSON.stringify(outputTaskTypes(existing.origin, series))
+              === JSON.stringify(outputTaskTypes(origin, series)));
           return same ? { jobId: id, reused: true } : { conflict: true };
         }
         const rows = seriesIds.map(value => ({ source, seriesId: value, title: value }));

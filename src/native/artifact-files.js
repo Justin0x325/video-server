@@ -11,6 +11,30 @@ function relativeArtifactPath(root, file) {
   return rel;
 }
 
+function artifactFingerprint(stat) {
+  return { size: Number(stat.size), identity: {
+    device: String(stat.dev), inode: String(stat.ino), mtimeNs: String(stat.mtimeNs),
+  } };
+}
+
+function sameArtifactFingerprint(expected, observed) {
+  return expected?.size === observed.size && ['device', 'inode', 'mtimeNs']
+    .every(key => expected.identity[key] === observed.identity[key]);
+}
+
+function checkMetadataSnapshot(root, file, snapshot, record) {
+  const relativePath = relativeArtifactPath(root, file);
+  if (!snapshot.stat) return;
+  const observed = artifactFingerprint(snapshot.stat);
+  const expected = record && { size: record.size, identity: JSON.parse(record.identity) };
+  const owned = record?.relative_path === relativePath && ['ready', 'invalid'].includes(record.status) &&
+    expected.identity.inode === observed.identity.inode && expected.identity.device === observed.identity.device;
+  // A damaged registered inode can be repaired. Preserve externally substituted files and valid edits.
+  if (record && (!owned || snapshot.data !== null && !sameArtifactFingerprint(expected, observed)) ||
+    snapshot.data === null && !owned)
+    throw Object.assign(new Error('元数据文件归属无法确认或已被外部替换，已保留原文件'), { retryable: false });
+}
+
 function inspectFile(root, relativePath) {
   const file = path.join(root, relativePath);
   if (relativeArtifactPath(root, file) !== relativePath) throw new Error('成品相对路径无效');
@@ -18,9 +42,7 @@ function inspectFile(root, relativePath) {
   if (fs.realpathSync(file) !== path.join(realRoot, relativePath)) throw new Error('成品路径含符号链接');
   const stat = fs.lstatSync(file, { bigint: true });
   if (!stat.isFile()) throw new Error('成品不是常规文件');
-  return { file, size: Number(stat.size), identity: {
-    device: String(stat.dev), inode: String(stat.ino), mtimeNs: String(stat.mtimeNs),
-  } };
+  return { file, ...artifactFingerprint(stat) };
 }
 
 function artifactRecord(root, file, { seriesId, episodeId = '', index = null, kind }) {
@@ -88,4 +110,4 @@ function deleteArtifactFile(root, row) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-module.exports = { artifactRecord, currentArtifact, legacyDiscussionReady, deleteArtifactFile, episodeArtifacts };
+module.exports = { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact, legacyDiscussionReady, deleteArtifactFile, episodeArtifacts };

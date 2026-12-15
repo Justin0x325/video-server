@@ -7,6 +7,22 @@ const activeWork = "status IN ('pending','running','retry') OR (status='partial'
 const emptyProgress = () => ({ target: 0, completed: 0, failed: 0, partial: 0, pending: 0, running: 0, skipped: 0 });
 const active = status => ['pending', 'running', 'retry'].includes(status);
 
+const partForType = type => type === 'metadata' ? 'base' : type;
+const outputsForTypes = types => ['media', 'metadata'].filter(output =>
+  types.some(type => (type === 'media' ? 'media' : 'metadata') === output));
+
+function outputTaskTypes(origin, seriesId) {
+  const scope = origin.selection?.[seriesId];
+  const requested = origin.typesBySeries?.[seriesId] || TYPES;
+  return TYPES.filter(type => {
+    if (!requested.includes(type) || !origin.outputs.includes(type === 'media' ? 'media' : 'metadata')) return false;
+    if (!scope) return true;
+    if (type === 'media') return scope.media.length > 0;
+    return type === 'metadata' && scope.seriesMetadata ||
+      scope.metadata.some(item => !item.parts || item.parts.includes(partForType(type)));
+  });
+}
+
 function taskStatus(counts, retryAt, preparing, held, error) {
   if (held) return held;
   if (counts.running) return 'running';
@@ -191,7 +207,8 @@ function createCollectionState(db) {
       for (const row of rows) for (const field of Object.keys(progress)) progress[field] += row[field];
       const error = rows.find(row => row.error)?.error;
       const retryAt = Math.min(Infinity, ...rows.flatMap(row => row.retryAt ? [row.retryAt] : []));
-      const selected = job.origin?.type === 'outputs' ? job.origin.outputs.includes(type === 'media' ? 'media' : 'metadata')
+      const selected = job.origin?.type === 'outputs' ? job.origin.seriesIds?.some(series => outputTaskTypes(job.origin, series).includes(type))
+        ?? job.origin.outputs.includes(type === 'media' ? 'media' : 'metadata')
         : type !== 'media' || job.origin?.kind !== 'automatic';
       const preparing = selected && (active(rows.find(row => active(row.status))?.status) || !rows.length && ['catalog','submit'].includes(job.phase));
       const status = !rows.length && !preparing || rows.length && rows.every(row => row.status === 'skipped') ? 'skipped'
@@ -205,4 +222,4 @@ function createCollectionState(db) {
     reused: id => JSON.parse(parent.get(...id)?.reused || '{}'), child: (...goal) => child.get(...goal), rows: id => batchTasks.all(id) };
 }
 
-module.exports = { createCollectionState, TYPES, typeFor, activeWork };
+module.exports = { createCollectionState, TYPES, typeFor, activeWork, partForType, outputsForTypes, outputTaskTypes };

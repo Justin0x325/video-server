@@ -352,21 +352,29 @@ curl --get 'http://127.0.0.1:8080/v1/series' \
 
 #### 按节目 ID 批量提交
 
-一次请求可提交同一来源的多部短剧，并对本批指定产物类型。
+一次请求可提交同一来源的多部短剧。使用 `items` 为每个节目指定采集类型。
 
 ```json
 {
   "source": "hongguo",
-  "seriesIds": ["7609630308928867352", "7609630308928867360"],
-  "outputs": ["media", "metadata"]
+  "items": [
+    {"seriesId": "7609630308928867352", "types": ["media", "metadata", "comments"]},
+    {"seriesId": "7609630308928867360", "types": ["metadata", "danmaku"]}
+  ],
+  "quality": "auto"
 }
 ```
 
-`seriesIds` 是包含 1 至 500 个 ID 的字符串数组。批内相同 ID 按首次出现的位置去重。新版请求必传 `outputs`，数组可包含 `media`、`metadata` 或两者。服务端接受提交后返回 HTTP 202 和一个 `jobId`，批次内按剧目记录各项执行结果，分集是内部执行单位。
+| `types` 取值 | 采集内容 |
+| --- | --- |
+| `media` | 已开放分集的视频文件。 |
+| `metadata` | 整剧和已开放分集的基础元数据。 |
+| `comments` | 已开放分集的评论。 |
+| `danmaku` | 已开放分集的弹幕。 |
 
-Python 负责对外鉴权和转发。Node 先把批次及剧目清单写入 SQLite，再将同一个 `jobId` 经 Python 返回给调用方。Node 统一写入执行状态。
+`items` 接受 1 至 500 个条目，且每个 `types` 必须为非空数组。重复节目按首次出现的位置合并，采集类型取并集。服务端接受后返回 HTTP 202 和 `jobId`。`Idempotency-Key` 按来源、画质、节目顺序及每部剧的类型集合判断，复用返回 HTTP 200，同一 key 提交不同选择返回 HTTP 409。补采核对仍按该剧原有的类型选择处理。
 
-现有单剧调用继续使用 `seriesId` 作为兼容入口。新版请求只传 `seriesIds`。就绪成品仍通过[成品列表](#就绪成品列表与文件读取)按剧查询。
+继续支持旧版 `seriesId` 单剧请求，以及 `{"source":"hongguo","seriesIds":["7609630308928867352"],"outputs":["media","metadata"]}` 批量请求。旧版批量的 `metadata` 仍包含基础元数据、评论和弹幕。三种格式使用现有批次与工作项机制。混用 `items` 和旧版字段返回 HTTP 400。就绪文件通过[成品列表](#就绪成品列表与文件读取)查询。
 
 #### Node 介质下载与元数据采集
 
@@ -532,6 +540,7 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
   "source": "hongguo",
   "seriesId": "7609630308928867352",
   "seriesMetadataReady": true,
+  "seriesCollectedAt": {"metadata": "2026-12-15T08:10:00Z"},
   "episodes": [
     {
       "index": 1,
@@ -539,7 +548,11 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
       "mediaReady": true,
       "metadataReady": true,
       "commentsReady": true,
-      "danmakuReady": false
+      "danmakuReady": false,
+      "collectedAt": {
+        "media": "2026-12-15T08:00:00Z", "metadata": "2026-12-15T08:12:00Z",
+        "comments": "2026-12-15T08:15:00Z", "danmaku": null
+      }
     },
     {
       "index": 2,
@@ -547,11 +560,14 @@ Node 负责生成、校验并发布 MP4 和元数据 JSON。服务端鉴权后�
       "mediaReady": true,
       "metadataReady": false,
       "commentsReady": false,
-      "danmakuReady": false
+      "danmakuReady": false,
+      "collectedAt": {"media": "2026-12-15T08:03:00Z", "metadata": null, "comments": null, "danmaku": null}
     }
   ]
 }
 ```
+
+时间来自 `artifacts.collected_at`，使用 UTC ISO 8601。成功生成并登记时写入，复用保留原值，重新发布成功后更新时间。时间未知的历史成品及未就绪产物返回 `null`。
 
 只有至少一项成品就绪的分集才进入 `episodes`。有效的来源与剧目 ID 暂无就绪成品时，返回 HTTP 200，`seriesMetadataReady` 为 `false`，`episodes` 为空数组。两个入口均由 Python 服务端处理，供内网调用。这两个接口不设置 QPS 限制，文件读取暂按单文件交付。
 
@@ -564,6 +580,8 @@ SQLite 同时维护任务记录和固定成品根目录的 `artifacts` 台账。
 删除时，先在 SQLite 将对应产物标记为删除中，使其退出就绪列表，再删磁盘上的文件。删除成功后将产物标记为已删除或移出当前库存。删除未完成时保留待处理记录和路径，便于重启后继续。历次下载结果仍按各自的任务记录查询。
 
 成品目录由服务统一维护，新增、替换、移动和删除都需同步写入产物台账。文件读取时以台账的就绪状态为前提，并确认该文件仍可读。
+
+已登记且仍是同一文件对象的损坏 JSON 可通过新任务或补采修复。文件缺失时可重新生成。归属冲突、文件被替换或原文件在采集期间发生变化时保留原文件并报告错误。新 JSON 在目标目录内原子发布，Worker 在重启时可依据持久化发布凭据接续登记。
 
 #### 分集元数据就绪判定
 

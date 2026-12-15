@@ -30,8 +30,9 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   let state;
   let active;
   let lookups = 0;
-  t.mock.method(provider, 'fetchAppEpisodeDetails', async () => {
+  t.mock.method(provider, 'fetchAppEpisodeDetails', async (_series, options) => {
     lookups++;
+    if (handlers.base) await handlers.base(options);
     return { series_id: sid, episodes: [{ vid, vid_index: 1, like_count: 4 },
       { vid: secondVid, vid_index: 2, like_count: 5 }] };
   });
@@ -60,9 +61,9 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   });
   open();
   return {
-    root, open, stop, lookups: () => lookups,
+    root, open, stop, db: () => state, lookups: () => lookups,
     plan: (batch, parts, items = [input]) => {
-      state.createBatch({ id: batch, phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+      state.createBatch({ id: batch, root, phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } }, []);
       state.planOutputs(batch, series, { metadataTotal: items.length }, items.map(item => ({ ...item, parts })));
 
       active.worker.wake();
@@ -228,4 +229,132 @@ test('a partial refresh leaves the previously verified discussion file available
   await until(() => runtime.tasks('partial-refresh').danmaku.status === 'partial');
   assert.equal(await fs.readFile(file, 'utf8'), contents);
   assert.ok(currentArtifact(runtime.root, runtime.key('danmaku')));
+});
+
+test('timestamps survive reuse and a failed refresh, and are replaced after a new collection', async t => {
+  let failureMode = false;
+  const runtime = await setup(t, { base: async () => { if (failureMode) failure(); },
+    comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  assert.match(initial.collected_at, /^\d{4}-\d{2}-\d{2}T.*Z$/);
+  runtime.plan('reuse', ['base']);
+  assert.equal(runtime.tasks('reuse').metadata.completed, 1);
+  assert.equal(runtime.lookups(), 1);
+  assert.equal(runtime.key('metadata').collected_at, initial.collected_at);
+
+  failureMode = true;
+  runtime.plan('failed-refresh', ['base'], [{ ...input, refresh: true }]);
+  await until(() => ['retry', 'failed'].includes(runtime.tasks('failed-refresh').metadata.status));
+  assert.equal(runtime.key('metadata').collected_at, initial.collected_at);
+  assert.equal(runtime.key('metadata').identity, initial.identity);
+
+  failureMode = false;
+  const failed = runtime.db().getBatch('failed-refresh');
+  runtime.db().saveBatch({ ...failed, cancelledAt: Date.now() });
+  runtime.plan('refresh', ['base'], [{ ...input, refresh: true }]);
+  await until(() => runtime.tasks('refresh').metadata.completed === 1);
+  assert.ok(runtime.key('metadata').collected_at > initial.collected_at);
+  assert.notEqual(runtime.key('metadata').identity, initial.identity);
+});
+
+test('worker repairs a damaged registered inode and regenerates a missing metadata file', async t => {
+  const forced = [];
+  const runtime = await setup(t, { base: async ({ force }) => forced.push(Boolean(force)), comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  const file = path.join(runtime.root, initial.relative_path);
+  const before = await fs.stat(file);
+  await fs.writeFile(file, '{ truncated');
+  assert.equal((await fs.stat(file)).ino, before.ino);
+  runtime.plan('repair', ['base']);
+  await until(() => runtime.tasks('repair').metadata.completed === 1);
+  const repaired = runtime.key('metadata');
+  assert.ok(currentArtifact(runtime.root, repaired));
+  assert.notEqual(repaired.identity, initial.identity);
+  assert.ok(repaired.collected_at > initial.collected_at);
+  const contents = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(contents.episode_id, vid);
+  assert.equal(contents.public.like_count, 4);
+
+  await fs.unlink(file);
+  runtime.plan('missing', ['base']);
+  await until(() => runtime.tasks('missing').metadata.completed === 1);
+  assert.ok(currentArtifact(runtime.root, runtime.key('metadata')));
+  assert.ok(runtime.key('metadata').collected_at > repaired.collected_at);
+  assert.deepEqual(forced, [false, true, true]);
+});
+
+for (const [label, modify] of [
+  ['foreign ownership', (file, document) => fs.writeFile(file, JSON.stringify({ ...document, series_id: '123457' }))],
+  ['valid external edit', (file, document) => fs.writeFile(file, JSON.stringify({ ...document, title: 'Edited externally' }))],
+  ['replaced damaged inode', async file => {
+    await fs.writeFile(file + '.external', '{"incomplete"');
+    await fs.rename(file + '.external', file);
+  }],
+]) {
+  test(`worker preserves metadata with ${label}`, async t => {
+    const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
+    runtime.plan('seed', ['base']);
+    await until(() => runtime.tasks('seed').metadata.completed === 1);
+    const initial = runtime.key('metadata');
+    const file = path.join(runtime.root, initial.relative_path);
+    await modify(file, JSON.parse(await fs.readFile(file, 'utf8')));
+    const external = await fs.readFile(file, 'utf8');
+    runtime.plan('repair', ['base']);
+    await until(() => runtime.tasks('repair').metadata.status === 'failed');
+    assert.equal(await fs.readFile(file, 'utf8'), external);
+    assert.equal(runtime.key('metadata').status, 'invalid');
+    assert.equal(runtime.key('metadata').collected_at, initial.collected_at);
+    assert.equal(runtime.lookups(), 1);
+  });
+}
+
+test('a concurrently replaced metadata target is preserved before atomic publication', async t => {
+  let release, reached;
+  const fetching = new Promise(resolve => { reached = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const runtime = await setup(t, { base: async () => { reached(); await gate; },
+    comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  runtime.plan('new-file', ['base']);
+  await fetching;
+  const file = path.join(runtime.root, sid, '1_' + vid + '_metadata.json');
+  await fs.writeFile(file, 'external file created mid-request', { flag: 'wx' });
+  release();
+  await until(() => ['retry', 'failed'].includes(runtime.tasks('new-file').metadata.status));
+  assert.equal(await fs.readFile(file, 'utf8'), 'external file created mid-request');
+  assert.equal(runtime.key('metadata'), undefined);
+});
+
+test('a verified publication checkpoint recovers a replaced metadata inode after reopening SQLite', async t => {
+  const { artifactFingerprint } = require('./artifact-files');
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  const file = path.join(runtime.root, initial.relative_path);
+  const next = '2026-12-15T12:00:00.000Z';
+  const document = { ...JSON.parse(await fs.readFile(file, 'utf8')), fetched_at: next };
+  await fs.writeFile(file + '.pending', JSON.stringify(document));
+  const db = runtime.db();
+  db.createBatch({ id: 'restart', root: runtime.root, phase: 'settled', paused: true,
+    origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+  db.planOutputs('restart', sid, { metadataTotal: 1 }, [{ ...input, parts: ['base'], refresh: true }]);
+  db.metadataCheckpoint({ batch: 'restart', series: sid, episode: vid }, 'base:publication', {
+    relativePath: initial.relative_path, ...artifactFingerprint(await fs.stat(file + '.pending', { bigint: true })),
+    ready: true, collectedAt: next,
+  });
+  await fs.rename(file + '.pending', file);
+  await runtime.stop();
+  const reopened = runtime.open();
+  const state = runtime.db();
+  state.saveBatch({ ...state.getBatch('restart'), paused: false });
+  reopened.wake();
+  await until(() => runtime.tasks('restart').metadata.completed === 1);
+  assert.equal(runtime.lookups(), 1);
+  assert.ok(currentArtifact(runtime.root, runtime.key('metadata')));
+  assert.equal(runtime.key('metadata').collected_at, next);
 });

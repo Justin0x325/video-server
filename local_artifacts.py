@@ -57,16 +57,21 @@ class LocalArtifacts:
         source, series_id = params["source"], params["seriesId"]
         episodes = {}
         series_ready = False
+        series_collected_at = None
         flags = {"media": "mediaReady", "metadata": "metadataReady", "comments": "commentsReady", "danmaku": "danmakuReady"}
+        direct_discussion = set()
         for row in self.read_rows(source, series_id):
             try:
                 descriptor = self.open_verified(row)
             except ArtifactError:
                 continue
             with os.fdopen(descriptor, "rb") as stream:
-                vid = row["episode_id"]
+                vid, kind = row["episode_id"], row["kind"]
+                collected_at = row["collected_at"] if "collected_at" in row.keys() else None
                 if not vid:
-                    series_ready = row["kind"] == "metadata"
+                    if kind == "metadata":
+                        series_ready = True
+                        series_collected_at = collected_at
                     continue
                 combined = None
                 if self.is_combined(row):
@@ -74,16 +79,22 @@ class LocalArtifacts:
                         combined = self.legacy_document(stream)
                     except ArtifactError:
                         continue
-                if row["kind"] not in flags:
+                if kind not in flags:
                     continue
                 episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
-                                                     **dict.fromkeys(flags.values(), False)})
-                episode[flags[row["kind"]]] = True
+                                                     **dict.fromkeys(flags.values(), False),
+                                                     "collectedAt": dict.fromkeys(flags)})
+                episode[flags[kind]] = True
+                episode["collectedAt"][kind] = collected_at
+                if kind in ("comments", "danmaku"):
+                    direct_discussion.add((vid, kind))
                 if combined is not None:
                     for part in ("comments", "danmaku"):
-                        if self.legacy_part_ready(combined.get(part), part):
+                        if (vid, part) not in direct_discussion and self.legacy_part_ready(combined.get(part), part):
                             episode[flags[part]] = True
-        return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready, "episodes": list(episodes.values())}
+                            episode["collectedAt"][part] = collected_at
+        return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready,
+                "seriesCollectedAt": {"metadata": series_collected_at}, "episodes": list(episodes.values())}
 
     @contextmanager
     def file(self, query):

@@ -164,14 +164,27 @@ class ServiceTest(unittest.TestCase):
             with sqlite3.connect(database) as db:
                 db.execute("""CREATE TABLE artifacts (
                     source TEXT, series_id TEXT, episode_id TEXT, kind TEXT, episode_index INTEGER,
-                    relative_path TEXT, size INTEGER, identity TEXT, status TEXT
+                    relative_path TEXT, size INTEGER, identity TEXT, status TEXT, collected_at TEXT
                 )""")
-                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           ("hongguo", sid, episode_id, "media", 1, str(media.relative_to(root)), len(VIDEO), identity, "ready"))
-                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           ("hongguo", sid, episode_id, "metadata", 1, "pending.json", 0, "{}", "deleting"))
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, episode_id, "media", 1, str(media.relative_to(root)), len(VIDEO),
+                            identity, "ready", "2026-12-15T08:00:00Z"))
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, episode_id, "metadata", 1, "pending.json", 0, "{}", "deleting", None))
+                series_file = root / "series.json"
+                series_file.write_text('{"kind":"series"}')
+                series_info = series_file.stat()
+                series_identity = json.dumps({"device": str(series_info.st_dev), "inode": str(series_info.st_ino),
+                                              "mtimeNs": str(series_info.st_mtime_ns)})
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, "", "metadata", None, "series.json", series_info.st_size,
+                            series_identity, "ready", "2026-12-15T08:10:00Z"))
                 db.commit()
                 artifacts = LocalArtifacts(database, root)
+                library = artifacts.list(f"source=hongguo&seriesId={sid}")
+                self.assertEqual(library["seriesCollectedAt"], {"metadata": "2026-12-15T08:10:00Z"})
+                self.assertEqual(library["episodes"][0]["collectedAt"],
+                                 {"media": "2026-12-15T08:00:00Z", "metadata": None, "comments": None, "danmaku": None})
                 with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                     base = ["--url", f"http://127.0.0.1:{port}"]
                     downloaded = root / "saved.mp4"
@@ -230,7 +243,9 @@ class ServiceTest(unittest.TestCase):
                         self.assertEqual(test_api.main(["--url", f"http://127.0.0.1:{port}", "--endpoint", endpoint,
                                                        "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
             self.assertEqual(file.read_bytes(), content)
-            self.assertTrue(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"][0]["commentsReady"])
+            episode = artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"][0]
+            self.assertTrue(episode["commentsReady"])
+            self.assertEqual(episode["collectedAt"], dict.fromkeys(("media", "metadata", "comments", "danmaku")))
             file.write_bytes(b"broken JSON")
             self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"], [])
 

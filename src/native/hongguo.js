@@ -647,7 +647,7 @@ async function resolveSeriesId(shareUrl) {
 /**
  * 获取全集剧集列表
  */
-function fetchAppEpisodeDetails(seriesId, { signal } = {}) {
+function fetchAppEpisodeDetails(seriesId, { signal, force = false } = {}) {
   const key = `app-episode-details:${seriesId}:${currentDownloadProxyId() ?? 'default'}`;
   return cachedRequest(key, 60000, async requestSignal => {
     const budget = boundedSignal(requestSignal, APP_DETAIL_LIST_TIMEOUT_MS);
@@ -656,7 +656,7 @@ function fetchAppEpisodeDetails(seriesId, { signal } = {}) {
     } finally {
       budget.dispose();
     }
-  }, { signal });
+  }, { signal, force });
 }
 
 async function fetchEpisodeList(seriesId, options = {}) {

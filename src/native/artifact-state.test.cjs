@@ -94,6 +94,7 @@ test('phase-one rows and checkpoints migrate to independent work without changin
   const record = upgraded.getArtifact('hongguo', series, episode, 'media');
   assert.ok(currentArtifact(root, record));
   assert.equal(record.identity, JSON.stringify(before.identity));
+  assert.equal(record.collected_at, null);
   upgraded.close();
   const verify = new DatabaseSync(filename, { readOnly: true });
   assert.equal(verify.prepare('SELECT COUNT(*) n FROM batch_tasks WHERE batch_id=?').get(batch).n, 4);

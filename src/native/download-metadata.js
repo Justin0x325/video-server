@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const { requestTimeoutSignal, requestContext, managedRequestOperation } = require('./request-signal');
 const fs = require('node:fs/promises');
+const { constants } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
@@ -77,11 +78,11 @@ function commentCount(value) {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
-async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal }) {
+async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal, force }) {
   const source = VIDEO_DETAIL_SOURCE;
   let details;
   try {
-    details = await fetchDetails(seriesId, { signal });
+    details = await fetchDetails(seriesId, { signal, force });
   } catch (error) {
     return { status: 'error', source, code: 'VIDEO_DETAIL_REQUEST_FAILED', reason: '红果分集详情请求失败',
       ...(Number.isInteger(error?.status) && { http_status: error.status }),
@@ -168,11 +169,17 @@ function buildDanmaku(previous, result) {
     total: items.length, captured_count: items.length, source_total: null, items };
 }
 
+const unchangedSidecar = (current, observed) => current.isFile() &&
+  ['dev', 'ino', 'mtimeNs', 'ctimeNs', 'size'].every(key => current[key] === observed[key]);
+
 async function readSidecar(file) {
+  let handle;
   try {
-    const stat = await fs.lstat(file, { bigint: true });
+    handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await handle.stat({ bigint: true });
     if (!stat.isFile()) throw new Error('元数据目标不是普通文件');
-    const text = await fs.readFile(file, 'utf8');
+    const text = await handle.readFile('utf8');
+    if (!unchangedSidecar(await handle.stat({ bigint: true }), stat)) throw new Error('元数据文件已变化');
     try { return { stat, data: JSON.parse(text) }; }
     catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
@@ -181,38 +188,40 @@ async function readSidecar(file) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     return { stat: null, data: null };
+  } finally {
+    await handle?.close();
   }
 }
 
 async function readSeriesSidecar(file, seriesId, source) {
   const snapshot = await readSidecar(file);
   const previous = snapshot.data;
-  if (previous && (previous.kind !== 'series' || previous.series_id !== seriesId || previous.source !== source)) {
+  if (previous !== null && (previous.kind !== 'series' || previous.series_id !== seriesId || previous.source !== source)) {
     throw new Error('剧目元数据目录冲突');
   }
   return snapshot;
 }
 
 // Preserve externally replaced files. Publish complete JSON with an atomic rename.
-function writeSidecar(file, snapshot, data, check) {
+function writeSidecar(file, snapshot, data, check, beforePublish) {
   const previous = pendingWrites.get(file) || Promise.resolve();
-  const writing = previous.catch(() => {}).then(() => publishSidecar(file, snapshot, data, check));
+  const writing = previous.catch(() => {}).then(() => publishSidecar(file, snapshot, data, check, beforePublish));
   pendingWrites.set(file, writing);
   return writing.finally(() => { if (pendingWrites.get(file) === writing) pendingWrites.delete(file); });
 }
 
-async function publishSidecar(file, snapshot, data, check) {
+async function publishSidecar(file, snapshot, data, check, beforePublish) {
   const temp = path.join(path.dirname(file), '.hg-metadata-' + randomUUID() + '.tmp');
   check();
   try {
     await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    if (beforePublish) beforePublish(await fs.lstat(temp, { bigint: true }));
     const current = await fs.lstat(file, { bigint: true }).catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return null;
     });
-    if (Boolean(current) !== Boolean(snapshot.stat) || current && (
-      !current.isFile() || ['dev', 'ino', 'mtimeNs', 'ctimeNs', 'size'].some(key => current[key] !== snapshot.stat[key])
-    )) throw new Error('元数据文件已变化');
+    if (Boolean(current) !== Boolean(snapshot.stat) || current && !unchangedSidecar(current, snapshot.stat))
+      throw new Error('元数据文件已变化');
     check();
     if (snapshot.stat) await fs.rename(temp, file);
     else await fs.link(temp, file);
@@ -271,8 +280,13 @@ async function buildSeriesMetadata(options, previous) {
 async function exportSeries(file, options) {
   if (options.preserveMetadata?.('', 'base')) return {};
   const snapshot = await readSeriesSidecar(file, options.seriesId, options.source);
+  options.verifyMetadata?.('', 'metadata', file, snapshot);
   const { document, report, unchanged } = await buildSeriesMetadata(options, snapshot.data);
-  if (document && !unchanged) await writeSidecar(file, snapshot, document, options.check);
+  if (document && !unchanged) {
+    await writeSidecar(file, snapshot, document, options.check);
+    if (report.public === 'available' || report.catalog === 'available')
+      options.onCollected?.('', 'metadata', file, document.fetched_at);
+  }
   return report;
 }
 
@@ -293,13 +307,13 @@ function episodePartDocument(base, part, data) {
 }
 
 function validateEpisodeSidecar(data, expected, kind) {
-  if (data && (data.kind !== kind || data.series_id !== expected.series_id || (data.source != null && data.source !== expected.source)
+  if (data !== null && (data.kind !== kind || data.series_id !== expected.series_id || (data.source != null && data.source !== expected.source)
     || data.episode_id !== expected.episode_id || (data.index != null && Number.isSafeInteger(expected.index)
       && Number(data.index) !== expected.index)))
     throw Object.assign(new Error('分集元数据文件归属不匹配'), { retryable: false });
 }
 
-async function splitEpisodeSidecar(file, snapshot, check, expected) {
+async function splitEpisodeSidecar(file, snapshot, check, expected, beforePublish) {
   const { comments, danmaku, ...fields } = snapshot.data || {};
   if (!comments && !danmaku) return snapshot;
   const base = { ...fields, ...expected, schema_version: fields.schema_version ?? VERSION };
@@ -316,7 +330,7 @@ async function splitEpisodeSidecar(file, snapshot, check, expected) {
     validateEpisodeSidecar(partSnapshot.data, base, part);
     if (!partSnapshot.stat) await writeSidecar(filename, partSnapshot, episodePartDocument(base, part, data), check);
   }
-  await writeSidecar(file, snapshot, base, check);
+  await writeSidecar(file, snapshot, base, check, beforePublish);
   return readSidecar(file);
 }
 
@@ -328,6 +342,7 @@ async function exportEpisode(file, options) {
   const ids = { series_id: seriesId, source, episode_id: episodeId, index: episodeIndex };
   let snapshot = await readSidecar(file);
   validateEpisodeSidecar(snapshot.data, ids, 'episode');
+  options.verifyMetadata?.(episodeId, 'metadata', file, snapshot);
   snapshot = await splitEpisodeSidecar(file, snapshot, check, ids);
   let base = snapshot.data;
   const preserve = part => options.preserveMetadata?.(episodeId, part);
@@ -352,6 +367,8 @@ async function exportEpisode(file, options) {
       media: media || (base?.media?.file_fingerprint === fingerprint ? base.media : null),
       public: keepSuccessful(base?.public, publicData), fetched_at: new Date().toISOString() };
     await writeSidecar(file, snapshot, base, check);
+    if (publicData.status === 'available' || !supported && publicData.status === 'unavailable')
+      options.onCollected?.(episodeId, 'metadata', file, base.fetched_at);
     report.public = publicData.status;
     report.media = media ? 'available' : probeMedia ? 'error' : 'unavailable';
   }
@@ -363,6 +380,7 @@ async function exportEpisode(file, options) {
     const target = episodePartPath(file, part);
     const previous = await readSidecar(target);
     validateEpisodeSidecar(previous.data, ids, part);
+    options.verifyMetadata?.(episodeId, part, target, previous);
     const old = previous.data?.[part];
     const settled = part === 'comments' ? complete(old) && (!fetchers.comments || old.source === 'official')
       : currentDanmaku(old, previous.data?.schema_version);
@@ -380,7 +398,9 @@ async function exportEpisode(file, options) {
         return buildDanmaku(old, result);
       });
     const value = refresh && part === 'comments' ? keepSuccessful(old, data) : data;
-    await writeSidecar(target, previous, episodePartDocument(base || { ...ids, schema_version: VERSION }, part, value), check);
+    const document = episodePartDocument(base || { ...ids, schema_version: VERSION }, part, value);
+    await writeSidecar(target, previous, document, check);
+    if (discussionComplete(part, data)) options.onCollected?.(episodeId, part, target, document.fetched_at);
     report[part] = data.status;
     return part === 'comments' ? complete(value) : settledDanmaku(value);
   }));

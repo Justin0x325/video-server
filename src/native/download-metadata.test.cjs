@@ -387,7 +387,9 @@ test('explicit refresh rereads successful fields once per directory and keeps da
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
   const seriesId = '1234567';
   let seriesCalls = 0, episodesFail = false, captures = 0;
+  const collected = [];
   const options = (vid, file) => ({ savePath: path.join(folder, file), episode: { vid, series_id: seriesId }, check() {},
+    onCollected(episodeId, kind, _file, collectedAt) { collected.push({ episodeId, kind, collectedAt }); },
     fetchers: {
       async publicDetails(_sid, episodeId) {
         if (!episodeId) return { success: true, rating: ++seriesCalls };
@@ -403,12 +405,17 @@ test('explicit refresh rereads successful fields once per directory and keeps da
   const first = options('7654321', 'E1.mp4'), second = options('7654322', 'E2.mp4');
   await exportDownloadMetadata(first);
   await exportDownloadMetadata(second);
+  const initial = collected.filter(entry => entry.kind === 'metadata');
+  assert.deepEqual(initial.map(entry => entry.episodeId).sort(), ['', '7654321', '7654322']);
+  assert.ok(initial.every(entry => /^\d{4}-\d{2}-\d{2}T.*Z$/.test(entry.collectedAt)));
+  collected.length = 0;
   episodesFail = true;
   const seriesJobs = new Map();
   const a = await exportDownloadMetadata({ ...first, refresh: true, seriesJobs });
   await exportDownloadMetadata({ ...second, refresh: true, seriesJobs });
   assert.equal(a.episode.public, 'error');
   assert.equal(seriesCalls, 2);
+  assert.deepEqual(collected.filter(entry => entry.kind === 'metadata').map(entry => entry.episodeId), ['']);
   const series = JSON.parse(await fs.readFile(path.join(folder, 'series.metadata.json'), 'utf8'));
   const episode = await readEpisode(path.join(folder, 'E1.metadata.json'));
   assert.equal(series.public.rating, 2);

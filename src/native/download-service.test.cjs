@@ -400,3 +400,75 @@ test('download service authenticates callers and preserves the entire Hongguo ID
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('per-series HTTP submission plans only the requested targets and normalizes idempotency', async t => {
+  const { createHash, randomUUID } = require('node:crypto');
+  const { METADATA_PARTS, artifactKind } = require('./download-state');
+  const { outputTaskTypes, partForType } = require('./collection-state');
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const main = fs.readFileSync(require.resolve('../../main.js'), 'utf8');
+  const code = main.slice(main.indexOf('function batchDetail('), main.indexOf('function startDownloadBatchRunner(')) +
+    main.slice(main.indexOf('function serviceDownloadBackend('), main.indexOf('const batchActions ='));
+  const { backend, plan } = vm.runInNewContext(code + '\n({ backend: serviceDownloadBackend(state), plan: planSeriesOutputs });', {
+    state, createHash, randomUUID, METADATA_PARTS, artifactKind, outputTaskTypes, partForType, safeErrorText: String,
+    selectionBatch: require('./selection-batch'), serviceOptions: { root: os.tmpdir() }, outputMetadataWorker: null,
+    batchClosing: false, quitCleanup: false, storageError: null, batchActions: new Set(),
+    persistSelectionBatch({ summary }, _locator, origin, id) {
+      state.createBatch({ id, root: summary.root, quality: summary.quality, phase: 'submit', origin },
+        summary.rows.map(item => ({ item })));
+    },
+  });
+  const token = 'per-series-test';
+  const server = await startDownloadService({ token, port: 0, root: os.tmpdir() }, backend);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const post = async (body, key) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/download-jobs`, {
+      method: 'POST', body: JSON.stringify(body), headers: { Authorization: 'Bearer ' + token, 'Idempotency-Key': key },
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  const ids = ['123456', '123457', '123458', '123459', '123460'];
+  const all = ['media', 'metadata', 'comments', 'danmaku'];
+  const items = [['comments'], ['danmaku'], ['metadata'], ['media'], all].map((types, i) =>
+    ({ seriesId: ids[i], types }));
+  const chosen = await post({ items }, 'mixed');
+  assert.equal(chosen.status, 202);
+  const job = state.getBatch(chosen.data.jobId);
+  const expected = {
+    [ids[0]]: ['comments'], [ids[1]]: ['danmaku'], [ids[2]]: ['metadata'],
+    [ids[3]]: ['media'], [ids[4]]: ['comments', 'danmaku', 'media', 'metadata'],
+  };
+  for (const { item } of state.listBatchItems(job.id, 100, 0)) {
+    const episodes = [{ series_id: item.seriesId, vid: item.seriesId + '0', vid_index: 1 }];
+    plan(state, job, item, { series_id: item.seriesId, episodes });
+    assert.deepEqual(Object.keys(state.seriesTasks(job.id).get(item.seriesId)), expected[item.seriesId]);
+    const work = state.getMetadataWork(job.id, item.seriesId, episodes[0].vid);
+    assert.deepEqual(work && Object.keys(JSON.parse(work.parts)).sort(), item.seriesId === ids[3] ? undefined
+      : expected[item.seriesId].filter(type => type !== 'media').map(partForType).sort());
+    assert.equal(!!state.getMetadataWork(job.id, item.seriesId, ''), expected[item.seriesId].includes('metadata'));
+    assert.equal(state.outputPlan(job.id, item.seriesId).mediaTotal, Number(expected[item.seriesId].includes('media')));
+  }
+  assert.equal((await post({ items: [...items.slice(0, 4), { ...items[4], types: [...all].reverse() }, items[0]] }, 'mixed')).status, 200);
+  assert.equal((await post({ items: [{ ...items[0], types: ['danmaku'] }, ...items.slice(1)] }, 'mixed')).status, 409);
+  assert.equal((await post({ items, quality: '720p' }, 'mixed')).status, 409);
+  const merged = await post({ items: [items[0], { seriesId: ids[0], types: ['danmaku'] }] }, 'merged');
+  assert.deepEqual(state.getBatch(merged.data.jobId).origin.typesBySeries, { [ids[0]]: ['comments', 'danmaku'] });
+  for (const invalid of [
+    { items: [] }, { items: [{ seriesId: ids[0], types: [] }] },
+    { items: [{ seriesId: ids[0], types: ['base'] }] }, { items: [{ seriesId: 123456, types: all }] },
+    { items: Array(501).fill(items[0]) }, { items, seriesIds: ids }, { items, outputs: ['metadata'] },
+  ]) assert.equal((await post(invalid, 'invalid')).status, 400, JSON.stringify(invalid).slice(0, 100));
+  assert.equal((await post({ items: [{ seriesId: ids[3], types: ['media'] }] }, 'single-kind')).status, 202);
+  assert.equal((await post({ items: [items[4]] }, 'all-kinds')).status, 202);
+
+  const legacy = await post({ seriesIds: [ids[0]], outputs: ['metadata'] }, 'legacy-batch');
+  assert.equal(legacy.status, 202);
+  const oldBatch = state.getBatch(legacy.data.jobId);
+  assert.deepEqual(outputTaskTypes(oldBatch.origin, ids[0]), ['metadata', 'comments', 'danmaku']);
+  assert.equal((await post({ items: [{ seriesId: ids[0], types: ['metadata', 'comments', 'danmaku'] }] }, 'legacy-batch')).status, 200);
+  const oldSingle = await post({ seriesId: ids[1] }, 'legacy-single');
+  assert.equal(oldSingle.status, 202);
+  assert.equal(oldSingle.data.seriesId, ids[1]);
+  assert.equal((await post({ seriesId: ids[1] }, 'legacy-single')).status, 200);
+});

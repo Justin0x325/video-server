@@ -14,7 +14,7 @@ const { createRequestScheduler, installRequestScheduler, requestSettings, manage
 const { artifactKind } = require('./download-state');
 const { isIdNamedEpisode } = require('./download-names');
 const { requestTime } = require('./request-signal');
-const { currentArtifact, episodeArtifacts } = require('./artifact-files');
+const { artifactRecord, checkMetadataSnapshot, currentArtifact, episodeArtifacts } = require('./artifact-files');
 
 const repo = path.resolve(__dirname, '../..');
 const availableSources = new Set(['hongguo', 'xifan', 'hema']);
@@ -69,7 +69,7 @@ function updatedSeries(previous, detail, total) {
     episodes: [...detail.episodes, ...previousOnly].sort((a, b) => a.vid_index - b.vid_index) };
 }
 
-async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats, saveMetadata, preservesArtifact }) {
+async function refreshLibrary({ files, series, settings, dataDir, outputDir, signal, stats, saveMetadata, preservesArtifact, verifyMetadata, saveCollected }) {
   process.env.HG_DOWNLOAD_SERVICE_DATA = dataDir;
   const proxy = createProxyConfig();
   const network = proxy.normalizeSettings({ proxy_enabled: true, proxy_mode: 'system', ...settings });
@@ -139,6 +139,9 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
             quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
             probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
             preserveMetadata: (episodeId, part) => preservesArtifact?.(source, seriesId, episodeId, part),
+            verifyMetadata: (episodeId, kind, file, snapshot) => verifyMetadata?.(source, seriesId, episodeId, kind, file, snapshot),
+            onCollected: (episodeId, kind, file, collectedAt) => saveCollected?.(seriesId, episodeId, kind, file,
+              episodeId ? Number(episode.vid_index) : null, collectedAt),
           }));
         saveMetadata(task.id, result?.complete ? 'completed' : 'pending');
         const directory = path.dirname(task.savePath);
@@ -213,6 +216,13 @@ async function main() {
     await refreshLibrary({ files: files.map(file => ({ ...file, root })), series: state.series, settings, dataDir,
       outputDir, signal: controller.signal, stats,
       preservesArtifact: (source, id, episodeId, part) => currentArtifact(root, downloadState.getArtifact(source, id, episodeId, artifactKind(part))),
+      verifyMetadata(source, seriesId, episodeId, kind, file, snapshot) {
+        checkMetadataSnapshot(root, file, snapshot, downloadState.getArtifact(source, seriesId, episodeId, kind));
+      },
+      saveCollected(seriesId, episodeId, kind, file, index, collectedAt) {
+        const record = artifactRecord(root, file, { seriesId, episodeId, kind, index });
+        downloadState.registerArtifacts([{ ...record, representation: 'split', collectedAt }]);
+      },
       saveMetadata(id, status) {
         const task = records.get(id);
         const episode = task.hongguoInfo;

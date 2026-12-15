@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { createCollectionState, TYPES: BATCH_TASK_TYPES, typeFor: artifactKind, activeWork } = require('./collection-state');
+const { createCollectionState, TYPES: BATCH_TASK_TYPES, typeFor: artifactKind, activeWork, outputTaskTypes } = require('./collection-state');
 const { currentArtifact, legacyDiscussionReady } = require('./artifact-files');
 
 const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
@@ -115,6 +115,8 @@ function openDownloadState(file) {
       db.exec('ALTER TABLE output_metadata ADD COLUMN parts TEXT');
     if (!db.prepare('PRAGMA table_info(artifacts)').all().some(column => column.name === 'representation'))
       db.exec("ALTER TABLE artifacts ADD COLUMN representation TEXT NOT NULL DEFAULT 'legacy'");
+    if (!db.prepare('PRAGMA table_info(artifacts)').all().some(column => column.name === 'collected_at'))
+      db.exec('ALTER TABLE artifacts ADD COLUMN collected_at TEXT');
     if (!db.prepare('PRAGMA table_info(download_batch_items)').all().some(column => column.name === 'confirmed')) {
       db.exec(`BEGIN IMMEDIATE;
         ALTER TABLE download_batch_items ADD COLUMN confirmed TEXT;
@@ -211,14 +213,16 @@ function openDownloadState(file) {
     };
   }
   const putArtifact = db.prepare(`INSERT INTO artifacts
-    (source, series_id, episode_id, kind, episode_index, relative_path, size, identity, status, representation)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)
+    (source, series_id, episode_id, kind, episode_index, relative_path, size, identity, status, representation, collected_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
     ON CONFLICT (source, series_id, episode_id, kind) DO UPDATE SET
       episode_index=excluded.episode_index, relative_path=excluded.relative_path, size=excluded.size,
-      identity=excluded.identity, status='ready', representation=excluded.representation WHERE artifacts.status != 'deleting'`);
+      identity=excluded.identity, status='ready', representation=excluded.representation,
+      collected_at=COALESCE(excluded.collected_at, CASE WHEN artifacts.identity=excluded.identity
+        AND artifacts.size=excluded.size THEN artifacts.collected_at END) WHERE artifacts.status != 'deleting'`);
   function saveArtifact(row) {
     if (!putArtifact.run(row.source, row.seriesId, row.episodeId, row.kind, row.index, row.relativePath,
-      row.size, JSON.stringify(row.identity), row.representation || 'legacy').changes) throw new Error('该成品正在删除');
+      row.size, JSON.stringify(row.identity), row.representation || 'legacy', row.collectedAt ?? null).changes) throw new Error('该成品正在删除');
   }
   const readArtifact = db.prepare(`SELECT * FROM artifacts WHERE source=? AND series_id=? AND episode_id=? AND kind=?`);
   const readOutputPlan = db.prepare('SELECT directory FROM output_plans WHERE batch=? AND series=?');
@@ -246,7 +250,7 @@ function openDownloadState(file) {
           (json_extract(held.payload,'$.paused') OR json_extract(held.payload,'$.cancelledAt') IS NOT NULL)))
     ORDER BY work.retry_at, work.rowid LIMIT 1`);
   const checkpointCleanup = db.prepare(`DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?
-    AND (part=? OR part=? || ':partial')`);
+    AND part IN (?, ? || ':partial', ? || ':publication')`);
   const markInvalidArtifact = db.prepare(`UPDATE artifacts SET status='invalid' WHERE source=? AND series_id=? AND episode_id=?
     AND kind=? AND identity=? AND status='ready'`);
   function checkedArtifact(root, source, series, episode, type, index) {
@@ -417,10 +421,7 @@ function openDownloadState(file) {
   function enabledTypes(batch, series) {
     const origin = batch.origin || {};
     if (origin.type !== 'outputs') return origin.kind === 'automatic' ? BATCH_TASK_TYPES.slice(1) : BATCH_TASK_TYPES;
-    const selection = origin.selection?.[series];
-    return BATCH_TASK_TYPES.filter(type => type === 'media' ? origin.outputs.includes('media')
-      : origin.outputs.includes('metadata') && (!selection || type === 'metadata' && selection.seriesMetadata ||
-        selection.metadata.some(item => (item.parts || METADATA_PARTS).includes(type === 'metadata' ? 'base' : type))));
+    return outputTaskTypes(origin, series);
   }
 
   function syncDirectory(batch, item, status, error) {
@@ -603,7 +604,7 @@ function openDownloadState(file) {
         if (result.status === 'completed' && job.root && !metadataArtifact(job.root, id[1], row.series, row.episode,
           id[3], work.episode_index)) throw new Error('元数据成品未通过校验');
         collection.put(id, row.episode, work.episode_index, result);
-        if (result.status === 'completed') checkpointCleanup.run(row.batch, row.series, row.episode, row.part, row.part);
+        if (result.status === 'completed') checkpointCleanup.run(row.batch, row.series, row.episode, row.part, row.part, row.part);
         const summary = storeWorkSummary(row.batch, row.series, row.episode);
         if (summary.status === 'completed')
           db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?').run(row.batch, row.series, row.episode);
