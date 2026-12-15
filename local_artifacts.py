@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import io
 import json
 import os
 import re
@@ -59,7 +58,6 @@ class LocalArtifacts:
         series_ready = False
         series_collected_at = None
         flags = {"media": "mediaReady", "metadata": "metadataReady", "comments": "commentsReady", "danmaku": "danmakuReady"}
-        direct_discussion = set()
         for row in self.read_rows(source, series_id):
             try:
                 descriptor = self.open_verified(row)
@@ -73,12 +71,8 @@ class LocalArtifacts:
                         series_ready = True
                         series_collected_at = collected_at
                     continue
-                combined = None
-                if self.is_combined(row):
-                    try:
-                        combined = self.legacy_document(stream)
-                    except ArtifactError:
-                        continue
+                if kind == "metadata" and not self.is_episode_metadata(stream, row):
+                    continue
                 if kind not in flags:
                     continue
                 episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
@@ -86,13 +80,6 @@ class LocalArtifacts:
                                                      "collectedAt": dict.fromkeys(flags)})
                 episode[flags[kind]] = True
                 episode["collectedAt"][kind] = collected_at
-                if kind in ("comments", "danmaku"):
-                    direct_discussion.add((vid, kind))
-                if combined is not None:
-                    for part in ("comments", "danmaku"):
-                        if (vid, part) not in direct_discussion and self.legacy_part_ready(combined.get(part), part):
-                            episode[flags[part]] = True
-                            episode["collectedAt"][part] = collected_at
         return {"source": source, "seriesId": series_id, "seriesMetadataReady": series_ready,
                 "seriesCollectedAt": {"metadata": series_collected_at}, "episodes": list(episodes.values())}
 
@@ -116,57 +103,30 @@ class LocalArtifacts:
             if source != "hongguo" and vid.rsplit(":", 1)[0] != series_id:
                 raise ArtifactError(404, "分集不属于所传剧目")
         rows = self.read_rows(source, series_id, vid, kind)
-        if kind in {"comments", "danmaku"}:
-            rows += [row for row in self.read_rows(source, series_id, vid, "metadata") if self.is_combined(row)]
         for row in rows:
             try:
                 descriptor = self.open_verified(row)
             except ArtifactError:
                 continue
             with os.fdopen(descriptor, "rb") as stream:
-                if vid and self.is_combined(row):
-                    converted = self.legacy_content(stream, kind)
-                    yield io.BytesIO(converted), len(converted), "application/json"
-                else:
-                    yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
+                if vid and kind == "metadata":
+                    if not self.is_episode_metadata(stream, row):
+                        break
+                    stream.seek(0)
+                yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
                 return
         raise ArtifactError(404, "成品未就绪或已下架")
 
     @staticmethod
-    def is_combined(row):
-        return row["kind"] == "metadata" and ("representation" not in row.keys() or row["representation"] == "legacy")
-
-    @staticmethod
-    def legacy_document(stream):
+    def is_episode_metadata(stream, row):
         try:
             data = json.load(stream)
-            if not isinstance(data, dict) or data.get("kind") != "episode":
-                raise ValueError()
-        except ValueError as error:
-            raise ArtifactError(404, "成品未就绪或无法读取") from error
-        return data
-
-    @staticmethod
-    def legacy_part_ready(part, kind):
-        if not isinstance(part, dict) or part.get("status") != "available":
+        except ValueError:
             return False
-        if kind == "comments":
-            return part.get("source") == "official" and part.get("stop_reason") == "source_end"
-        return not part.get("truncated") and part.get("stop_reason") in {"source_end", "timeline_end"}
-
-    @classmethod
-    def legacy_content(cls, stream, kind):
-        data = cls.legacy_document(stream)
-        if kind == "metadata":
-            for part in ("comments", "danmaku"):
-                data.pop(part, None)
-        else:
-            part = data.get(kind)
-            if not cls.legacy_part_ready(part, kind):
-                raise ArtifactError(404, "成品未就绪或无法读取")
-            fields = ("schema_version", "series_id", "source", "episode_id", "index", "fetched_at")
-            data = {**{field: data.get(field) for field in fields}, "kind": kind, kind: part}
-        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+        return (isinstance(data, dict) and data.get("kind") == "episode"
+                and data.get("series_id") == row["series_id"] and data.get("episode_id") == row["episode_id"]
+                and data.get("source") in (None, row["source"])
+                and "comments" not in data and "danmaku" not in data)
 
     def open_verified(self, row):
         parts = row["relative_path"].split("/")

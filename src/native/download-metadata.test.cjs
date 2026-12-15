@@ -184,7 +184,7 @@ test('exports a shared series document and per-episode metadata, and retries onl
   assert.equal(commentsRequests, 2);
 });
 
-test('upgrades old metadata and preserves old danmaku while retrying a truncated or failed capture', async t => {
+test('preserves saved danmaku while retrying a truncated or failed capture', async t => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'hg-metadata-upgrade-'));
   t.after(() => fs.rm(folder, { recursive: true, force: true }));
   const seriesId = '1234567', episodeId = '7654321';
@@ -192,8 +192,14 @@ test('upgrades old metadata and preserves old danmaku while retrying a truncated
   const available = { status: 'available' };
   await fs.writeFile(seriesFile, JSON.stringify({ kind: 'series', series_id: seriesId, source: 'hongguo', public: available }));
   await fs.writeFile(episodeFile, JSON.stringify({ kind: 'episode', series_id: seriesId, episode_id: episodeId,
-    quality: '720p', public: { ...available, source: 'video_detail' }, comments: available,
+    quality: '720p', public: { ...available, source: 'video_detail' },
+  }));
+  await fs.writeFile(episodeFile.replace(/\.metadata\.json$/, '.danmaku.json'), JSON.stringify({
+    kind: 'danmaku', series_id: seriesId, episode_id: episodeId, index: 1,
     danmaku: { ...available, truncated: true, items: [{ time: 1, text: '已抓到' }, { time: 2, text: '只在旧数据中' }] },
+  }));
+  await fs.writeFile(episodeFile.replace('.metadata.json', '.comments.json'), JSON.stringify({
+    kind: 'comments', series_id: seriesId, episode_id: episodeId, index: 1, comments: available,
   }));
   let attempts = 0, mediaProbes = 0, officialReads = 0;
   const inputs = {
@@ -222,8 +228,7 @@ test('upgrades old metadata and preserves old danmaku while retrying a truncated
   assert.equal(first.schema_version, 2);
   assert.equal(first.danmaku.status, 'partial');
   assert.equal(first.danmaku.total, 2);
-  const legacy = await read(episodeFile.replace(/\.json$/, '.combined.json'));
-  assert.equal(legacy.danmaku.items[1].text, '只在旧数据中');
+  assert.equal(first.danmaku.items[1].text, '只在旧数据中');
   assert.equal(first.danmaku.stop_reason, 'request_error');
   assert.equal(first.media.duration_seconds, 81);
   assert.equal(first.source_provider, 'web');
@@ -312,7 +317,14 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   const available = { status: 'available' };
   await fs.writeFile(file, JSON.stringify({ kind: 'episode', schema_version: 2, series_id: seriesId, episode_id: vid,
     public: { status: 'unavailable', code: 'EPISODE_COMMENTS_UNAVAILABLE' },
-    danmaku: available, comments: { ...available, limited: true, items: [{ content: '原官网预览' }] },
+  }));
+
+  await fs.writeFile(file.replace('.metadata.json', '.comments.json'), JSON.stringify({
+    kind: 'comments', series_id: seriesId, episode_id: vid,
+    comments: { ...available, limited: true, items: [{ content: '原官网预览' }] },
+  }));
+  await fs.writeFile(file.replace('.metadata.json', '.danmaku.json'), JSON.stringify({
+    kind: 'danmaku', schema_version: 2, series_id: seriesId, episode_id: vid, danmaku: available,
   }));
 
   const cursors = [];

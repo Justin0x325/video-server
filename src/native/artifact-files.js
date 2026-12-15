@@ -27,7 +27,7 @@ function checkMetadataSnapshot(root, file, snapshot, record) {
   if (!snapshot.stat) return;
   const observed = artifactFingerprint(snapshot.stat);
   const expected = record && { size: record.size, identity: JSON.parse(record.identity) };
-  const owned = record?.relative_path === relativePath && ['ready', 'invalid'].includes(record.status) &&
+  const owned = record?.relative_path === relativePath && ['ready', 'invalid', 'partial'].includes(record.status) &&
     expected.identity.inode === observed.identity.inode && expected.identity.device === observed.identity.device;
   // A damaged registered inode can be repaired. Preserve externally substituted files and valid edits.
   if (record && (!owned || snapshot.data !== null && !sameArtifactFingerprint(expected, observed)) ||
@@ -56,21 +56,25 @@ function artifactRecord(root, file, { seriesId, episodeId = '', index = null, ki
 function currentArtifact(root, row) {
   if (row?.status !== 'ready') return false;
   try {
-    const { size, identity } = inspectFile(root, row.relative_path);
+    const { file, size, identity } = inspectFile(root, row.relative_path);
     const recorded = JSON.parse(row.identity);
-    return size === row.size && Object.keys(identity).every(key => identity[key] === recorded[key]);
+    if (size !== row.size || !Object.keys(identity).every(key => identity[key] === recorded[key])) return false;
+    if (row.kind === 'metadata' && row.episode_id) {
+      const { validateEpisodeSidecar } = require('./download-metadata');
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const before = fs.fstatSync(fd, { bigint: true });
+        if (!before.isFile() || !sameArtifactFingerprint({ size, identity }, artifactFingerprint(before))) return false;
+        const data = JSON.parse(fs.readFileSync(fd, 'utf8'));
+        if (!data || !sameArtifactFingerprint({ size, identity }, artifactFingerprint(fs.fstatSync(fd, { bigint: true })))) return false;
+        validateEpisodeSidecar(data, { source: row.source, series_id: row.series_id,
+          episode_id: row.episode_id, index: row.episode_index }, 'episode');
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return true;
   } catch { return false; }
-}
-
-function legacyDiscussionReady(root, row, part) {
-  if (!row || row.representation !== 'legacy' || !row.episode_id) return null;
-  try {
-    const { discussionComplete, validateEpisodeSidecar } = require('./download-metadata');
-    const data = JSON.parse(fs.readFileSync(path.join(root, row.relative_path), 'utf8'));
-    validateEpisodeSidecar(data, { source: row.source, series_id: row.series_id,
-      episode_id: row.episode_id, index: row.episode_index }, 'episode');
-    return discussionComplete(part, data[part]) ? row : null;
-  } catch { return null; }
 }
 
 function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
@@ -91,10 +95,7 @@ function episodeArtifacts(root, file, { seriesId, episodeId, index }, state) {
       const ready = part === 'base' ? data.public?.status === 'available' ||
         (source !== 'hongguo' && data.public?.status === 'unavailable') : discussionComplete(part, data[part]);
       if (!ready) continue;
-      const combined = part === 'base' && (data.comments || data.danmaku);
-      // Older rows used "legacy" to signify that all three sections had already completed.
-      if (combined && !(discussionComplete('comments', data.comments) && discussionComplete('danmaku', data.danmaku))) continue;
-      artifacts.push({ ...record, representation: combined ? 'legacy' : 'split' });
+      artifacts.push(record);
     } catch {}
   }
   return artifacts;
@@ -110,4 +111,4 @@ function deleteArtifactFile(root, row) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-module.exports = { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact, legacyDiscussionReady, deleteArtifactFile, episodeArtifacts };
+module.exports = { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact, deleteArtifactFile, episodeArtifacts };

@@ -358,3 +358,19 @@ test('a verified publication checkpoint recovers a replaced metadata inode after
   assert.ok(currentArtifact(runtime.root, runtime.key('metadata')));
   assert.equal(runtime.key('metadata').collected_at, next);
 });
+
+test('an unfinished standalone official comments file contributes its items during backfill', async t => {
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  const directory = path.join(runtime.root, sid);
+  await fs.mkdir(directory);
+  const file = path.join(directory, `1_${vid}_comments.json`);
+  const item = { id: 'previous', content: '已有评论' };
+  await fs.writeFile(file, JSON.stringify({
+    kind: 'comments', schema_version: 2, source: 'hongguo', series_id: sid, episode_id: vid, index: 1,
+    comments: { status: 'partial', source: 'official', stop_reason: 'page_limit', items: [item] },
+  }));
+  runtime.plan('comments-only', ['comments']);
+  await until(() => runtime.tasks('comments-only').comments.completed === 1);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).comments.items, [item]);
+  assert.equal(runtime.lookups(), 0);
+});

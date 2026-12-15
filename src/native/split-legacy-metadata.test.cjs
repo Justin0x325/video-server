@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+const { artifactRecord, sameArtifactFingerprint } = require('./artifact-files');
+const { openDownloadState } = require('./download-state');
+
+const series = '7609630308928867352';
+const episode = '7609630308928867353';
+const source = 'hongguo';
+const timestamp = '2026-12-15T12:12:00.000Z';
+const original = {
+  kind: 'episode', schema_version: 2, series_id: series, episode_id: episode, source, index: 1,
+  public: { status: 'available', like_count: 9 }, fetched_at: '2026-12-15T14:00:00+02:00',
+  comments: { status: 'available', source: 'official', stop_reason: 'source_end', items: [], fetched_at: timestamp },
+  danmaku: { status: 'partial', truncated: true, stop_reason: 'page_limit', items: [{ time: 2, text: 'actual item' }] },
+};
+const expectedBase = '2026-12-15T12:00:00.000Z';
+const script = path.resolve(__dirname, '../../scripts/migrations/split-legacy-metadata.js');
+
+function setup(t, doc = original, logged = true, oldNames = false) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-metadata-migration-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'output');
+  const dataDir = path.join(scratch, 'state');
+  const name = oldNames ? 'E1.metadata.json' : `1_${episode}_metadata.json`;
+  const sub = path.join(root, series);
+  fs.mkdirSync(sub, { recursive: true });
+  fs.mkdirSync(dataDir);
+  const database = path.join(dataDir, 'download-state.sqlite');
+  const file = path.join(sub, name);
+  const raw = Buffer.from(JSON.stringify(doc));
+  fs.writeFileSync(file, raw);
+  const db = new DatabaseSync(database);
+  db.exec(`CREATE TABLE artifacts (source TEXT NOT NULL, series_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+    kind TEXT NOT NULL, episode_index INTEGER, relative_path TEXT NOT NULL, size INTEGER NOT NULL,
+    identity TEXT NOT NULL, status TEXT NOT NULL, representation TEXT NOT NULL DEFAULT 'legacy',
+    PRIMARY KEY(source,series_id,episode_id,kind));`);
+  if (logged) {
+    const record = artifactRecord(root, file, { kind: 'metadata', seriesId: series, episodeId: episode, index: 1 });
+    db.prepare("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,'ready','legacy')")
+      .run(source, series, episode, 'metadata', 1, record.relativePath, record.size, JSON.stringify(record.identity));
+  }
+  db.close();
+  const archive = path.join(root, '.metadata-migration-backup', series, name);
+  const run = (...options) => {
+    const result = spawnSync(process.execPath, [script, '--data-dir', dataDir, '--output-dir', root, ...options], { encoding: 'utf8' });
+    if (result.error) throw result.error;
+    return { code: result.status, stderr: result.stderr, stats: result.stdout && JSON.parse(result.stdout) };
+  };
+  const query = sql => {
+    const db = new DatabaseSync(database);
+    try { return db.prepare(sql).all(); } finally { db.close(); }
+  };
+  return { dataDir, database, root, sub, file, name, raw, archive, run, query };
+}
+
+test('preview is read-only, migration preserves data and timestamps, and rerun keeps file identities', t => {
+  const m = setup(t);
+  const seriesFile = path.join(m.sub, `${series}_metadata.json`);
+  fs.writeFileSync(seriesFile, JSON.stringify({ kind: 'series', source, series_id: series,
+    public: { status: 'available' }, episodes: [{ index: 1, episode_id: episode }] }));
+  const oldDb = fs.readFileSync(m.database);
+  const dry = m.run('--dry-run');
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.deepEqual(dry.stats, { dryRun: true, combined: 1, seriesMetadata: 1, episodeMetadata: 1, comments: 1,
+    danmaku: 1, artifacts: 4, skipped: 0, failed: 0 });
+  assert.deepEqual(fs.readFileSync(m.database), oldDb);
+  assert.deepEqual(fs.readFileSync(m.file), m.raw);
+  assert.equal(fs.existsSync(m.archive), false);
+  assert.equal(fs.existsSync(path.join(m.dataDir, 'service-lock.sqlite')), false);
+
+  const apply = m.run();
+  assert.equal(apply.code, 0, apply.stderr);
+  assert.equal(apply.stats.artifacts, 4);
+  assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+  const base = JSON.parse(fs.readFileSync(m.file));
+  assert.deepEqual(base.public, original.public);
+  assert.ok(!('comments' in base) && !('danmaku' in base));
+
+  const rows = m.query('SELECT * FROM artifacts ORDER BY episode_id,kind');
+  assert.deepEqual(rows.map(row => [row.episode_id, row.kind, row.status, row.collected_at]), [
+    ['', 'metadata', 'ready', null],
+    [episode, 'comments', 'ready', timestamp],
+    [episode, 'danmaku', 'partial', expectedBase],
+    [episode, 'metadata', 'ready', expectedBase],
+  ]);
+  for (const row of rows) {
+    const info = artifactRecord(m.root, path.join(m.root, row.relative_path), {
+      seriesId: series, episodeId: row.episode_id, index: row.episode_index, kind: row.kind,
+    });
+    assert.ok(sameArtifactFingerprint({ size: row.size, identity: JSON.parse(row.identity) }, info));
+  }
+  const available = openDownloadState(m.database);
+  t.after(() => available.close());
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(m.root, rows[2].relative_path))).danmaku, original.danmaku);
+  assert.equal(available.checkedArtifact(m.root, source, series, episode, 'danmaku', 1), null);
+  assert.ok(available.checkedArtifact(m.root, source, series, episode, 'comments', 1));
+  const job = { id: 'metadata-after-upgrade', root: m.root, phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } };
+  available.createBatch(job, []);
+  available.planOutputs(job.id, series, { metadataTotal: 1 }, [
+    { source, episodeId: '' },
+    { source, episodeId: episode, episode: { vid_index: 1 } },
+  ]);
+  assert.equal(available.nextMetadataPart('base'), undefined);
+  assert.equal(available.nextMetadataPart('comments'), undefined);
+  assert.equal(available.nextMetadataPart('danmaku').episode, episode);
+
+  const again = m.run();
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(again.stats.artifacts, 0);
+  assert.deepEqual(m.query('SELECT * FROM artifacts ORDER BY episode_id,kind'), rows);
+});
+
+test('rerun after a failed SQLite transaction reconciles files published before rollback', t => {
+  const m = setup(t);
+  const db = new DatabaseSync(m.database);
+  db.exec(`CREATE TRIGGER fail_metadata_migration BEFORE INSERT ON artifacts WHEN NEW.kind='comments'
+    BEGIN SELECT RAISE(ABORT, 'fixture refuses comments'); END;`);
+  const first = m.run();
+  assert.equal(first.code, 1);
+  assert.match(first.stderr, /fixture refuses comments/);
+  assert.equal(m.query('SELECT count(*) AS n FROM artifacts')[0].n, 1);
+  assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+  assert.equal(JSON.parse(fs.readFileSync(m.file)).comments, undefined);
+  db.exec('DROP TRIGGER fail_metadata_migration');
+  db.close();
+  const again = m.run();
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(again.stats.artifacts, 3);
+  assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+});
+
+test('unregistered historical name is supported and missing sections do not manufacture outputs', t => {
+  const m = setup(t, { ...original, fetched_at: undefined, comments: { status: 'pending', items: [] }, danmaku: null }, false, true);
+  const result = m.run();
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(m.query('SELECT kind, relative_path, collected_at FROM artifacts').map(row => [...Object.values(row)]),
+    [['metadata', `${series}/E1.metadata.json`, null]]);
+  assert.deepEqual(fs.readdirSync(m.sub), ['E1.metadata.json']);
+  assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+});
+
+test('conflicting or replaced files leave the original and the affected artifact row intact', t => {
+  const m = setup(t);
+  const commentsFile = m.file.replace('_metadata.json', '_comments.json');
+  const conflict = { kind: 'comments', source, series_id: '12345678', episode_id: episode, index: 1, comments: original.comments };
+  fs.writeFileSync(commentsFile, JSON.stringify(conflict));
+  const preview = m.run('--dry-run');
+  assert.equal(preview.code, 1);
+  assert.match(preview.stderr, /分集元数据文件归属不匹配/);
+  const apply = m.run();
+  assert.equal(apply.code, 1);
+  assert.equal(apply.stats.failed, 1);
+  assert.equal(fs.existsSync(m.archive), false);
+  assert.deepEqual(fs.readFileSync(m.file), m.raw);
+  assert.deepEqual(JSON.parse(fs.readFileSync(commentsFile)), conflict);
+  assert.equal(m.query('SELECT count(*) AS n FROM artifacts')[0].n, 1);
+});
+
+test('an earlier .combined.json backup cannot turn a split wrapper timestamp into an unknown capture time', t => {
+  const { fetched_at, comments, ...base } = original;
+  const prior = { ...base, comments: { ...comments, fetched_at: undefined } };
+  const m = setup(t, prior, false);
+  const { comments: saved, danmaku, ...plain } = prior;
+  fs.renameSync(m.file, m.file.replace('.json', '.combined.json'));
+  fs.writeFileSync(m.file, JSON.stringify(plain));
+  const commentsPath = m.file.replace('_metadata.json', '_comments.json');
+  fs.writeFileSync(commentsPath, JSON.stringify({ kind: 'comments', schema_version: 2, source,
+    series_id: series, episode_id: episode, index: 1, comments: saved, fetched_at: timestamp }));
+  const result = m.run();
+  assert.equal(result.code, 0, result.stderr);
+  const row = m.query("SELECT * FROM artifacts WHERE kind='comments'")[0];
+  assert.equal(row.collected_at, null);
+  assert.equal(JSON.parse(fs.readFileSync(commentsPath)).fetched_at, timestamp);
+});

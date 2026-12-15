@@ -592,7 +592,33 @@ SQLite 同时维护任务记录和固定成品根目录的 `artifacts` 台账。
 - 评论以遍历到上游明确的末页为完成依据。弹幕通过上游明确的末页或已验证视频的完整时间轴判断。没有视频时可以按游标采集，只有已确认末页才能登记弹幕就绪。缺游标、游标停滞、预览或截断均保留为未完成。
 - 当前只有红果支持完整的分集评论和弹幕。西饭和河马仍可生成整剧和分集基础 JSON，讨论部分报告来源未接入。
 
-已登记的旧合并 JSON 可由 Python 兼容读取，`type=metadata` 提取基础信息，`type=comments` 和 `type=danmaku` 提取原有完整区段。旧文件在再次采集时原子拆分，原始合并文档另存为 `*_metadata.combined.json`。路径或文件归属冲突会保留原文件并报告错误。旧消费者如需三份数据，按相应类型分别读取。
+三类文件按各自的 `artifacts.kind` 查找。含有评论或弹幕区块的合并文件需要在升级前执行[一次性迁移](#历史合并元数据迁移)。
+
+#### 历史合并元数据迁移
+
+在当前仓库根目录运行，使用部署中的同一资料目录和成品目录。Node.js 版本与 Worker 一致。预览以只读方式检查文件和 SQLite，建议在停写后再执行一次预览，以获得正式迁移前的一致快照。
+
+```bash
+node scripts/migrations/split-legacy-metadata.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos --dry-run
+```
+
+正式执行前停止使用该资料目录的 Worker 和手动补采脚本。迁移会持有与 Worker 相同的实例锁。SQLite 可在停写后备份。
+
+```bash
+node scripts/migrations/split-legacy-metadata.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos
+```
+
+| 历史文件 | 迁移结果 |
+| --- | --- |
+| `<剧目ID>_metadata.json` 或 `series.metadata.json` | 整剧基础 JSON 沿用原路径，台账的 `episode_id` 为空字符串。 |
+| `<集号>_<分集ID>_metadata.json` | 基础 JSON 沿用原名。同目录按现有后缀写 `_comments.json` 和 `_danmaku.json`。 |
+| `<原视频名>.metadata.json` | 基础 JSON 沿用原名。同目录按原命名写 `.comments.json` 和 `.danmaku.json`。 |
+
+合并原件按原相对路径归档在成品根目录的 `.metadata-migration-backup/`，保留原始字节。只迁移已有内容。符合现有完整性要求的评论和弹幕登记为 `ready`，已有部分内容登记为 `partial` 并可继续补采。已下架的成果不会恢复。采集时间优先使用对应区段的 `fetched_at`，随后使用可信的文件级时间，未知时间写入 `NULL`。
+
+脚本逐文件原子发布，并在同一个 SQLite 事务内按 `(source, series_id, episode_id, kind)` 更新路径、大小、文件身份、状态和时间。每份文件都会核对 JSON 与台账。标准输出提供 `combined`、`seriesMetadata`、`episodeMetadata`、`comments`、`danmaku`、`artifacts`、`skipped` 和 `failed` 计数。存在失败时退出码为 1，标准错误逐条包含文件和原因。预览中的计数表示预计变更。
+
+若中断发生在文件发布后、SQLite 提交前，直接重跑同一命令。脚本从归档核对已发布的文件并补登记。遇到归属冲突、已有不同内容的目标或不安全路径时，保留原件和目标，核实文件及台账后再重跑。失败归零后启动服务，可用 `GET /v1/artifacts` 和 `GET /v1/artifacts/file` 查看迁移后的就绪成果。
 
 #### 兼容批次的成品与采集
 

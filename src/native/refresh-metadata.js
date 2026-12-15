@@ -221,7 +221,7 @@ async function main() {
       },
       saveCollected(seriesId, episodeId, kind, file, index, collectedAt) {
         const record = artifactRecord(root, file, { seriesId, episodeId, kind, index });
-        downloadState.registerArtifacts([{ ...record, representation: 'split', collectedAt }]);
+        downloadState.registerArtifacts([{ ...record, collectedAt }]);
       },
       saveMetadata(id, status) {
         const task = records.get(id);

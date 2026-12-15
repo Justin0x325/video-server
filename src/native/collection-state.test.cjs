@@ -25,10 +25,10 @@ function setup(t) {
     state.createBatch(job, programs.map(seriesId => ({ item: { source, seriesId } })));
     return job;
   }
-  function save(series, vid, kind, data, representation = 'split', register = true) {
+  function save(series, vid, kind, data, register = true) {
     const file = path.join(root, `${series}-${vid}-${kind}.json`);
     fs.writeFileSync(file, JSON.stringify(data));
-    const record = { ...artifactRecord(root, file, { seriesId: series, episodeId: vid, kind, index: vid ? 1 : null }), representation };
+    const record = artifactRecord(root, file, { seriesId: series, episodeId: vid, kind, index: vid ? 1 : null });
     if (register) state.registerArtifacts([record]);
     return { file, record };
   }
@@ -62,7 +62,9 @@ test('persisted program tasks represent whole-program metadata and each missing 
   const { record: localVideo } = runtime.save(first, episode, 'media', 'locally verified');
   runtime.save(first, '', 'metadata', { source, kind: 'series', series_id: first });
   runtime.save(first, episode, 'metadata', episodeDocument(first));
-  runtime.save(second, episode, 'metadata', { ...episodeDocument(second), comments, danmaku }, 'legacy');
+  runtime.save(second, episode, 'metadata', episodeDocument(second));
+  runtime.save(second, episode, 'comments', { ...episodeDocument(second), kind: 'comments', comments });
+  runtime.save(second, episode, 'danmaku', { ...episodeDocument(second), kind: 'danmaku', danmaku });
   for (const series of [first, second])
     state.planOutputs('mixed', series, { mediaTotal: 1, metadataTotal: 1 }, [seriesInput, episodeInput]);
   const taskFor = (id, series, status, admission) => ({ id, status, downloadAttempt: id, desktopBatchId: 'mixed',
@@ -85,7 +87,7 @@ test('persisted program tasks represent whole-program metadata and each missing 
   assert.equal(state.seriesTasks('mixed').get(second).comments.completed, 1);
   assert.equal(state.batchTasks('mixed').media.pending, 1);
 
-  const { record: downloaded } = runtime.save(second, episode, 'media', 'freshly verified', 'split', false);
+  const { record: downloaded } = runtime.save(second, episode, 'media', 'freshly verified', false);
   state.tasks.update([{ ...remote, status: 'completed' }], [], [downloaded]);
   const durable = runtime.read('SELECT status,progress FROM series_tasks WHERE batch_id=? AND series_id=? AND data_type=?', 'mixed', second, 'media')[0];
   assert.equal(durable.status, 'completed');
@@ -104,7 +106,7 @@ test('work changes persist immediately, restore independent checkpoints, and lea
   const base = runtime.state.nextMetadataPart('base');
   assert.throws(() => runtime.state.saveMetadataPart(base, { status: 'completed' }), /未通过校验/);
   assert.equal(runtime.state.seriesTasks(job.id).get(first).metadata.completed, 0);
-  const { record } = runtime.save(first, episode, 'metadata', episodeDocument(first), 'split', false);
+  const { record } = runtime.save(first, episode, 'metadata', episodeDocument(first), false);
   runtime.state.saveMetadataPart(base, { status: 'completed' }, [record]);
   const dm = runtime.state.nextMetadataPart('danmaku');
   runtime.state.saveMetadataPart(dm, { status: 'running' });

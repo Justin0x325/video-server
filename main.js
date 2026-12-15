@@ -2424,7 +2424,7 @@ async function inspectOutputUpdate(state, job, item, stillCurrent) {
     } else if (ready) counts.existing++;
     if (partsForSeries.length) {
       const parts = partsForSeries
-        .filter(part => refresh || !state.metadataArtifact(job.root, source, seriesId, episodeId, artifactKind(part), index));
+        .filter(part => refresh || !state.checkedArtifact(job.root, source, seriesId, episodeId, artifactKind(part), index));
       if (parts.length) metadata.push({ episodeId, index, change: refresh ? 'refresh' : change, refresh, parts });
     }
     if (media.at(-1)?.episodeId === episodeId || metadata.at(-1)?.episodeId === episodeId) pending.push([episodeId, index]);
@@ -3007,7 +3007,7 @@ async function importExistingArtifacts(state, signal) {
         if (!readVerifiedTaskIdentity(task)) continue;
         const media = mediaArtifact(task);
         if (media) artifacts.push(media, ...completeMetadataArtifacts(task));
-      } catch (error) { console.warn('[Artifacts] 旧成品暂未登记:', safeErrorText(error.message)); }
+      } catch (error) { console.warn('[Artifacts] 现有成品暂未登记:', safeErrorText(error.message)); }
     }
     state.importArtifacts(artifacts, false);
     await new Promise(resolve => setTimeout(resolve, 15));
@@ -3066,7 +3066,7 @@ async function startWorker() {
     setDanmakuIdentityFile(path.join(serviceOptions.dataDir, 'danmaku-client.json'));
     metadataController = new AbortController();
     void importExistingArtifacts(state, metadataController.signal).catch(error =>
-      console.warn('[Artifacts] 旧成品登记未完成:', safeErrorText(error?.message || error)));
+      console.warn('[Artifacts] 现有成品登记未完成:', safeErrorText(error?.message || error)));
     outputMetadataWorker = createOutputMetadataWorker({ state, root: serviceOptions.root, signal: metadataController.signal,
       runUnproxied: withoutDownloadProxy,
       isEnabled: source => source === 'hongguo' || getCurrentSettings().builtin_sources?.[source] !== false,

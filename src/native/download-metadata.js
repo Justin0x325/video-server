@@ -307,31 +307,12 @@ function episodePartDocument(base, part, data) {
 }
 
 function validateEpisodeSidecar(data, expected, kind) {
+  if (kind === 'episode' && data && ['comments', 'danmaku'].some(part => Object.hasOwn(data, part)))
+    throw Object.assign(new Error('分集基础元数据格式无效'), { retryable: false });
   if (data !== null && (data.kind !== kind || data.series_id !== expected.series_id || (data.source != null && data.source !== expected.source)
     || data.episode_id !== expected.episode_id || (data.index != null && Number.isSafeInteger(expected.index)
       && Number(data.index) !== expected.index)))
     throw Object.assign(new Error('分集元数据文件归属不匹配'), { retryable: false });
-}
-
-async function splitEpisodeSidecar(file, snapshot, check, expected, beforePublish) {
-  const { comments, danmaku, ...fields } = snapshot.data || {};
-  if (!comments && !danmaku) return snapshot;
-  const base = { ...fields, ...expected, schema_version: fields.schema_version ?? VERSION };
-  const backup = file.replace(/\.json$/, '.combined.json');
-  const original = await readSidecar(backup);
-  if (!original.stat) await writeSidecar(backup, original, snapshot.data, check);
-  else if (original.data?.series_id !== base.series_id || original.data?.episode_id !== base.episode_id
-      || JSON.stringify(original.data) !== JSON.stringify(snapshot.data))
-    throw Object.assign(new Error('已有不同版本的合并元数据备份，保留原文件'), { retryable: false });
-  for (const [part, data] of Object.entries({ comments, danmaku })) {
-    if (!data || data.status === 'pending') continue;
-    const filename = episodePartPath(file, part);
-    const partSnapshot = await readSidecar(filename);
-    validateEpisodeSidecar(partSnapshot.data, base, part);
-    if (!partSnapshot.stat) await writeSidecar(filename, partSnapshot, episodePartDocument(base, part, data), check);
-  }
-  await writeSidecar(file, snapshot, base, check, beforePublish);
-  return readSidecar(file);
 }
 
 async function exportEpisode(file, options) {
@@ -340,10 +321,9 @@ async function exportEpisode(file, options) {
   const episodeId = String(episode.vid);
   const episodeIndex = Number(episode.vid_index);
   const ids = { series_id: seriesId, source, episode_id: episodeId, index: episodeIndex };
-  let snapshot = await readSidecar(file);
+  const snapshot = await readSidecar(file);
   validateEpisodeSidecar(snapshot.data, ids, 'episode');
   options.verifyMetadata?.(episodeId, 'metadata', file, snapshot);
-  snapshot = await splitEpisodeSidecar(file, snapshot, check, ids);
   let base = snapshot.data;
   const preserve = part => options.preserveMetadata?.(episodeId, part);
   const fingerprint = options.fileFingerprint || null;
@@ -470,4 +450,4 @@ async function exportDownloadMetadata(options) {
 
 module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
   buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete, legacyComments };
+  episodePartDocument, validateEpisodeSidecar, discussionComplete, legacyComments };

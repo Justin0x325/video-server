@@ -6,7 +6,7 @@ const { readSeriesMetadata } = require('./service-metadata');
 const { fetchAppEpisodeDetails } = require('./hongguo');
 const { fetchEpisodeComments, fetchDanmaku } = require('./danmaku');
 const { buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, splitEpisodeSidecar, discussionComplete, legacyComments } = require('./download-metadata');
+  episodePartDocument, validateEpisodeSidecar, discussionComplete, legacyComments } = require('./download-metadata');
 const { downloadIdName, idEpisodeFilename } = require('./download-names');
 const { artifactFingerprint, sameArtifactFingerprint, checkMetadataSnapshot, relativeArtifactPath, artifactRecord, currentArtifact } = require('./artifact-files');
 const { METADATA_PARTS, artifactKind } = require('./download-state');
@@ -41,7 +41,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     const receipt = state.metadataCheckpoint(row, part + ':publication');
     if (receipt?.relativePath === record.relativePath && !sameArtifactFingerprint(receipt, record))
       throw new Error('元数据成品发布后发生变化');
-    return { ...record, representation: 'split', collectedAt };
+    return { ...record, collectedAt };
   }
 
   function publication(row, part, file, ready, collectedAt) {
@@ -74,7 +74,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     if (!refresh && ready) return { artifacts: [] };
     const record = state.getArtifact(source, row.series, '', 'metadata');
     const basename = downloadIdName(row.series);
-    const file = ['ready', 'invalid'].includes(record?.status) ? path.join(root, record.relative_path)
+    const file = ['ready', 'invalid', 'partial'].includes(record?.status) ? path.join(root, record.relative_path)
       : path.join(input.directory || path.join(root, basename), input.seriesFilename || basename + '_metadata.json');
     relativeArtifactPath(root, file);
     await outputDirectory(root, path.dirname(file));
@@ -103,7 +103,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     const refreshPart = refresh && (!input.parts || input.parts.includes(part));
     const type = artifactKind(part);
     const index = Number(episode.vid_index);
-    const ready = state.metadataArtifact(root, source, row.series, row.episode, type, index);
+    const ready = state.checkedArtifact(root, source, row.series, row.episode, type, index);
     if (!refreshPart && ready) return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
@@ -111,36 +111,20 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     const namedVideo = idEpisodeFilename(episode.vid_index, row.episode);
     const baseRecord = state.getArtifact(source, row.series, row.episode, 'metadata');
     const record = part === 'base' ? baseRecord : state.getArtifact(source, row.series, row.episode, type);
-    const baseFile = ['ready', 'invalid'].includes(baseRecord?.status) && baseRecord.episode_index === index
+    const baseFile = ['ready', 'invalid', 'partial'].includes(baseRecord?.status) && baseRecord.episode_index === index
       ? path.join(root, baseRecord.relative_path)
       : input.baseFile || path.join(input.directory || path.join(root, downloadIdName(row.series)), namedVideo.replace(/\.mp4$/, '_metadata.json'));
-    const filename = ['ready', 'invalid'].includes(record?.status) && record.episode_index === index
+    const filename = ['ready', 'invalid', 'partial'].includes(record?.status) && record.episode_index === index
       ? path.join(root, record.relative_path) : episodePartPath(baseFile, part);
     relativeArtifactPath(root, filename);
     await outputDirectory(root, path.dirname(filename));
     const verify = guardPath(filename, check);
     const ids = { series_id: row.series, source, episode_id: row.episode, index };
-    let snapshot = await readSidecar(filename);
+    const snapshot = await readSidecar(filename);
     validateEpisodeSidecar(snapshot.data, ids, kind);
     const receipt = validateSnapshot(row, part, filename, snapshot, record);
     if (receipt?.ready) return { artifacts: [registered(row, input, part, filename, receipt.collectedAt)] };
     let collectedAt;
-    if (part === 'base' && (snapshot.data?.comments || snapshot.data?.danmaku)) {
-      collectedAt = record?.collected_at ?? null;
-      const basic = baseComplete(snapshot.data, source);
-      snapshot = await splitEpisodeSidecar(filename, snapshot, verify, ids,
-        publication(row, part, filename, basic && !refreshPart, collectedAt));
-      const inherited = basic ? [registered(row, input, 'base', filename, collectedAt)] : [];
-      for (const discussion of ['comments', 'danmaku']) {
-        if (state.getArtifact(source, row.series, row.episode, discussion)) continue;
-        const file = episodePartPath(filename, discussion);
-        const { data } = await readSidecar(file);
-        validateEpisodeSidecar(data, ids, discussion);
-        if (discussionComplete(discussion, data?.[discussion]))
-          inherited.push(registered(row, input, discussion, file));
-      }
-      if (inherited.length) state.registerArtifacts(inherited);
-    }
     const force = refreshPart || !!record && !snapshot.data;
     const savedPart = snapshot.data?.[part];
     const compatible = part === 'base' ? baseComplete(snapshot.data, source) : discussionComplete(part, savedPart);
@@ -198,7 +182,8 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         { ...request, episodeId: row.episode, episodeIndex: input.episode.vid_index, previous });
       result = resume?.stop_reason === 'source_end' ? resume : await fetchEpisodeComments(request);
       finished = result.success && result.stop_reason === 'source_end';
-      data = mergeEpisodeComments(partial, buildEpisodeComments(result, row.episode));
+      const saved = discussionComplete('comments', previous) ? null : previous;
+      data = mergeEpisodeComments(saved, mergeEpisodeComments(partial, buildEpisodeComments(result, row.episode)));
     } else {
       // Without a verified duration, only an explicit upstream end can complete the timeline.
       const media = state.getArtifact(input.source, row.series, row.episode, 'media');

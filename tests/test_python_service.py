@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -215,11 +216,11 @@ class ServiceTest(unittest.TestCase):
                                                        "--query", f"seriesId={sid}"]), 0)
                     self.assertIn('"episodes": []', output.getvalue())
 
-    def test_legacy_complete_json_is_read_as_three_files_without_modifying_the_original(self):
+    def test_migrated_metadata_is_served_as_independent_files(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            database = root / "state.sqlite"
+            database = root / "download-state.sqlite"
             name = f"1_{vid}_metadata.json"
             content = json.dumps({
                 "kind": "episode", "schema_version": 2, "source": "hongguo", "series_id": sid,
@@ -233,21 +234,31 @@ class ServiceTest(unittest.TestCase):
             identity = json.dumps({"device": str(info.st_dev), "inode": str(info.st_ino), "mtimeNs": str(info.st_mtime_ns)})
             with sqlite3.connect(database) as db:
                 db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
-                    episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, representation TEXT)""")
+                    episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, representation TEXT DEFAULT 'legacy',
+                    PRIMARY KEY(source, series_id, episode_id, kind))""")
                 db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            ("hongguo", sid, vid, "metadata", 1, name, len(content), identity, "ready", "legacy"))
             artifacts = LocalArtifacts(database, root)
+            query = f"source=hongguo&seriesId={sid}"
+            self.assertEqual(artifacts.list(query)["episodes"], [])
+            cmd = ["node", "scripts/migrations/split-legacy-metadata.js", "--data-dir", str(root), "--output-dir", str(root)]
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(result.stdout)["artifacts"], 3)
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                 for endpoint in ("artifact-episode", "artifact-comments", "artifact-danmaku"):
                     with self.subTest(endpoint=endpoint), patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
                         self.assertEqual(test_api.main(["--url", f"http://127.0.0.1:{port}", "--endpoint", endpoint,
                                                        "--query", f"seriesId={sid}", "--query", f"episodeId={vid}"]), 0)
-            self.assertEqual(file.read_bytes(), content)
+            self.assertEqual((root / ".metadata-migration-backup" / name).read_bytes(), content)
+            self.assertNotIn("comments", json.loads(file.read_bytes()))
             episode = artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"][0]
             self.assertTrue(episode["commentsReady"])
             self.assertEqual(episode["collectedAt"], dict.fromkeys(("media", "metadata", "comments", "danmaku")))
             file.write_bytes(b"broken JSON")
-            self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"], [])
+            remaining = artifacts.list(query)["episodes"][0]
+            self.assertFalse(remaining["metadataReady"])
+            self.assertTrue(remaining["commentsReady"])
+            self.assertTrue(remaining["danmakuReady"])
 
 
 class ApiConsoleTest(unittest.TestCase):
