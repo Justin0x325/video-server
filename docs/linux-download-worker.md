@@ -142,7 +142,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 - 分类先传 `source` 查询列表。浏览时加 `category` 和可选的 `page`，默认第 1 页。红果分类为 `real-drama`、`comic-drama`、`ai-drama`，可用返回的 `genres` 继续传 `genre` 筛选。西饭和河马使用来源返回的分类编号。
 - 榜单省略 `ranking` 可查询可用榜单。指定 `hot-drama`、`hot-real-drama`、`hot-comic-drama` 或 `hot-ai-drama` 返回对应的前 100 个节目。
 - 搜索、分类浏览和榜单使用 `results`，每条提供 `source`、`seriesId`、`title` 和 `total`。榜单另带 `rank`。字段缺失时沿用当前来源的数据范围。分类分页通过 `hasMore` 和 `nextPage` 判断。
-- `/v1/series?source=hongguo&seriesId=123456` 返回与整剧基础 JSON 同结构的文档，其中 `episodes` 包含字符串 `episode_id`。`total_episodes`、`listed_episodes`、`downloadable_episodes`、`locked_episodes` 分别表示总集数、目录中列出的集数、可下载集数和锁定集数。查询分集时向 `/v1/episode` 传同一 `source`、`seriesId` 和 `episodeId`。
+- `/v1/series?source=hongguo&seriesId=123456` 返回与整剧基础 JSON 同结构的文档，其中 `episodes` 包含字符串 `episode_id`。`total_episodes`、`listed_episodes`、`downloadable_episodes`、`locked_episodes` 分别表示总集数、目录中列出的集数、可下载集数和锁定集数。红果详情页缺少路由数据或返回 HTTP 404 时尝试同剧官网播放器页，必要时从已验证目录选择同剧分集的播放器页。返回前仍校验节目身份及分集完整性。查询分集时向 `/v1/episode` 传同一 `source`、`seriesId` 和 `episodeId`。
 - 实时详情与异步采集复用基础元数据模型。实时详情直接返回文档，搜索与单纯核对目录走发现查询。西饭和河马的分集目录用于采集节目基础信息时，同一次请求进入 Metadata 队列并供任务规划复用。分集目录足以返回其他来源的基础字段时，`public.status` 为 `unavailable`，并附来源能力标记。
 
 **下载与采集的上游映射**
@@ -213,6 +213,8 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 `GET /v1/artifacts?source=hongguo&seriesId=123456` 返回节目级 `metadata` 和 `episodes`。每集包含 `episodeId`、`index` 以及 `media`、`metadata`、`comments`、`danmaku` 四个状态对象，每个对象均有 `available` 和 `collectedAt`。至少有一种完整可用成果的分集才会列出。部分采集、无效和已删除成果视为不可用，未知采集时间返回 `null`。
 
 `GET /v1/artifacts/file?source=hongguo&seriesId=123456&episodeId=123457&type=media` 返回单集 MP4。其他三类返回各自的 JSON。整剧 `metadata` 省略 `episodeId`。Python 直接从 SQLite 和文件读取成果，按台账核对身份和路径。
+
+已就绪 JSON 在刷新提交前继续读取已校验的旧版。SQLite 提交后读取新版，采集时间随之更新。Worker 异常退出后按发布凭据恢复，并清理已提交的临时备份。
 
 ### 调用脚本
 

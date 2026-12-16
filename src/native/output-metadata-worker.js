@@ -29,6 +29,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   const running = new Map();
   const storageRetry = new Map();
   let timer;
+  let recovery;
   const held = row => {
     const batch = state.getBatch(row.batch);
     return !batch || batch.paused || batch.cancelledAt;
@@ -89,6 +90,15 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     }
     if (changed) await syncMetadataDirectory(file);
     return changed;
+  }
+
+  async function cleanPublication(row, part, receipt) {
+    try {
+      await finishPublication(receipt, true);
+      state.clearMetadataCheckpoint(row, part);
+    } catch (error) {
+      log('元数据发布备份清理失败', safeErrorText(error.message));
+    }
   }
 
   function validateSnapshot(row, part, file, snapshot, record) {
@@ -262,8 +272,8 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     });
   }
 
-  function save(row, input, result, artifacts) {
-    const progress = state.saveMetadataPart(row, result, artifacts);
+  function save(row, input, result, artifacts, finalizePublication) {
+    const progress = state.saveMetadataPart(row, result, artifacts, finalizePublication);
     if (input.legacyTaskId && progress) {
       try { onProgress?.(row, input, progress); }
       catch (error) { log('旧任务进度同步失败', safeErrorText(error?.message || error)); }
@@ -288,7 +298,13 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         ? publishEpisode(row, input, row.part, check, attemptSignal) : publishSeries(row, input, check));
       check();
     } catch (error) {
-      try { await finishPublication(receipt(), false); }
+      try {
+        const pending = receipt();
+        if (pending) {
+          await finishPublication(pending, false);
+          state.clearMetadataCheckpoint(row, row.part + ':publication');
+        }
+      }
       catch (rollbackError) {
         if (rollbackError.retryable !== false) throw rollbackError;
         error = rollbackError;
@@ -306,18 +322,29 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     }
     const pending = receipt();
     try {
-      save(row, input, { status: result.status || 'completed', attempts: row.attempts, error: result.error }, result.artifacts);
+      save(row, input, { status: result.status || 'completed', attempts: row.attempts, error: result.error }, result.artifacts, !!pending);
     } catch (error) {
       // A failed SQLite transaction leaves the execution retryable and the old artifact intact.
       await finishPublication(pending, false);
       throw error;
     }
-    await finishPublication(pending, true).catch(error => log('元数据发布备份清理失败', safeErrorText(error.message)));
+    if (pending) await cleanPublication(row, row.part + ':publication', pending);
   }
 
   const wake = () => {
     clearTimeout(timer);
     if (signal.aborted) return;
+    if (recovery === undefined) {
+      const publications = state.committedMetadataPublications();
+      if (publications.length) {
+        recovery = (async () => {
+          for (const row of publications) await cleanPublication(row, row.part, JSON.parse(row.payload));
+        })().finally(() => { recovery = null; wake(); });
+        return;
+      }
+      recovery = null;
+    }
+    if (recovery) return;
     let earliest = Infinity;
     for (const part of METADATA_PARTS) {
       const current = running.get(part);
@@ -347,7 +374,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     if (Number.isFinite(earliest)) timer = setTimeout(wake, Math.min(MAX_TIMER_MS, Math.max(1, earliest - Date.now())));
   };
   signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
-  return { wake, stop: () => Promise.allSettled([...running.values()].map(entry => entry.promise)) };
+  return { wake, stop: () => Promise.allSettled([recovery, ...[...running.values()].map(entry => entry.promise)]) };
 }
 
 function legacySettled(part, data) {

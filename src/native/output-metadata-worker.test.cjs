@@ -366,6 +366,42 @@ test('a verified publication checkpoint recovers a replaced metadata inode after
   await assert.rejects(fs.stat(backup), { code: 'ENOENT' });
 });
 
+test('restart removes a committed publication backup without changing the delivered inode', async t => {
+  const { artifactFingerprint, artifactRecord } = require('./artifact-files');
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  const initial = runtime.key('metadata');
+  const file = path.join(runtime.root, initial.relative_path);
+  const document = JSON.parse(await fs.readFile(file, 'utf8'));
+  const backup = path.join(path.dirname(file), '.hg-metadata-abcd.tmp.previous');
+  const temporary = path.join(path.dirname(file), '.hg-metadata-abcd.tmp');
+  await fs.link(file, backup);
+  await fs.writeFile(temporary, JSON.stringify({ ...document, title: 'Updated' }));
+  const db = runtime.db();
+  const row = { batch: 'committed', series: sid, episode: vid, part: 'base' };
+  db.createBatch({ id: row.batch, root: runtime.root, phase: 'settled', paused: true,
+    origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+  db.planOutputs(row.batch, sid, { metadataTotal: 1 }, [{ ...input, parts: ['base'], refresh: true }]);
+  db.metadataCheckpoint(row, 'base:publication', {
+    relativePath: initial.relative_path, ...artifactFingerprint(await fs.stat(temporary, { bigint: true })),
+    ready: true, temporary: path.relative(runtime.root, temporary), backup: path.relative(runtime.root, backup),
+    previous: { size: initial.size, identity: JSON.parse(initial.identity) },
+  });
+  // Stop after COMMIT, before the Worker has a chance to remove the old inode.
+  await fs.rename(temporary, file);
+  const entry = artifactRecord(runtime.root, file, { seriesId: sid, episodeId: vid, index: 1, kind: 'metadata' });
+  db.saveMetadataPart(row, { status: 'completed', attempts: 0 }, [entry], true);
+  assert.equal(runtime.checkpoint(row.batch, 'base:publication').committed, 1);
+  await fs.stat(backup);
+  await runtime.stop();
+  runtime.open().wake();
+  await until(() => !runtime.checkpoint(row.batch, 'base:publication'));
+  assert.deepEqual(JSON.parse(runtime.key('metadata').identity), entry.identity);
+  assert.equal(runtime.lookups(), 1);
+  await assert.rejects(fs.stat(backup), { code: 'ENOENT' });
+});
+
 test('an unfinished standalone official comments file contributes its items during backfill', async t => {
   const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
   const directory = path.join(runtime.root, sid);

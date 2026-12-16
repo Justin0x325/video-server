@@ -70,6 +70,39 @@ test('50与1000条缓存独立，同上限并发去重，失败后可重新请�
   assert.equal(calls, 4);
 });
 
+test('HTTP 200 with a soft 404 uses only the same series player and validates its identity', async t => {
+  const seriesId = '7710227108533898265';
+  const calls = [];
+  let responseId = seriesId;
+  let status = 200;
+  t.mock.method(axios, 'get', async (url, options) => {
+    assert.equal(options.hgQueue, 'metadata');
+    const route = new URL(url);
+    calls.push(route.pathname);
+    assert.equal(route.origin, 'https://hongguoduanju.com');
+    if (route.pathname === '/detail') {
+      if (status !== 200) throw { response: { status } };
+      return { data: '<!doctype html><title>404</title>' };
+    }
+    assert.equal(route.pathname, `/player/${seriesId}`);
+    return { data: `window._ROUTER_DATA=${JSON.stringify({ loaderData: { 'player_(series_id)/page': {
+      seriesDetail: { series_id: responseId, series_name: '样本', episode_cnt: 1, vid_list: [VID] },
+    } } })}` };
+  });
+  const success = await fetchPublicDetails(seriesId, '', { withDirectory: true });
+  assert.equal(success.success, true);
+  assert.equal(success.directory.complete, true);
+  assert.equal(success.directory.episodes[0].vid, VID);
+  assert.equal(success.sourceUrl, `https://hongguoduanju.com/player/${seriesId}`);
+  responseId = SID;
+  const invalid = await fetchPublicDetails(seriesId, '', { fresh: true });
+  assert.equal(invalid.code, 'PUBLIC_DETAILS_INVALID');
+  assert.equal(invalid.retryable, false);
+  status = 429;
+  assert.equal((await fetchPublicDetails(seriesId, '', { fresh: true })).http_status, 429);
+  assert.deepEqual(calls, ['/detail', `/player/${seriesId}`, '/detail', `/player/${seriesId}`, '/detail']);
+});
+
 test('同源同剧锁集跳转明确不可获取，不跟随或返回其他分集评论', async t => {
   t.mock.method(axios, 'get', async (url, options) => {
     assert.equal(options.maxRedirects, 0);

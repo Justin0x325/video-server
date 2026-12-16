@@ -28,7 +28,7 @@ function publicMetadata(item) {
 // Read only the JSON assignment; never execute scripts received from the website.
 function readRouterData(html) {
   const match = String(html).match(/(?:window\.)?_ROUTER_DATA\s*=\s*(\{)/);
-  if (!match) throw new Error('来源页面未返回目录数据，请重试或打开来源页面');
+  if (!match) throw Object.assign(new Error('来源页面未返回目录数据，请重试或打开来源页面'), { code: 'ROUTER_DATA_MISSING' });
   const start = match.index + match[0].length - 1;
   let depth = 0, quoted = false, escaped = false;
   for (let i = start; i < html.length; i++) {

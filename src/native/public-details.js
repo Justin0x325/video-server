@@ -29,7 +29,7 @@ function parsePublicDetails(html, seriesId, vid = '', options = {}) {
     throw new Error('来源页面剧集不匹配');
   }
   const playerId = options.playerId || vid;
-  if (vid && String(data.vid) !== playerId) throw new Error('来源页面分集不匹配');
+  if (playerId && String(data.vid) !== playerId) throw new Error('来源页面分集不匹配');
   const social = data.seriesSocialInfo || {};
   const details = data.seriesDetail;
   const episodeReviews = data.episodeSocialInfo?.reviews;
@@ -85,7 +85,7 @@ function publicDetailsFailure(error, sourceUrl, stage) {
   const network = networkFailure(error?.code);
   if (network) return { ...base, code: 'PUBLIC_DETAILS_NETWORK', network_failure: network, retryable: network !== 'TLS',
     error: { DNS: '官网域名解析失败', CONNECTION: '官网连接失败', TLS: '官网 TLS 校验失败' }[network] };
-  return { ...base, code: 'PUBLIC_DETAILS_INVALID', retryable: false, error: '官网响应缺少可验证的剧集资料' };
+  return { ...base, code: 'PUBLIC_DETAILS_INVALID', retryable: error?.code === 'ROUTER_DATA_MISSING', error: '官网响应缺少可验证的剧集资料' };
 }
 
 async function fetchPublicDetails(seriesId, vid = '', options = {}) {
@@ -93,36 +93,47 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
   vid = String(vid || '');
   const reviewsLimit = Number.isInteger(options.reviewsLimit) && options.reviewsLimit > 0 ? options.reviewsLimit : 50;
   if (!/^\d{6,30}$/.test(seriesId) || (vid && !/^\d{6,30}$/.test(vid))) return { success: false, error: '仅支持有效的红果剧集和分集编号' };
-  const url = vid ? `${SITE}/player/${seriesId}/${vid}` : `${SITE}/detail?series_id=${seriesId}`;
+  const seriesEpisode = !vid && /^\d{6,30}$/.test(options.seriesEpisodeId || '') ? options.seriesEpisodeId : '';
+  const url = vid || seriesEpisode ? `${SITE}/player/${seriesId}/${vid || seriesEpisode}` : `${SITE}/detail?series_id=${seriesId}`;
   const cacheKey = `${url}#r${reviewsLimit}${options.withDirectory ? ':directory' : ''}`;
   if (!options.fresh && cache.get(cacheKey)?.expires > Date.now()) return cache.get(cacheKey).data;
   if (pending.has(cacheKey)) return pending.get(cacheKey);
   const request = (async () => {
-    let playerId = vid;
+    let playerId = vid || seriesEpisode;
     let sourceUrl = url;
-    let stage = vid ? 'episode_page' : 'series_page';
-    try {
-      let response;
-      try {
-        response = await fetchPage(url, vid ? 'discussion' : options.metadata === false ? null : 'metadata');
-      } catch (error) {
-        if (!vid || error.response?.status !== 404) throw error;
-        const { resolvePublicPlayerEpisodeId } = require('./hongguo');
-        stage = 'episode_directory';
-        const resolved = await resolvePublicPlayerEpisodeId(seriesId, vid, {
-          episodeIndex: options.episodeIndex, signal: requestTimeoutSignal(9000),
-        });
-        if (resolved?.unavailable) return episodeUnavailable(url);
-        if (!resolved?.playerId) throw error;
-        playerId = resolved.playerId;
-        sourceUrl = `${SITE}/player/${seriesId}/${playerId}`;
-        stage = 'episode_page';
-        response = await fetchPage(sourceUrl, 'discussion');
-      }
+    let stage = vid ? 'episode_page' : seriesEpisode ? 'series_player_episode' : 'series_page';
+    const load = async () => {
+      const queue = vid ? 'discussion' : options.metadata === false ? null : 'metadata';
+      const response = await fetchPage(sourceUrl, queue);
       const data = parsePublicDetails(response.data, seriesId, vid, { reviewsLimit, playerId });
       if (!vid && options.withDirectory) {
         try { data.directory = require('./hongguo').parseEpisodeListHtml(response.data, seriesId); }
         catch { data.directory = null; }
+      }
+      return { ...data, sourceUrl };
+    };
+    try {
+      let data;
+      try {
+        data = await load();
+      } catch (error) {
+        if (!vid && !seriesEpisode && (error.code === 'ROUTER_DATA_MISSING' || error.response?.status === 404)) {
+          // The detail route sometimes serves a 404 shell with HTTP 200. The same-series player page carries the verified data.
+          sourceUrl = `${SITE}/player/${seriesId}`;
+          stage = 'series_player';
+        } else if (vid && error.response?.status === 404) {
+          const { resolvePublicPlayerEpisodeId } = require('./hongguo');
+          stage = 'episode_directory';
+          const resolved = await resolvePublicPlayerEpisodeId(seriesId, vid, {
+            episodeIndex: options.episodeIndex, signal: requestTimeoutSignal(9000),
+          });
+          if (resolved?.unavailable) return episodeUnavailable(url);
+          if (!resolved?.playerId) throw error;
+          playerId = resolved.playerId;
+          sourceUrl = `${SITE}/player/${seriesId}/${playerId}`;
+          stage = 'episode_page';
+        } else throw error;
+        data = await load();
       }
       cache.set(cacheKey, { expires: Date.now() + 30000, data });
       if (cache.size > 64) cache.delete(cache.keys().next().value);

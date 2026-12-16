@@ -154,6 +154,31 @@ test('programme basics count the entire directory and reject incomplete catalogu
   ] } }), { code: 'UPSTREAM_INCOMPLETE_METADATA' });
 });
 
+test('programme basics use the verified episode player when both programme pages lack router data', async t => {
+  const axios = require('axios');
+  const { readSeriesMetadata } = require('./service-metadata');
+  const seriesId = '761234560090001', episodeId = '761234560090002';
+  const directory = { series_id: seriesId, total: 1, episodes: [{ vid: episodeId, vid_index: 1 }] };
+  let returnedVid = episodeId;
+  const routes = [];
+  t.mock.method(axios, 'get', async url => {
+    const route = new URL(url).pathname;
+    routes.push(route);
+    if (route === '/detail' || route === `/player/${seriesId}`) return { data: '<title>404</title>' };
+    assert.equal(route, `/player/${seriesId}/${episodeId}`);
+    return { data: `window._ROUTER_DATA=${JSON.stringify({ loaderData: { player: {
+      vid: returnedVid, seriesDetail: { series_id: seriesId, series_name: 'Fixture', episode_cnt: 1 },
+    } } })}` };
+  });
+  const request = { source: 'hongguo', seriesId, directory };
+  const document = await readSeriesMetadata(request);
+  assert.equal(document.public.status, 'available');
+  assert.equal(document.episodes[0].episode_id, episodeId);
+  assert.deepEqual(routes, ['/detail', `/player/${seriesId}`, `/player/${seriesId}/${episodeId}`]);
+  returnedVid = '761234560090003';
+  await assert.rejects(readSeriesMetadata({ ...request, refresh: true }), { code: 'PUBLIC_DETAILS_INVALID', retryable: false });
+});
+
 test('interactive requests have a wall deadline and remove their queued upstream work', async t => {
   const axios = require('axios');
   const { createRequestScheduler, installRequestScheduler, managedRequestOperation } = require('./hongguo-request-scheduler');

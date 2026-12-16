@@ -72,7 +72,7 @@ class LocalArtifacts:
         series_metadata = availability()
         for row in self.read_rows(source, series_id):
             try:
-                descriptor = self.open_verified(row)
+                descriptor, row = self.open_available(row)
             except ArtifactError:
                 continue
             with os.fdopen(descriptor, "rb") as stream:
@@ -113,7 +113,7 @@ class LocalArtifacts:
         rows = self.read_rows(source, series_id, vid, kind)
         for row in rows:
             try:
-                descriptor = self.open_verified(row)
+                descriptor, row = self.open_available(row)
             except ArtifactError:
                 continue
             with os.fdopen(descriptor, "rb") as stream:
@@ -172,8 +172,51 @@ class LocalArtifacts:
         except (AttributeError, OSError, TypeError, ValueError, OverflowError):
             return False
 
-    def open_verified(self, row):
-        parts = row["relative_path"].split("/")
+    def publication_backup(self, row):
+        part = "base" if row["kind"] == "metadata" else row["kind"]
+        try:
+            with closing(sqlite3.connect(self.database_uri, uri=True, timeout=3)) as db:
+                receipt = db.execute("""
+                    SELECT json_extract(checkpoint.payload, '$.backup')
+                    FROM output_checkpoints AS checkpoint
+                    JOIN output_metadata AS work USING (batch, series, episode)
+                    WHERE checkpoint.series=? AND checkpoint.episode=? AND checkpoint.part=?
+                      AND json_extract(work.payload, '$.source')=?
+                      AND json_extract(checkpoint.payload, '$.relativePath')=?
+                      AND json_extract(checkpoint.payload, '$.previous.identity')=?
+                      AND json_extract(checkpoint.payload, '$.previous.size')=?
+                    LIMIT 1
+                """, (row["series_id"], row["episode_id"], part + ":publication", row["source"],
+                      row["relative_path"], row["identity"], row["size"])).fetchone()
+        except sqlite3.Error as error:
+            raise ArtifactError(503, "成品台账暂不可用") from error
+        if receipt and isinstance(receipt[0], str):
+            directory, _, filename = receipt[0].rpartition("/")
+            if (directory == row["relative_path"].rpartition("/")[0]
+                    and re.fullmatch(r"\.hg-metadata-[a-f0-9-]+\.tmp\.previous", filename)):
+                return receipt[0]
+        return None
+
+    def open_available(self, row):
+        try:
+            return self.open_verified(row), row
+        except ArtifactError as original:
+            if row["kind"] == "media":
+                raise
+            backup = self.publication_backup(row)
+            if backup:
+                try:
+                    return self.open_verified(row, backup), row
+                except ArtifactError:
+                    pass
+            # The old backup may have disappeared after the new row was committed.
+            current = self.read_rows(row["source"], row["series_id"], row["episode_id"], row["kind"])
+            if current:
+                return self.open_verified(current[0]), current[0]
+            raise original
+
+    def open_verified(self, row, relative_path=None):
+        parts = (relative_path or row["relative_path"]).split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise ArtifactError(404, "成品路径不可用")
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY

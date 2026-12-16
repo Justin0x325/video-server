@@ -12,14 +12,14 @@
 | 编号 | 验收项 | 状态 | 实际结果和证据 |
 | --- | --- | --- | --- |
 | D01 | Linux 依赖、离线安装、合法环境 | 通过 | Debian 12 从本地发布包解出 Node 24.23.0、FFmpeg 和 FFprobe，按匹配锁文件的仓库原包走 `npm ci --offline` 安装 28 个依赖。使用系统 Python 3.11.2。见 `setup.log`。 |
-| D02 | 完整 Node 自动化 | 通过 | `npm test`，434 通过、0 失败、0 跳过，见 `linux-node.log`。 |
-| D03 | 完整 Python 自动化 | 通过 | `python3 -m unittest discover -s tests`，11 通过、0 失败，见 `linux-python.log`。 |
+| D02 | 完整 Node 自动化 | 通过 | 最后一轮隔离 Linux `npm test`，437 通过、0 失败、0 跳过，见 `final-node.log`。 |
+| D03 | 完整 Python 自动化 | 通过 | 最后一轮隔离 Linux `python3 -m unittest discover -s tests`，12 通过、0 失败，见 `final-python.log`。 |
 | D04 | 双方进程启动、HTTP 转发、Worker 不可达、正常停止 | 通过 | 实际 systemd 校验并启动两个服务。SIGKILL Worker 后健康 `200 → 502 → 200`，7.342 秒恢复，Worker PID 2973 → 3079，Python PID 2974 保持，两服务最终 `inactive`。独立 HTTP 测试还验证 Worker 停止时 Python 可读取已就绪 MP4。 |
 | A01 | `GET /v1/health` | 通过 | 独立 Python 和 Worker 经 /v1/health 返回 200，四个队列可见。 |
 | A02 | `GET /v1/search` | 通过 | live 搜索 HTTP 200，5 条唯一字符串 ID。 |
 | A03 | `GET /v1/categories` | 通过 | live 分类列表、分类内容、目录续页 HTTP 200。 |
 | A04 | `GET /v1/rankings` | 通过 | live 四榜 HTTP 200，条数=[100, 100, 100, 100]，模拟保留原始名次顺序。 |
-| A05 | `GET /v1/series` | 失败 | 红果 `7710503618658454553` 首轮 HTTP 502，复测 HTTP 200（78 集）。`7710227108533898265` HTTP 502 `PUBLIC_DETAILS_INVALID`，`7684935602587847704` HTTP 200（119 集）。西饭、河马和固定响应样本 HTTP 200。 |
+| A05 | `GET /v1/series` | 通过 | 最终三个真实样本 `7710503618658454553`、`7710227108533898265`、`7684935602587847704` 均 HTTP 200，分别返回 78、64、119 个唯一分集，目录数量与总数相符。见 `final-series-summary.log`。 |
 | A06 | `GET /v1/episode` | 通过 | live 单集 JSON HTTP 200，集号 1，公开数据 available。 |
 | A07 | `POST /v1/download-jobs` | 通过 | 下载 POST 202，规范化内容复用 200，任务 3d538fc544e1。 |
 | A08 | `POST /v1/update-jobs` | 通过 | 更新 POST 202，已有视频时任务 3c1864005e4e 为 skipped。 |
@@ -28,7 +28,7 @@
 | A11 | `GET /v1/artifacts` | 通过 | 就绪列表 HTTP 200，四种独立成果状态；未采全评论不出现在就绪状态。 |
 | A12 | `GET /v1/artifacts/file` | 通过 | MP4、整剧和分集基础、独立评论及弹幕文件均 HTTP 200。 |
 | A13 | 鉴权、非法参数、404、分页、幂等 200/409、上游错误映射 | 通过 | 实际 Python API 证实 401、400、404、幂等 200/409、上游 502 和分页。 |
-| C01 | 真实红果视频、基础元数据和讨论数据 | 阻塞 | 真实 MP4 与基础 JSON 先前 10.12 秒就绪。讨论独立重测 42.13 秒，评论 HTTP 404，弹幕 HTTP 404，见 targeted-real-summary.log。 |
+| C01 | 真实红果视频、基础元数据和讨论数据 | 阻塞 | 原验收 MP4 与基础 JSON 10.12 秒就绪。第 78 集跑 125.92 秒，第 59 集跑 111.21 秒，两种讨论资产均持续推进并保存断点，达到测试时限时仍未就绪。 |
 | C02 | 真实西饭支持的内容和资产 | 通过 | 正常提交 HTTP 202，17.66 秒后样本 MP4 和基础分集 JSON 均可通过 HTTP 200 读取。见 `live-xifan-summary.log`。 |
 | C03 | 真实河马支持的内容和资产 | 通过 | 正常提交 HTTP 202，8.40 秒后样本 MP4 和基础分集 JSON 均可通过 HTTP 200 读取。见 `live-hema-summary.log`。 |
 | C04 | 四种类型独立采集、其他来源的讨论跳过 | 通过 | 四类各自规划；评论等待时弹幕/基础照常就绪，西饭评论与河马弹幕跳过。 |
@@ -47,7 +47,7 @@
 | B01 | 直接核对 SQLite 关联、唯一性以及文件路径、大小、身份和时间 | 通过 | SQLite integrity_check ok，FK 无异常；核对 13 份 ready 文件的路径、大小和 inode/mtime/采集时间。 |
 | B02 | SQLite COMMIT 失败后文件回滚 | 通过 | 实际 SQLite 延迟外键触发 COMMIT 失败，原 inode 和采集时间恢复，之后重试可发布。见 `linux-node.log` 第 354 行。 |
 | B03 | 发布中断时按凭据恢复 | 通过 | 测试创建已替换文件的发布检查点，关闭并重开 SQLite 后按凭据恢复新文件。见 `linux-node.log` 第 350 行。 |
-| B04 | 刷新读取空窗、临时备份残留 | 失败 | 固定在 `rename` 完成至 SQLite COMMIT 前，旧就绪文件经 Python 实际返回 HTTP 404。提交完成后读取恢复 HTTP 200，未残留 `.previous`。见 `mock-summary.log`。 |
+| B04 | 刷新读取空窗、临时备份残留 | 通过 | 固定在 `rename` 完成至 SQLite COMMIT 前，文件接口仍返回旧 JSON 的 HTTP 200，就绪列表保留旧采集时间。COMMIT 后新 JSON 返回 200。清理前 SIGKILL，重启后清除 `.previous`，新 JSON 仍可读。 |
 | B05 | 合并元数据迁移、幂等、中断续作 | 通过 | 用实际迁移 CLI 和独立旧数据验证只读预览、迁移保留内容与时间、重跑文件身份不变、COMMIT 失败后续作。见 `linux-node.log` 第 429–435 行。 |
 | R01 | 多个批次并发提交并完成 | 通过 | 6 个并发提交返回独立批次 ID，最终均 completed。 |
 | R02 | 采集中强制终止，重启按断点接续 | 通过 | 进程 SIGKILL 后以 SQLite 游标 checkpoint-qa 续采，批次 92d77367c695 完成。 |
@@ -56,15 +56,25 @@
 
 ## 发现的问题和修复
 
-- **高风险，B04，更新期间已有成果短暂不可读。** 故障注入将进程定在文件替换和 SQLite 提交之间。此时旧台账记录指向的路径已经是新 inode，Python 读端的身份校验返回 404。正常情况下空窗时长未测，提交后原接口恢复。现有 COMMIT 回滚与重启恢复测试通过。涉及发布和读端一致性，保留问题待处理。代码见 `src/native/download-metadata.js` 的 `publishSidecar`、`src/native/output-metadata-worker.js` 的 `save` 与 `local_artifacts.py` 的 `open_verified`。
-- **中风险，A05，部分真实红果整剧详情返回 502。** 同一节目首测失败后复测成功，另一节目返回 `PUBLIC_DETAILS_INVALID`。对后者单独探测时官网 HTML 本身返回 HTTP 200，现有 `readRouterData` 在该响应中找不到目录数据。触发条件尚未确认，当前接口在生成整剧资料前报错。见 `series-diagnostic.log`、`src/native/public-details.js` 的 `fetchPublicDetails` 和 `src/native/service-metadata.js` 的 `readSeriesMetadata`。
-- **真实数据范围，C01。** 评论和弹幕模拟端到端通过，真实讨论数据在限量窗口内未完成。测试到期时任务仍在运行，文件入口保持 404。这一结果无法判断真实采集能否最终完成及其耗时。
-- 初轮更新专项的夹具断言失败。用全新状态和单独场景重跑后，介质补缺、三类刷新、更新时间、失败保留和历史隔离均通过。业务代码、接口契约和数据库模型未改动。
+### 最后一轮复测
+
+| 项目 | 状态 | 证据与变更 |
+| --- | --- | --- |
+| B04 | 通过 | Debian 12 实际 Python/Worker 复测批次 `642df522da7a`，在 COMMIT 前后分别读到旧、新 JSON。清理前 SIGKILL 后没有残留 `.previous`，新 JSON 仍可读。见 `final-gap-run.log`。 |
+| A05 | 通过 | 两个异常详情页实测 HTTP 200 且返回约 73 KB 的 404 外壳，无请求 ID 或 `_ROUTER_DATA`。首次回退使三部剧均返回 200，后续节目播放器页也出现空壳。加入已验证分集播放器回退后最终三部剧均为 HTTP 200。固定响应验证两页均无数据时走分集回退，并拒绝分集身份错误的资料。 |
+| C01 | 阻塞 | 《初见玫瑰》第 78 集批次 `c37fe3f98fc9`，125.92 秒内评论与弹幕均推进至第 31 页。第 59 集批次 `b7ca261d6eb3`，111.21 秒内推进 28 页评论和 27 页弹幕。见下方真实采集记录。 |
+
+最后一轮在本机隔离 Debian 12 运行，日志保存在 `hg-final-acceptance/`。Node 437 项和 Python 12 项全部通过。覆盖同剧播放器回退、剧集身份校验、429 保留、备份路径归属校验、更新读空窗和重启清理。
+
+- **B04 已修复。** 旧版在文件替换后、台账提交前，原路径已是新 inode，读取校验返回 404。现在读端在此期间按 SQLite 发布凭据读取同目录备份，并验证与旧台账一致的文件身份和内容。备份若随 COMMIT 切换被清理，读端重读台账。发布凭据保留到备份清理完成，可在异常退出后续作。代码见 `local_artifacts.py` 的 `open_available` 和 `src/native/output-metadata-worker.js` 的 `cleanPublication`。
+- **A05 已修复。** 红果详情页有时用 HTTP 200 返回 404 外壳。现在仅对缺少路由数据或收到 HTTP 404 的情况尝试同源同剧播放器页。两个节目页面均不可用时，再从已验证目录选一个可播分集请求其官网播放器页。分集回退继续核对节目和分集身份，所有入口均沿用完整性校验。没有可验证资料时仍返回上游错误。最终真实样本全通过，其他剧目的上游可用性仍取决于官网返回。见 `src/native/public-details.js` 的 `fetchPublicDetails` 和 `src/native/service-metadata.js` 的 `readSeriesMetadata`。
+- **真实数据范围，C01。** 同一个授权剧目内限定两集，每次只安排一集的两类讨论任务。两轮按默认 `0.5 QPS` 分别记录 62 次和 55 次上游 HTTP 200，L2 持续前进且 `attempts=0`，到达测试时限时文件入口仍返回 404。第 78 集已保存 581 条评论和 30 条弹幕。第 59 集基础资料给出的评论计数为 583，评论部分检查点含 494 条，弹幕检查点含 19 条。两轮都未观察到来源结束条件，模拟端到端交付和真实分页均有证据，真实完整交付及耗时待确认。见 `final-live-summary.log` 和 `final-live-small-summary.log`。
+- 初轮更新专项的夹具断言失败。用全新状态和单独场景重跑后，介质补缺、三类刷新、更新时间、失败保留和历史隔离均通过。最后一轮沿用现有 API、SQLite 表结构与任务模型。
 - systemd 首次按 root 安装的依赖权限启动，`hongguo` 无法执行 `.runtime` 下的 Node 或读取 `node_modules`，日志出现 `Permission denied`。在隔离副本给服务组授予读取及目录穿越权限后启动和自动重启通过。部署时按运行指南核对服务用户对运行时和依赖的访问权限。见 `systemd.log` 和隔离控制台记录。
 
 ## 运行和上线判断
 
-**42 项需求检查，39 项通过，2 项失败，1 项阻塞，0 项待测试。通过率 92.9%（39/42）。** 12 个公开路由均经正式 Python 入口请求，11 个通过，整剧详情存在上述真实失败。自动化断言 445 项全通过。固定响应使用真实进程、SQLite 和磁盘，三来源实采只观察到指定分集的首批就绪资产，耗时为提交至样本可读。
+**最终 41/42 项通过，1 项阻塞，0 项失败，0 项待测试。通过率 97.6%。** 12 个公开路由均经正式 Python 入口请求。B04 和 A05 已完成复测。C01 可确认真实分页和断点写入，完整交付仍为上线验收的未关闭项。下表为首轮三来源指定样本从提交到可读取 MP4 和基础分集 JSON 的耗时。
 
 | 真实来源 | 样本分集 | MP4 和分集 JSON 就绪 | `ffprobe` 和大小 | 批次 ID 前 12 位 |
 | --- | --- | --- | --- | --- |
@@ -74,11 +84,11 @@
 
 - 红果讨论限量重测批次 `43132c24d0f8`，配置 `0.15 QPS`，42.13 秒内记录到 7 次讨论请求，均为上游 HTTP 200，相邻请求完成间隔约 6.3–6.9 秒。评论和弹幕尚未就绪，终止隔离进程以控制实采规模。真实上游没有注入 429。固定响应的 `Retry-After: 2` 和冷却恢复另见 S04。搜索、分类、榜单、目录核对和地址解析不在四个内容队列配额内，四队列结果不能外推为全出口请求上限。
 - 60.7 秒模拟持续运行，29 次采样。Worker RSS 约 84.9–101.2 MiB，CPU 累计 1.09 秒，样本输出 2,610,195 字节，四个 HTTP 队列采样最大等待量为 0。该测试覆盖周期性提交和复用，未测满载、长时间增长和 Python 进程独立资源曲线。
-- **暂不满足按完整范围正式上线的验收条件。** 先解决更新读空窗，再用少量有公开讨论且集数较少的真实样本验完 C01，并复核异常节目详情。实采耗时只适用于本轮样本和网络条件。
+- 实采耗时适用于本轮样本与网络条件。分集讨论只有达到现有完整性条件才会出现在就绪列表中。
 
 ## 续接方式
 
 1. 先核对本轮提交和上方清单状态，再执行失败和阻塞项。已通过项在相关代码或环境变化时回归。
 2. 在隔离 Linux 源码副本运行 `bash setup.sh --install-only`、`npm test`、`python3 -m unittest discover -s tests`。高编号描述符测试使用临时 shell 的 `ulimit -Sn 4096`。
 3. 在验收资料目录查看 `qa.py`、`mock-upstream.cjs`、`systemd-check.sh` 和对应日志。将两个采集测试脚本放在隔离源码副本的上级目录，然后在源码副本执行 `python3 ../qa.py mock` 或 `python3 ../qa.py mock targeted-updates`。固定响应只替换来源数据或注入故障。`live`、`live-xifan`、`live-hema` 及 `live targeted-real` 会访问真实来源，按已授权范围单独运行。systemd 脚本会安装临时单元，只在全新的隔离 Linux 内运行。
-4. 新一轮先看 `mock-summary.log` 的 B04 和 `targeted-real-summary.log` 的 A05、C01。B04 在同一批次读端和写端间复测。C01 记录每种资产完成的时间和在就绪列表的状态，达到授权请求上限时保留已采进度并记录阻塞原因。
+4. 最后一轮见 `final-gap-run.log` 和 `final-live-summary.log`。`python3 ../qa.py mock final-gap` 可复现 B04 在 SQLite 提交前后的读取与备份恢复。真实讨论专项以 `live-selection.cjs` 在隔离库中将采集范围限定为一个已授权分集，实际 Worker 完成取数和发布，Python 提供文件及就绪列表。

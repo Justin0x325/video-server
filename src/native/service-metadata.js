@@ -8,11 +8,21 @@ const { throwIfAborted } = require('./request-signal');
 async function readSeriesMetadata({ source, seriesId, directory, refresh = false }) {
   if (!['hongguo', 'xifan', 'hema'].includes(source))
     throw Object.assign(new Error('当前来源不支持节目详情'), { code: 'SOURCE_UNSUPPORTED', retryable: false });
-  const details = source === 'hongguo'
+  let series = directory;
+  let details = source === 'hongguo'
     ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 50, withDirectory: !directory, fresh: refresh })
     : null;
-  if (details && !details.success) throw Object.assign(new Error(details.error), { code: details.code });
-  const series = directory || (details?.directory?.complete ? details.directory : await hongguo.fetchEpisodeList(seriesId, { metadata: source !== 'hongguo' }));
+  if ((details?.retryable && details.code === 'PUBLIC_DETAILS_INVALID') || details?.http_status === 404) {
+    // When both landing pages lack data, use the player link for a verified episode of this same series.
+    series ||= await hongguo.fetchEpisodeList(seriesId);
+    const { available } = readEpisodeDirectory(series, seriesId);
+    const episode = available.find(item => item.web_available !== false);
+    if (episode) details = await fetchPublicDetails(seriesId, '', {
+      reviewsLimit: 50, fresh: refresh, seriesEpisodeId: String(episode.vid),
+    });
+  }
+  if (details && !details.success) throw Object.assign(new Error(details.error), { code: details.code, retryable: details.retryable });
+  series ||= details?.directory?.complete ? details.directory : await hongguo.fetchEpisodeList(seriesId, { metadata: source !== 'hongguo' });
   readEpisodeDirectory(series, seriesId);
   const { document } = await buildSeriesMetadata({
     source, seriesId, series, catalogRefreshed: refresh, fetchers: { publicDetails: async () => details },

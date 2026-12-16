@@ -206,6 +206,71 @@ class ServiceTest(unittest.TestCase):
                                                        "--query", f"seriesId={sid}"]), 0)
                     self.assertIn('"episodes": []', output.getvalue())
 
+    def test_metadata_replacement_serves_verified_backup_until_sqlite_commit(self):
+        sid, vid = "7609630308928867352", "7609630308928867353"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "download-state.sqlite"
+            canonical = root / "comments.json"
+            backup = root / ".hg-metadata-abcd.tmp.previous"
+            original = {"kind": "comments", "source": "hongguo", "series_id": sid, "episode_id": vid,
+                        "comments": {"status": "available", "source": "official", "stop_reason": "source_end", "items": []}}
+            updated = {**original, "comments": {**original["comments"], "items": [{"id": "new"}]}}
+            canonical.write_text(json.dumps(original))
+            backup.hardlink_to(canonical)
+            replacement = root / "replacement.json"
+            replacement.write_text(json.dumps(updated))
+            replacement.replace(canonical)
+
+            def fingerprint(path):
+                info = path.stat()
+                return {"size": info.st_size, "identity": {"device": str(info.st_dev), "inode": str(info.st_ino),
+                                                           "mtimeNs": str(info.st_mtime_ns)}}
+
+            old = fingerprint(backup)
+            receipt = {"relativePath": canonical.name, "backup": backup.name, "previous": old}
+            with sqlite3.connect(database) as db:
+                db.executescript("""
+                    CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
+                        episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, collected_at TEXT);
+                    CREATE TABLE output_metadata (batch TEXT, series TEXT, episode TEXT, payload TEXT);
+                    CREATE TABLE output_checkpoints (batch TEXT, series TEXT, episode TEXT, part TEXT, payload TEXT);
+                """)
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("hongguo", sid, vid, "comments", 1, canonical.name, old["size"], json.dumps(old["identity"], separators=(",", ":")),
+                            "ready", "2026-12-15T08:00:00Z"))
+                db.execute("INSERT INTO output_metadata VALUES (?, ?, ?, ?)", ("refresh", sid, vid, '{"source":"hongguo"}'))
+                db.execute("INSERT INTO output_checkpoints VALUES (?, ?, ?, ?, ?)",
+                           ("refresh", sid, vid, "comments:publication", json.dumps(receipt)))
+                db.commit()
+                artifacts = LocalArtifacts(database, root)
+                query = f"source=hongguo&seriesId={sid}"
+                file_query = f"{query}&episodeId={vid}&type=comments"
+                with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
+                    def get(path):
+                        connection = HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            connection.request("GET", path, headers={"Authorization": "Bearer front-test"})
+                            response = connection.getresponse()
+                            return response.status, json.loads(response.read())
+                        finally:
+                            connection.close()
+
+                    self.assertEqual(get(f"/v1/artifacts/file?{file_query}"), (200, original))
+                    status, result = get(f"/v1/artifacts?{query}")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(result["episodes"][0]["comments"],
+                                     {"available": True, "collectedAt": "2026-12-15T08:00:00Z"})
+                    db.execute("UPDATE output_checkpoints SET payload=json_set(payload, '$.backup', ?)", (canonical.name,))
+                    db.commit()
+                    self.assertEqual(get(f"/v1/artifacts/file?{file_query}")[0], 404)
+                    new = fingerprint(canonical)
+                    db.execute("UPDATE artifacts SET size=?, identity=?, collected_at=?",
+                               (new["size"], json.dumps(new["identity"]), "2026-12-15T08:10:00Z"))
+                    db.commit()
+                    backup.unlink()
+                    self.assertEqual(get(f"/v1/artifacts/file?{file_query}"), (200, updated))
+
     def test_matching_file_identity_cannot_make_incomplete_metadata_available(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
         with tempfile.TemporaryDirectory() as directory:

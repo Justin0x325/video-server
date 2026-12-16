@@ -244,7 +244,13 @@ function openDownloadState(file) {
           (json_extract(held.payload,'$.paused') OR json_extract(held.payload,'$.cancelledAt') IS NOT NULL)))
     ORDER BY work.retry_at, work.rowid LIMIT 1`);
   const checkpointCleanup = db.prepare(`DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?
-    AND part IN (?, ? || ':partial', ? || ':publication')`);
+    AND part IN (?, ? || ':partial')`);
+  const checkpointCommit = db.prepare(`UPDATE output_checkpoints SET payload=json_set(payload, '$.committed', 1)
+    WHERE batch=? AND series=? AND episode=? AND part=? || ':publication'`);
+  const pendingPublicationCleanup = db.prepare(`SELECT batch, series, episode, part, payload FROM output_checkpoints
+    WHERE part IN ('base:publication','comments:publication','danmaku:publication')
+      AND json_extract(payload, '$.committed')=1`);
+  const eraseCheckpoint = db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=? AND part=?');
   const publishedRefresh = db.prepare(`SELECT 1 FROM collection_work_items WHERE source=? AND series_id=? AND data_type=?
     AND episode_id=? AND refresh=1 AND status='completed' AND published_identity=? LIMIT 1`);
   const markInvalidArtifact = db.prepare(`UPDATE artifacts SET status='invalid' WHERE source=? AND series_id=? AND episode_id=?
@@ -581,7 +587,7 @@ function openDownloadState(file) {
         !!publishedRefresh.get(artifact.source, artifact.series_id, artifact.kind, artifact.episode_id, artifact.identity);
     },
     nextMetadataPart(part) { return readNextPart.get(artifactKind(part)); },
-    saveMetadataPart(row, result, artifacts = []) {
+    saveMetadataPart(row, result, artifacts = [], finalizePublication = false) {
       return transaction(() => {
         const record = readMetadata.get(row.batch, row.series, row.episode);
         if (!record) return null;
@@ -598,10 +604,12 @@ function openDownloadState(file) {
           artifact.kind === id[3] && artifact.collectedAt);
         collection.put(id, row.episode, work.episode_index,
           published ? { ...result, publishedIdentity: JSON.stringify(published.identity) } : result);
-        if (result.status === 'completed') checkpointCleanup.run(row.batch, row.series, row.episode, row.part, row.part, row.part);
+        if (finalizePublication) checkpointCommit.run(row.batch, row.series, row.episode, row.part);
+        if (result.status === 'completed') checkpointCleanup.run(row.batch, row.series, row.episode, row.part, row.part);
         const summary = storeWorkSummary(row.batch, row.series, row.episode);
         if (summary.status === 'completed')
-          db.prepare('DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=?').run(row.batch, row.series, row.episode);
+          db.prepare("DELETE FROM output_checkpoints WHERE batch=? AND series=? AND episode=? AND part NOT LIKE '%:publication'")
+            .run(row.batch, row.series, row.episode);
         return summary;
       });
     },
@@ -631,6 +639,8 @@ function openDownloadState(file) {
         .get(row.batch, row.series, row.episode, part);
       return found ? JSON.parse(found.payload) : null;
     },
+    committedMetadataPublications() { return pendingPublicationCleanup.all(); },
+    clearMetadataCheckpoint(row, part) { eraseCheckpoint.run(row.batch, row.series, row.episode, part); },
     previousMetadataCheckpoint(row, part) {
       const input = JSON.parse(row.payload || '{}');
       if (!input.resumeBatch) return null;
