@@ -402,6 +402,61 @@ test('restart removes a committed publication backup without changing the delive
   await assert.rejects(fs.stat(backup), { code: 'ENOENT' });
 });
 
+test('publication backup cleanup backs off without holding other work and retries without a new job', async t => {
+  const nativeFs = require('node:fs');
+  const unlink = nativeFs.unlinkSync;
+  const timers = [];
+  const schedule = global.setTimeout;
+  const now = Date.now;
+  let advance = 0;
+  let failures = 0;
+  const logs = [];
+  t.mock.method(Date, 'now', () => now() + advance);
+  t.mock.method(global, 'setTimeout', (callback, delay, ...args) => {
+    if (delay >= 29000 && delay <= 120000) {
+      timers.push({ callback, delay });
+      return schedule(() => {}, delay).unref();
+    }
+    return schedule(callback, delay, ...args);
+  });
+  t.mock.method(nativeFs, 'unlinkSync', filename => {
+    if (String(filename).endsWith('.tmp.previous') && failures < 2) {
+      failures++;
+      throw Object.assign(new Error('fixture backup busy'), { code: 'EBUSY' });
+    }
+    return unlink(filename);
+  });
+  const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone, log: (...args) => logs.push(args) });
+  runtime.plan('seed', ['base']);
+  await until(() => runtime.tasks('seed').metadata.completed === 1);
+  runtime.plan('refresh', ['base'], [{ ...input, refresh: true }], 'update');
+  await until(() => logs.length === 1 && timers.length > 0);
+  assert.equal(runtime.tasks('refresh').metadata.completed, 1);
+  const publication = () => runtime.checkpoint('refresh', 'base:publication');
+  const backup = path.join(runtime.root, publication().backup);
+  await fs.stat(backup);
+
+  runtime.plan('independent', ['base', 'comments', 'danmaku'], [{ ...input, episodeId: secondVid, episode: { vid_index: 2 } }]);
+  await until(() => ['metadata', 'comments', 'danmaku'].every(kind => runtime.tasks('independent')[kind]?.completed === 1));
+  assert.equal(failures, 1);
+  assert.equal(logs.length, 1);
+
+  const first = timers.at(-1);
+  assert.ok(first.delay >= 29000 && first.delay <= 30000);
+  advance += 30000;
+  first.callback();
+  await until(() => logs.length === 2 && timers.at(-1) !== first);
+  const second = timers.at(-1);
+  assert.ok(second.delay >= 119000 && second.delay <= 120000);
+  await fs.stat(backup);
+  advance += 120000;
+  second.callback();
+  await until(() => !publication());
+  await assert.rejects(fs.stat(backup), { code: 'ENOENT' });
+  assert.equal(logs.length, 2);
+  assert.ok(currentArtifact(runtime.root, runtime.key('metadata')));
+});
+
 test('an unfinished standalone official comments file contributes its items during backfill', async t => {
   const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone });
   const directory = path.join(runtime.root, sid);

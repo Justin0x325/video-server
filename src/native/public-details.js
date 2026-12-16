@@ -23,15 +23,20 @@ function reviews(value, max = 50) {
 
 function parsePublicDetails(html, seriesId, vid = '', options = {}) {
   const router = readRouterData(html);
-  const data = Object.values(router.loaderData || {}).find(value => value?.seriesDetail && value.isSuccess !== false);
-  if (!data) throw new Error('来源页面未返回公开剧集信息');
-  if (String(data.seriesDetail.series_id) !== seriesId || (data.series_id != null && String(data.series_id) !== seriesId)) {
+  const playerId = options.playerId || vid;
+  const loaders = Object.values(router.loaderData || {});
+  const data = loaders.find(value => value?.seriesDetail && value.isSuccess !== false)
+    ?? loaders.find(value => value?.series_id != null || (playerId && value?.vid != null));
+  const details = data?.seriesDetail;
+  const detailId = String(details?.series_id ?? '');
+  const hasSeriesId = /^\d{1,30}$/.test(detailId);
+  if ((hasSeriesId && detailId !== seriesId) || (data?.series_id != null && String(data.series_id) !== seriesId)) {
     throw new Error('来源页面剧集不匹配');
   }
-  const playerId = options.playerId || vid;
-  if (playerId && String(data.vid) !== playerId) throw new Error('来源页面分集不匹配');
+  if (playerId && (hasSeriesId || data?.vid != null) && String(data?.vid) !== playerId) throw new Error('来源页面分集不匹配');
+  if (!hasSeriesId || data.isSuccess === false)
+    throw Object.assign(new Error('来源页面未返回公开剧集信息'), { code: 'ROUTER_DATA_MISSING' });
   const social = data.seriesSocialInfo || {};
-  const details = data.seriesDetail;
   const episodeReviews = data.episodeSocialInfo?.reviews;
   return { success: true, series_id: seriesId, episode_id: vid || null,
     ...publicMetadata(data.seriesDetail),

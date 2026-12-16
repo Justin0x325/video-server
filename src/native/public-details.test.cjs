@@ -103,6 +103,35 @@ test('HTTP 200 with a soft 404 uses only the same series player and validates it
   assert.deepEqual(calls, ['/detail', `/player/${seriesId}`, '/detail', `/player/${seriesId}`, '/detail']);
 });
 
+test('router data lacking valid programme details uses the player, but a wrong programme does not', async t => {
+  const seriesId = '7710227108533898266';
+  const routerPage = detail => `window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail } })}`;
+  for (const detail of [{}, { seriesDetail: null }, { seriesDetail: {} }, { seriesDetail: { series_id: 'invalid' } }]) {
+    assert.throws(() => parsePublicDetails(routerPage(detail), seriesId), { code: 'ROUTER_DATA_MISSING' });
+  }
+  let primary = routerPage({ seriesDetail: {} });
+  const calls = [];
+  t.mock.method(axios, 'get', async url => {
+    const route = new URL(url).pathname;
+    calls.push(route);
+    return { data: route === '/detail' ? primary : html(seriesId) };
+  });
+  const result = await fetchPublicDetails(seriesId);
+  assert.equal(result.success, true);
+  assert.equal(result.reviews.items.length, 50);
+  assert.deepEqual(calls, ['/detail', `/player/${seriesId}`]);
+  calls.length = 0;
+  for (const wrongPage of [html(SID), routerPage({ series_id: SID, seriesDetail: null })]) {
+    primary = wrongPage;
+    const wrong = await fetchPublicDetails(seriesId, '', { fresh: true });
+    assert.equal(wrong.success, false);
+    assert.equal(wrong.retryable, false);
+  }
+  assert.deepEqual(calls, ['/detail', '/detail']);
+  assert.throws(() => parsePublicDetails(html(seriesId, '1234567'), seriesId, VID), /分集不匹配/);
+  assert.throws(() => parsePublicDetails(routerPage({ vid: '1234567' }), seriesId, VID), /分集不匹配/);
+});
+
 test('同源同剧锁集跳转明确不可获取，不跟随或返回其他分集评论', async t => {
   t.mock.method(axios, 'get', async (url, options) => {
     assert.equal(options.maxRedirects, 0);

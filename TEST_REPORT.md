@@ -12,8 +12,8 @@
 | 编号 | 验收项 | 状态 | 实际结果和证据 |
 | --- | --- | --- | --- |
 | D01 | Linux 依赖、离线安装、合法环境 | 通过 | Debian 12 从本地发布包解出 Node 24.23.0、FFmpeg 和 FFprobe，按匹配锁文件的仓库原包走 `npm ci --offline` 安装 28 个依赖。使用系统 Python 3.11.2。见 `setup.log`。 |
-| D02 | 完整 Node 自动化 | 通过 | 最后一轮隔离 Linux `npm test`，437 通过、0 失败、0 跳过，见 `final-node.log`。 |
-| D03 | 完整 Python 自动化 | 通过 | 最后一轮隔离 Linux `python3 -m unittest discover -s tests`，12 通过、0 失败，见 `final-python.log`。 |
+| D02 | 完整 Node 自动化 | 通过 | 隔离 Linux 全量复跑 `npm test`，439 通过、0 失败、0 跳过，见 `retry-node-confirm.log`。 |
+| D03 | 完整 Python 自动化 | 通过 | 隔离 Linux `python3 -m unittest discover -s tests`，12 通过、0 失败，见 `retry-python-final.log`。 |
 | D04 | 双方进程启动、HTTP 转发、Worker 不可达、正常停止 | 通过 | 实际 systemd 校验并启动两个服务。SIGKILL Worker 后健康 `200 → 502 → 200`，7.342 秒恢复，Worker PID 2973 → 3079，Python PID 2974 保持，两服务最终 `inactive`。独立 HTTP 测试还验证 Worker 停止时 Python 可读取已就绪 MP4。 |
 | A01 | `GET /v1/health` | 通过 | 独立 Python 和 Worker 经 /v1/health 返回 200，四个队列可见。 |
 | A02 | `GET /v1/search` | 通过 | live 搜索 HTTP 200，5 条唯一字符串 ID。 |
@@ -55,6 +55,17 @@
 | R04 | 短时持续运行，记录 CPU、内存、磁盘和队列 | 通过 | 隔离 Linux 约 60 秒、定期提交和跟踪；结束队列无积压，CPU/RSS/磁盘见 RESOURCE。 |
 
 ## 发现的问题和修复
+
+### `bab7d61` 后续回归
+
+| 项目 | 状态 | 验收内容 |
+| --- | --- | --- |
+| A05 异常分类 | 通过 | 路由数据存在但缺少有效 `seriesDetail` 时归为 `ROUTER_DATA_MISSING`，验证触发同剧播放器回退。节目或分集身份不匹配仍拒绝，节目评论继续返回。 |
+| B04 备份清理重试 | 通过 | 注入两次 `EBUSY`，确认分别等待 30 秒、120 秒并在无需新任务唤醒的情况下成功清理。退避期间基础、评论、弹幕任务均完成。持续失败时最多每 300 秒重试，启动时仍从 SQLite 的已提交发布凭据恢复。 |
+
+专项在本机隔离 Debian 12 执行，`node --test src/native/public-details.test.cjs src/native/output-metadata-worker.test.cjs` 共 31 项通过。日志见 `hg-publication-retry-qa/retry-targeted-final.log`。本轮使用固定上游响应和文件故障注入，真实来源验收沿用下方记录。
+
+最终快照的首次全量回归中，Python 12 项通过，Node 438 项通过、1 项失败。既有 `refresh-metadata.test.cjs` 计时用例观测到讨论请求间隔 87 ms，断言要求至少 90 ms。保留失败日志 `retry-node-final.log`。该用例单跑通过（`retry-cadence-confirm.log`），随后 Node 全量复跑 439 项全部通过（`retry-node-confirm.log`）。限流规则、断言阈值、SQLite 表结构和 API 均保留原样。
 
 ### 最后一轮复测
 

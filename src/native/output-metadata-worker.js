@@ -28,8 +28,12 @@ function failureFor(error, attempts) {
 function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLegacy, onProgress, runUnproxied = callback => callback(), log = console.warn }) {
   const running = new Map();
   const storageRetry = new Map();
+  // The first entry recovers committed receipts from SQLite using the same retry schedule.
+  const publications = new Map([[null, { attempts: 0, retryAt: 0 }]]);
   let timer;
-  let recovery;
+  let cleanupTimer;
+  let cleanupRun;
+  let cleanupStarted = false;
   const held = row => {
     const batch = state.getBatch(row.batch);
     return !batch || batch.paused || batch.cancelledAt;
@@ -92,13 +96,47 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     return changed;
   }
 
-  async function cleanPublication(row, part, receipt) {
+  function queuePublication(row, part, receipt) {
+    const key = JSON.stringify([row.batch, row.series, row.episode, part, receipt.temporary, receipt.backup]);
+    if (!publications.has(key)) publications.set(key, { row, part, receipt, attempts: 0, retryAt: 0 });
+  }
+
+  async function cleanPublication(key, entry) {
     try {
-      await finishPublication(receipt, true);
-      state.clearMetadataCheckpoint(row, part);
+      if (key === null) {
+        for (const row of state.committedMetadataPublications()) queuePublication(row, row.part, JSON.parse(row.payload));
+      } else {
+        await finishPublication(entry.receipt, true);
+        const current = state.metadataCheckpoint(entry.row, entry.part);
+        if (current?.committed && current.temporary === entry.receipt.temporary && current.backup === entry.receipt.backup)
+          state.clearMetadataCheckpoint(entry.row, entry.part);
+      }
+      publications.delete(key);
     } catch (error) {
+      const delay = retryDelays[Math.min(entry.attempts, retryDelays.length - 1)];
+      entry.attempts++;
+      entry.retryAt = Date.now() + delay;
       log('元数据发布备份清理失败', safeErrorText(error.message));
     }
+  }
+
+  function wakeCleanup() {
+    clearTimeout(cleanupTimer);
+    if (signal.aborted || cleanupRun) return;
+    let earliest = Infinity;
+    const now = Date.now();
+    for (const [key, entry] of publications) {
+      if (entry.retryAt > now) {
+        earliest = Math.min(earliest, entry.retryAt);
+        continue;
+      }
+      cleanupRun = Promise.resolve().then(() => cleanPublication(key, entry)).finally(() => {
+        cleanupRun = null;
+        wakeCleanup();
+      });
+      return;
+    }
+    if (Number.isFinite(earliest)) cleanupTimer = setTimeout(wakeCleanup, Math.max(1, earliest - now));
   }
 
   function validateSnapshot(row, part, file, snapshot, record) {
@@ -328,23 +366,19 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       await finishPublication(pending, false);
       throw error;
     }
-    if (pending) await cleanPublication(row, row.part + ':publication', pending);
+    if (pending) {
+      queuePublication(row, row.part + ':publication', pending);
+      wakeCleanup();
+    }
   }
 
   const wake = () => {
     clearTimeout(timer);
     if (signal.aborted) return;
-    if (recovery === undefined) {
-      const publications = state.committedMetadataPublications();
-      if (publications.length) {
-        recovery = (async () => {
-          for (const row of publications) await cleanPublication(row, row.part, JSON.parse(row.payload));
-        })().finally(() => { recovery = null; wake(); });
-        return;
-      }
-      recovery = null;
+    if (!cleanupStarted) {
+      cleanupStarted = true;
+      wakeCleanup();
     }
-    if (recovery) return;
     let earliest = Infinity;
     for (const part of METADATA_PARTS) {
       const current = running.get(part);
@@ -373,8 +407,11 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     }
     if (Number.isFinite(earliest)) timer = setTimeout(wake, Math.min(MAX_TIMER_MS, Math.max(1, earliest - Date.now())));
   };
-  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
-  return { wake, stop: () => Promise.allSettled([recovery, ...[...running.values()].map(entry => entry.promise)]) };
+  signal.addEventListener('abort', () => {
+    clearTimeout(timer);
+    clearTimeout(cleanupTimer);
+  }, { once: true });
+  return { wake, stop: () => Promise.allSettled([cleanupRun, ...[...running.values()].map(entry => entry.promise)]) };
 }
 
 function legacySettled(part, data) {
