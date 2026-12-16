@@ -8,7 +8,6 @@ const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 const { artifactRecord, sameArtifactFingerprint } = require('./artifact-files');
 const { openDownloadState } = require('./download-state');
-const { readFileIdentity } = require('./file-identity');
 
 const series = '7609630308928867352';
 const episode = '7609630308928867353';
@@ -63,12 +62,13 @@ function setup(t, doc = original, logged = true, oldNames = false) {
 test('preview is read-only, migration preserves data and timestamps, and rerun keeps file identities', t => {
   const m = setup(t);
   const seriesFile = path.join(m.sub, `${series}_metadata.json`);
+  const reviews = { status: 'partial', items: [{ content: 'programme review' }] };
   fs.writeFileSync(seriesFile, JSON.stringify({ kind: 'series', source, series_id: series,
-    public: { status: 'available' }, episodes: [{ index: 1, episode_id: episode }] }));
+    public: { status: 'available', reviews }, comments: reviews, episodes: [{ index: 1, episode_id: episode }] }));
   const oldDb = fs.readFileSync(m.database);
   const dry = m.run('--dry-run');
   assert.equal(dry.code, 0, dry.stderr);
-  assert.deepEqual(dry.stats, { dryRun: true, combined: 1, media: 0, seriesMetadata: 1, episodeMetadata: 1, comments: 1,
+  assert.deepEqual(dry.stats, { dryRun: true, combined: 1, seriesMetadata: 1, episodeMetadata: 1, comments: 1,
     danmaku: 1, artifacts: 4, skipped: 0, failed: 0 });
   assert.deepEqual(fs.readFileSync(m.database), oldDb);
   assert.deepEqual(fs.readFileSync(m.file), m.raw);
@@ -82,6 +82,9 @@ test('preview is read-only, migration preserves data and timestamps, and rerun k
   const base = JSON.parse(fs.readFileSync(m.file));
   assert.deepEqual(base.public, original.public);
   assert.ok(!('comments' in base) && !('danmaku' in base));
+  const programme = JSON.parse(fs.readFileSync(seriesFile));
+  assert.deepEqual(programme.comments, reviews);
+  assert.deepEqual(programme.public.reviews, reviews);
 
   const rows = m.query('SELECT * FROM artifacts ORDER BY episode_id,kind');
   assert.deepEqual(rows.map(row => [row.episode_id, row.kind, row.status, row.collected_at]), [
@@ -141,9 +144,10 @@ test('unregistered historical name is supported and missing sections do not manu
   const result = m.run();
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(m.query('SELECT kind, relative_path, collected_at FROM artifacts').map(row => [...Object.values(row)]),
-    [['metadata', `${series}/E1.metadata.json`, null]]);
-  assert.deepEqual(fs.readdirSync(m.sub), ['E1.metadata.json']);
+    [['metadata', `${series}/1_${episode}_metadata.json`, null]]);
+  assert.deepEqual(fs.readdirSync(m.sub), [`1_${episode}_metadata.json`]);
   assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+  assert.equal(m.run().stats.artifacts, 0);
 });
 
 test('conflicting or replaced files leave the original and the affected artifact row intact', t => {
@@ -222,43 +226,66 @@ for (const kind of ['comments', 'danmaku']) {
   });
 }
 
-test('migration registers verified historical media absent from artifacts, even after the old import marker', t => {
+test('migration never reads task payloads or opens video files and preserves media rows', t => {
   const m = setup(t);
   const db = new DatabaseSync(m.database);
-  db.exec(`CREATE TABLE initialized (id INTEGER PRIMARY KEY);
-    INSERT INTO initialized VALUES (3);
-    CREATE TABLE download_tasks(id TEXT PRIMARY KEY,payload TEXT NOT NULL);`);
-  const file = path.join(m.sub, `1_${episode}.mp4`);
-  fs.writeFileSync(file, Buffer.alloc(103 * 1024, 33));
-  const task = {
-    savePath: file, status: 'completed', fileIdentity: readFileIdentity(file),
-    hongguoInfo: { series_id: series, vid: episode, vid_index: 1 },
-  };
-  const write = db.prepare('INSERT INTO download_tasks VALUES (?,?)');
-  write.run('video', JSON.stringify(task));
-  write.run('video-duplicate', JSON.stringify(task));
-
-  const replaced = path.join(m.sub, 'replaced.mp4');
-  fs.writeFileSync(replaced, Buffer.alloc(103 * 1024, 44));
-  const previous = readFileIdentity(replaced);
-  fs.writeFileSync(replaced + '.new', Buffer.alloc(103 * 1024, 44));
-  fs.renameSync(replaced + '.new', replaced);
-  write.run('replaced', JSON.stringify({ ...task, savePath: replaced, fileIdentity: previous,
-    hongguoInfo: { ...task.hongguoInfo, vid: '7609630308928867354', vid_index: 2 } }));
+  db.exec("CREATE TABLE download_tasks(id TEXT PRIMARY KEY,payload TEXT NOT NULL); INSERT INTO download_tasks VALUES ('legacy', 'not JSON');");
+  db.exec('ALTER TABLE artifacts ADD COLUMN collected_at TEXT');
+  const video = path.join(m.sub, 'existing.mp4');
+  const unregistered = path.join(m.sub, 'unregistered.mp4');
+  fs.writeFileSync(video, Buffer.alloc(110 * 1024, 33));
+  fs.writeFileSync(unregistered, Buffer.alloc(110 * 1024, 22));
+  const record = artifactRecord(m.root, video, { kind: 'media', seriesId: series, episodeId: episode, index: 1 });
+  db.prepare("INSERT INTO artifacts (source,series_id,episode_id,kind,episode_index,relative_path,size,identity,status,collected_at) VALUES (?,?,?,?,?,?,?,?,'ready',?)")
+    .run(source, series, episode, 'media', 1, record.relativePath, record.size, JSON.stringify(record.identity), timestamp);
   db.close();
+  const before = m.query("SELECT * FROM artifacts WHERE kind='media'");
+  const preload = path.join(m.dataDir, 'guard.cjs');
+  fs.writeFileSync(preload, [
+    "const fs = require('node:fs');",
+    "for (const method of ['openSync', 'statSync', 'lstatSync', 'readFileSync', 'realpathSync']) {",
+    "  const fn = fs[method];",
+    "  fs[method] = function(file, ...rest) {",
+    "    if (/\\.mp4$/i.test(String(file))) throw new Error('video accessed');",
+    "    return fn.call(this, file, ...rest);",
+    "  };",
+    "}",
+  ].join('\n'));
+  const apply = spawnSync(process.execPath, ['--require', preload, script, '--data-dir', m.dataDir, '--output-dir', m.root], { encoding: 'utf8' });
+  assert.equal(apply.status, 0, apply.stderr);
+  assert.equal(JSON.parse(apply.stdout).artifacts, 3);
+  assert.deepEqual(m.query("SELECT * FROM artifacts WHERE kind='media'"), before);
+  assert.equal(m.query('SELECT payload FROM download_tasks')[0].payload, 'not JSON');
+  assert.deepEqual(fs.readFileSync(video), Buffer.alloc(110 * 1024, 33));
+  assert.deepEqual(fs.readFileSync(unregistered), Buffer.alloc(110 * 1024, 22));
+});
 
-  const preview = m.run('--dry-run');
-  assert.equal(preview.code, 0, preview.stderr);
-  assert.equal(preview.stats.media, 1);
-  assert.equal(m.query("SELECT * FROM artifacts WHERE kind='media'").length, 0);
-  const apply = m.run();
-  assert.equal(apply.code, 0, apply.stderr);
-  assert.equal(apply.stats.media, 1);
-  const [row] = m.query("SELECT * FROM artifacts WHERE kind='media'");
-  assert.equal(row.episode_id, episode);
-  assert.equal(row.relative_path, path.relative(m.root, file));
-  assert.equal(row.status, 'ready');
-  assert.equal(row.collected_at, null);
-  assert.equal(m.run().stats.media, 0);
-  assert.equal(m.query("SELECT * FROM artifacts WHERE kind='media'").length, 1);
+test('legacy files are renamed after an interrupted transaction while their original bytes stay archived', t => {
+  const m = setup(t, original, true, true);
+  const db = new DatabaseSync(m.database);
+  db.exec("CREATE TRIGGER stop_rename BEFORE INSERT ON artifacts WHEN NEW.kind='comments' BEGIN SELECT RAISE(ABORT,'interrupt rename'); END;");
+  assert.match(m.run().stderr, /interrupt rename/);
+  assert.deepEqual(fs.readFileSync(m.file), m.raw);
+  db.exec('DROP TRIGGER stop_rename');
+  db.close();
+  assert.equal(m.run().code, 0);
+  assert.equal(fs.existsSync(m.file), false);
+  assert.deepEqual(fs.readFileSync(m.archive), m.raw);
+  assert.equal(m.run().stats.artifacts, 0);
+  assert.deepEqual(m.query('SELECT kind,status FROM artifacts ORDER BY kind').map(Object.values),
+    [['comments','ready'], ['danmaku','partial'], ['metadata','ready']]);
+});
+
+test('a previously split old discussion file can be renamed without generating a base file', t => {
+  const doc = { ...original, kind: 'comments' };
+  delete doc.public;
+  delete doc.danmaku;
+  const m = setup(t, doc, false, true);
+  const old = m.file.replace('.metadata.json', '.comments.json');
+  fs.renameSync(m.file, old);
+  const result = m.run();
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(fs.readdirSync(m.sub), [`1_${episode}_comments.json`]);
+  assert.equal(m.query('SELECT collected_at FROM artifacts')[0].collected_at, timestamp);
+  assert.equal(m.run().stats.artifacts, 0);
 });

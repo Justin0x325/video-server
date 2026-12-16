@@ -3,10 +3,10 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { createCollectionState, TYPES: BATCH_TASK_TYPES, typeFor: artifactKind, activeWork, outputTaskTypes } = require('./collection-state');
 const { currentArtifact } = require('./artifact-files');
+const { upgradeConfirmedItems, legacyMetadataParts } = require('./download-state-upgrade');
 
 const DOWNLOAD_STATE_FILE = 'download-state.sqlite';
 const METADATA_PARTS = ['base', 'comments', 'danmaku'];
-const taskTypesSql = BATCH_TASK_TYPES.map(type => "('" + type + "')").join(',');
 
 function metadataParts(row) {
   if (row.parts) return JSON.parse(row.parts);
@@ -78,21 +78,6 @@ function openDownloadState(file) {
         retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
         PRIMARY KEY (batch, series, episode)
       );
-      CREATE TABLE IF NOT EXISTS batch_tasks (
-        batch_id TEXT NOT NULL, task_type TEXT NOT NULL CHECK (task_type IN ('media','metadata','comments','danmaku')),
-        status TEXT NOT NULL DEFAULT 'pending', progress TEXT NOT NULL DEFAULT '{}',
-        attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, error TEXT,
-        PRIMARY KEY (batch_id, task_type)
-      );
-      CREATE TABLE IF NOT EXISTS output_metadata_work (
-        batch TEXT NOT NULL, series TEXT NOT NULL, episode TEXT NOT NULL,
-        part TEXT NOT NULL CHECK (part IN ('base','comments','danmaku')),
-        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-        retry_at INTEGER NOT NULL DEFAULT 0, error TEXT,
-        PRIMARY KEY (batch, series, episode, part)
-      );
-      CREATE INDEX IF NOT EXISTS output_work_due ON output_metadata_work(part, retry_at) WHERE ${activeWork};
-      CREATE INDEX IF NOT EXISTS output_work_artifact ON output_metadata_work(series, episode, part);
       CREATE TABLE IF NOT EXISTS output_checkpoints (
         batch TEXT NOT NULL, series TEXT NOT NULL, episode TEXT NOT NULL, part TEXT NOT NULL, payload TEXT NOT NULL,
         PRIMARY KEY (batch, series, episode, part)
@@ -103,25 +88,12 @@ function openDownloadState(file) {
         batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL,
         PRIMARY KEY (batch, series)
       );
-      CREATE TABLE IF NOT EXISTS download_batch_check_items (
-        batch TEXT NOT NULL, series TEXT NOT NULL, episodes TEXT NOT NULL, PRIMARY KEY (batch, series)
-      );
     `);
     if (!db.prepare('PRAGMA table_info(output_metadata)').all().some(column => column.name === 'parts'))
       db.exec('ALTER TABLE output_metadata ADD COLUMN parts TEXT');
     if (!db.prepare('PRAGMA table_info(artifacts)').all().some(column => column.name === 'collected_at'))
       db.exec('ALTER TABLE artifacts ADD COLUMN collected_at TEXT');
-    if (!db.prepare('PRAGMA table_info(download_batch_items)').all().some(column => column.name === 'confirmed')) {
-      db.exec(`BEGIN IMMEDIATE;
-        ALTER TABLE download_batch_items ADD COLUMN confirmed TEXT;
-        UPDATE download_batch_items AS item SET confirmed = (
-          SELECT json_object('id', json_extract(batch.payload, '$.preview.id'), 'episodes', json(candidate.episodes))
-          FROM download_batch_check_items AS candidate JOIN download_batches AS batch ON batch.id=candidate.batch
-          WHERE candidate.batch=item.batch AND candidate.series=item.series
-            AND json_extract(batch.payload, '$.preview.status') IN ('applying', 'applied')
-        ) WHERE item.status IN ('pending', 'failed');
-        COMMIT;`);
-    }
+    upgradeConfirmedItems(db);
     if (!db.prepare('PRAGMA table_info(download_batch_task_completions)').all().some(column => column.name === 'metadata')) {
       db.exec(`BEGIN IMMEDIATE;
         ALTER TABLE download_batch_task_completions ADD COLUMN metadata TEXT;
@@ -138,25 +110,6 @@ function openDownloadState(file) {
           AND json_extract(task.payload, '$.status') = 'completed'
           AND json_extract(task.payload, '$.metadata.status') = 'failed';
         INSERT INTO initialized VALUES (2);
-        COMMIT;`);
-    }
-    if (!db.prepare('SELECT 1 FROM initialized WHERE id=4').get()) {
-      db.exec(`BEGIN IMMEDIATE;
-        INSERT OR IGNORE INTO batch_tasks(batch_id,task_type)
-          SELECT id,column1 FROM download_batches CROSS JOIN (VALUES ${taskTypesSql});
-        INSERT OR IGNORE INTO output_metadata_work(batch,series,episode,part,status,attempts,retry_at,error)
-          SELECT row.batch,row.series,row.episode,w.key,
-            CASE json_extract(w.value,'$.status') WHEN 'running' THEN 'pending'
-              ELSE COALESCE(json_extract(w.value,'$.status'),'pending') END,
-            COALESCE(json_extract(w.value,'$.attempts'),0), COALESCE(json_extract(w.value,'$.retryAt'),0), json_extract(w.value,'$.error')
-          FROM output_metadata AS row, json_each(row.parts) AS w
-          WHERE w.key IN ('base','comments','danmaku');
-        INSERT OR IGNORE INTO output_metadata_work(batch,series,episode,part,status,attempts,retry_at,error)
-          SELECT row.batch,row.series,row.episode,part.column1,row.status,row.attempts,row.retry_at,row.error
-          FROM output_metadata AS row CROSS JOIN (VALUES ('base'),('comments'),('danmaku')) AS part
-          WHERE row.parts IS NULL AND (part.column1='base' OR row.episode!='' AND
-            (json_extract(row.payload,'$.parts') IS NULL OR part.column1 IN (SELECT value FROM json_each(row.payload,'$.parts'))));
-        INSERT INTO initialized VALUES (4);
         COMMIT;`);
     }
     if (!db.prepare('PRAGMA table_info(output_metadata)').all().some(column => column.name === 'reused_parts'))
@@ -397,7 +350,6 @@ function openDownloadState(file) {
   const readCatalog = db.prepare('SELECT episodes FROM download_batch_catalog WHERE batch=? AND series=?');
   const writeCatalog = db.prepare('INSERT INTO download_batch_catalog VALUES (?, ?, ?) ON CONFLICT(batch, series) DO UPDATE SET episodes=excluded.episodes');
   const eraseCatalog = db.prepare('DELETE FROM download_batch_catalog WHERE batch=?');
-  const eraseCheck = db.prepare('DELETE FROM download_batch_check_items WHERE batch=?');
   function taskConsumers(task) {
     const rows = task.downloadAttempt ? readConsumers.all(task.id, task.downloadAttempt) : legacyConsumers.all(task.id);
     return [...new Set([task.desktopBatchId, ...rows.map(row => row.batch)].filter(Boolean))];
@@ -518,8 +470,7 @@ function openDownloadState(file) {
             JOIN download_batches AS batch ON batch.id=item.batch`).iterate()) {
           syncDirectory(JSON.parse(row.payload), JSON.parse(row.item), row.status, row.error);
         }
-        for (const row of db.prepare(`SELECT w.*, o.payload FROM output_metadata_work AS w
-            JOIN output_metadata AS o USING(batch,series,episode) JOIN download_batches AS b ON b.id=w.batch ORDER BY w.rowid`).iterate()) {
+        for (const row of legacyMetadataParts(db)) {
           const input = JSON.parse(row.payload);
           const id = collection.key(row.batch, input.source, row.series, artifactKind(row.part));
           collection.put(id, row.episode, input.episode?.vid_index, { status: row.status === 'running' ? 'pending' : row.status,
@@ -678,10 +629,8 @@ function openDownloadState(file) {
         eraseTaskCompletions.run(id);
         clearAdmissions.run(id);
         eraseCatalog.run(id);
-        eraseCheck.run(id);
-        for (const table of ['output_plans', 'output_metadata', 'output_checkpoints', 'output_metadata_work'])
+        for (const table of ['output_plans', 'output_metadata', 'output_checkpoints'])
           db.prepare(`DELETE FROM ${table} WHERE batch=?`).run(id);
-        db.prepare('DELETE FROM batch_tasks WHERE batch_id=?').run(id);
         db.prepare('DELETE FROM collection_work_items WHERE batch_id=?').run(id);
         db.prepare('DELETE FROM series_tasks WHERE batch_id=?').run(id);
         return true;

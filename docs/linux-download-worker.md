@@ -229,29 +229,40 @@ python3 scripts/download_hot_rankings.py --output-dir /srv/hongguo/videos
 
 ## 历史合并元数据迁移
 
-在当前仓库根目录运行，使用部署中的同一资料目录和成品目录。Node.js 版本与 Worker 一致。预览以只读方式检查文件和 SQLite，建议在停写后再执行一次预览，以获得正式迁移前的一致快照。
+在仓库根目录用与 Worker 相同的 Node.js 版本运行。以下以 `/srv/hongguo/state` 和 `/srv/hongguo/videos` 为例。正式执行前停止使用该资料目录的 Worker 和手动补采脚本，并备份 SQLite。两个脚本正式执行时都持有 Worker 的实例锁。
 
 ```bash
 node scripts/migrations/split-legacy-metadata.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos --dry-run
-```
-
-正式执行前停止使用该资料目录的 Worker 和手动补采脚本。迁移会持有与 Worker 相同的实例锁。SQLite 可在停写后备份。
-
-```bash
 node scripts/migrations/split-legacy-metadata.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos
 ```
 
 | 历史文件 | 迁移结果 |
 | --- | --- |
-| `<剧目ID>_metadata.json` 或 `series.metadata.json` | 整剧基础 JSON 沿用原路径，台账的 `episode_id` 为空字符串。 |
+| `<剧目ID>_metadata.json` 或 `series.metadata.json` | 同目录统一为 `<剧目ID>_metadata.json`，保留节目评论，台账的 `episode_id` 为空字符串。 |
 | `<集号>_<分集ID>_metadata.json` | 基础 JSON 沿用原名。同目录按现有后缀写 `_comments.json` 和 `_danmaku.json`。 |
-| `<原视频名>.metadata.json` | 基础 JSON 沿用原名。同目录按原命名写 `.comments.json` 和 `.danmaku.json`。 |
+| `<旧文件名>.metadata.json` 及已拆分的同名讨论 JSON | 根据 JSON 或已有元数据台账确认集号和归属，在同一目录统一使用 `<集号>_<分集ID>_metadata.json`、`_comments.json` 和 `_danmaku.json`。 |
 
-脚本还核对既有 SQLite 下载记录中已完成且尚未登记的视频。通过路径、文件身份和挂载校验的视频会补登记，采集时间保持未知。合并原件按原相对路径归档在成品根目录的 `.metadata-migration-backup/`，保留原始字节。只迁移已有内容。符合现有完整性要求的评论和弹幕登记为 `ready`，已有部分内容登记为 `partial` 并可继续补采。已下架的成果不会恢复。采集时间优先使用对应区段的 `fetched_at`，随后使用可信的文件级时间，未知时间写入 `NULL`。
+脚本只读写元数据 JSON 和对应成果台账。已采全的内容登记为 `ready`，已有部分内容登记为 `partial`，空的未采集区段不产生新文件。明确采全且上游返回零条的讨论保留空成果。采集时间来自已有登记或原始采集字段，未知时间写入 `NULL`。合并或改名的原件以原相对路径归档在 `.metadata-migration-backup/`，保留原始字节。
 
-脚本逐文件原子发布，并在同一个 SQLite 事务内按 `(source, series_id, episode_id, kind)` 更新路径、大小、文件身份、状态和时间。每份文件都会核对 JSON 与台账。标准输出提供 `combined`、`media`、`seriesMetadata`、`episodeMetadata`、`comments`、`danmaku`、`artifacts`、`skipped` 和 `failed` 计数。存在失败时退出码为 1，标准错误逐条包含文件和原因。预览中的计数表示预计变更。
+脚本逐文件原子发布，并在同一个 SQLite 事务内按 `(source, series_id, episode_id, kind)` 更新路径、大小、文件身份、状态和时间。标准输出提供 `combined`、`seriesMetadata`、`episodeMetadata`、`comments`、`danmaku`、`artifacts`、`skipped` 和 `failed` 计数。预览中的计数表示预计变更。存在失败时退出码为 1，标准错误列出文件和原因。
 
-若中断发生在文件发布后、SQLite 提交前，直接重跑同一命令。脚本从归档核对已发布的文件并补登记。只有评论或弹幕的合并文件在移走后中断时，重跑会核对迁出的原件，并将指向旧路径的基础元数据记录标记为 `deleted`。遇到归属冲突、已有不同内容的目标或不安全路径时，保留原件和目标，核实文件及台账后再重跑。失败归零后启动服务，可用 `GET /v1/artifacts` 和 `GET /v1/artifacts/file` 查看迁移后的就绪成果。
+若中断发生在文件发布后、SQLite 提交前，直接重跑同一命令。脚本用归档核对已发布文件和迁出原件，再补登记。只有评论或弹幕的合并文件移走后，脚本将指向原文件的基础元数据记录标记为 `deleted`。遇到归属冲突、目标内容不同或不安全路径时，脚本保留原件与目标并报告。
+
+### 迁移后清理旧数据
+
+待元数据迁移的 `failed` 为 0 后，先预览再执行旧表清理。清理目标为 `batch_tasks`、`output_metadata_work` 和 `download_batch_check_items`。脚本会报告记录数并检查当前代码和 SQLite 依赖。若提示旧库尚未升级，先让当前版本 Worker 完成正常结构升级并停止，再执行预览。
+
+```bash
+node scripts/migrations/cleanup-legacy-data.js --data-dir /srv/hongguo/state
+node scripts/migrations/cleanup-legacy-data.js --data-dir /srv/hongguo/state --apply
+```
+
+确认不再需要原件时，可单独请求清理备份。预览报告文件数量和字节数，正式执行逐个核对并删除归档文件。SQLite 删除在事务中完成。若在成功提交后清理文件时中断，重跑同一条命令可以继续。
+
+```bash
+node scripts/migrations/cleanup-legacy-data.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos --remove-backups
+node scripts/migrations/cleanup-legacy-data.js --data-dir /srv/hongguo/state --output-dir /srv/hongguo/videos --remove-backups --apply
+```
 
 ## 验收
 

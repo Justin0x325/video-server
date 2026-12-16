@@ -155,7 +155,9 @@ test('phase-two migration preserves historical media, metadata states and checkp
   const checkpoint = JSON.stringify({ cursor: 'last-completed-page' });
   const old = new DatabaseSync(runtime.database);
   try {
-    old.exec('BEGIN; DELETE FROM initialized WHERE id=5; DELETE FROM collection_work_items; DELETE FROM series_tasks;');
+    old.exec(`BEGIN; DELETE FROM initialized WHERE id=5; INSERT OR IGNORE INTO initialized VALUES (4);
+      DELETE FROM collection_work_items; DELETE FROM series_tasks;
+      CREATE TABLE output_metadata_work(batch TEXT,series TEXT,episode TEXT,part TEXT,status TEXT,attempts INTEGER,retry_at INTEGER,error TEXT);`);
     old.prepare('INSERT INTO download_tasks VALUES (?,?)').run(task.id, JSON.stringify(task));
     old.prepare('INSERT INTO download_batch_tasks VALUES (?,?)').run(job.id, task.id);
     old.prepare('INSERT INTO download_batch_task_completions(batch,task) VALUES (?,?)').run(job.id, task.id);

@@ -97,9 +97,6 @@ test('phase-one rows and checkpoints migrate to independent work without changin
   assert.equal(record.collected_at, null);
   upgraded.close();
   const verify = new DatabaseSync(filename, { readOnly: true });
-  assert.equal(verify.prepare('SELECT COUNT(*) n FROM batch_tasks WHERE batch_id=?').get(batch).n, 4);
-  assert.deepEqual(verify.prepare('PRAGMA table_info(batch_tasks)').all().map(row => row.name),
-    ['batch_id', 'task_type', 'status', 'progress', 'attempts', 'retry_at', 'error']);
-  assert.equal(verify.prepare('SELECT COUNT(*) n FROM output_metadata_work WHERE batch=?').get(batch).n, 3);
+  assert.equal(verify.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('batch_tasks','output_metadata_work','download_batch_check_items')").get().n, 0);
   verify.close();
 });
