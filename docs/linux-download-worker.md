@@ -182,7 +182,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 零目标及全部跳过的任务返回 `skipped`。全部目标完成返回 `completed`。批次或任务结束时，有部分完整成果返回 `partial`；存在失败但本批次没有完整成果时返回 `failed`。内部部分采集数据保留供续采，终态未采全的工作项计入失败数。
 
-列表和详情都接受 `offset` 与 `limit`，默认 0 和 20，上限 100。列表返回 `jobs` 和 `nextOffset`，每个批次的 `items` 包含节目级任务摘要。详情的分页作用于 `items`。`nextOffset` 为 `null` 表示到末页。
+列表和详情都接受 `offset` 与 `limit`，默认 0 和 20，上限 100。列表返回 `jobs` 和 `nextOffset`，每个批次仅返回摘要。详情包含同一份摘要和分页的 `items`，每个节目提供 `status` 及本次申请的 `tasks`。六项节目状态计数覆盖整个批次，合计等于 `seriesTotal`。零目标跳过不影响其他目标的完成判定。`nextOffset` 为 `null` 表示到末页。
 
 ```json
 {
@@ -193,10 +193,17 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
   "updatedAt": "2026-12-15T13:03:00.000Z",
   "finishedAt": null,
   "seriesTotal": 1,
+  "seriesCompleted": 0,
+  "seriesFailed": 0,
+  "seriesPartial": 0,
+  "seriesRunning": 1,
+  "seriesPending": 0,
+  "seriesSkipped": 0,
   "items": [
     {
       "source": "hongguo",
       "seriesId": "123456",
+      "status": "running",
       "tasks": {
         "media": {"status": "running", "total": 80, "completed": 60, "failed": 0, "skipped": 0}
       }

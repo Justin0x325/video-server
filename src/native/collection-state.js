@@ -181,9 +181,15 @@ function createCollectionState(db) {
       ...(row.retry_at && { retryAt: row.retry_at }), ...(row.error && { error: row.error }) };
   }
 
-  function summaries(batch) {
+  const pageTasks = db.prepare(`SELECT t.* FROM (
+    SELECT batch,series FROM download_batch_items WHERE batch=? ORDER BY sequence LIMIT ? OFFSET ?
+  ) AS page JOIN series_tasks t ON t.batch_id=page.batch AND t.series_id=page.series
+    ORDER BY t.series_id,t.data_type`);
+
+  function summaries(batch, page) {
     const programs = new Map();
-    for (const row of batchTasks.all(batch)) {
+    const rows = page ? pageTasks.all(batch, page.limit, page.offset) : batchTasks.all(batch);
+    for (const row of rows) {
       if (!programs.has(row.series_id)) programs.set(row.series_id, {});
       programs.get(row.series_id)[row.data_type] = publicRow(row);
     }

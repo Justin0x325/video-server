@@ -2333,30 +2333,46 @@ function serviceDownloadBackend(state) {
     return job?.origin?.kind === 'service' ? job : null;
   };
 
+  function statusOf({ running, pending, completed, failed, skipped }) {
+    if (running || pending && (completed || failed || skipped)) return 'running';
+    if (pending) return 'pending';
+    if (completed) return failed || skipped ? 'partial' : 'completed';
+    return failed ? 'failed' : 'skipped';
+  }
+
   function summarize(job, page) {
-    const programs = state.seriesTasks(job.id);
-    const allTasks = [...programs.values()].flatMap(tasks => Object.values(tasks));
-    const statuses = allTasks.map(task => publicTask(task).status);
-    const running = statuses.includes('running');
-    const pending = statuses.includes('pending');
-    const errors = statuses.includes('failed') || statuses.includes('partial') || job.scan?.stopReason === 'catalog_error';
-    const progress = allTasks.some(task => task.completed > 0);
-    const skipped = allTasks.some(task => task.status === 'skipped' && task.target > 0);
-    const status = running ? 'running' : pending || job.phase !== 'settled' && !job.cancelledAt
-      ? progress ? 'running' : 'pending' : errors ? progress ? 'partial' : 'failed'
-        : !progress ? 'skipped' : skipped ? 'partial' : 'completed';
-    const counts = state.countItems(job.id);
-    const seriesTotal = counts.pending + counts.submitted + counts.failed;
-    const updatedAt = Math.max(job.createdAt || 0, job.finishedAt || 0, ...allTasks.map(task => task.updatedAt || 0));
+    const counts = { completed: 0, failed: 0, partial: 0, running: 0, pending: 0, skipped: 0 };
+    const statuses = new Map();
+    const rows = state.programmeProgress(job.id);
+    let updatedAt = Math.max(job.createdAt || 0, job.finishedAt || 0);
+    let skippedTargets = false;
+    for (const row of rows) {
+      const status = row.types ? statusOf(row) : row.admission === 'failed' ? 'failed' : 'pending';
+      counts[status]++;
+      if (page) statuses.set(row.series, status);
+      skippedTargets ||= Boolean(row.skipped);
+      updatedAt = Math.max(updatedAt, row.updatedAt || 0);
+    }
+    const status = statusOf({
+      running: counts.running,
+      pending: counts.pending || job.phase !== 'settled' && !job.cancelledAt,
+      completed: counts.completed + counts.partial,
+      failed: counts.failed + counts.partial || job.scan?.stopReason === 'catalog_error',
+      skipped: skippedTargets,
+    });
     const active = status === 'running' || status === 'pending';
-    const summary = { batchId: job.id, operation: batchOperation(job), status, seriesTotal,
+    const summary = { batchId: job.id, operation: batchOperation(job), status, seriesTotal: rows.length,
+      seriesCompleted: counts.completed, seriesFailed: counts.failed, seriesPartial: counts.partial,
+      seriesRunning: counts.running, seriesPending: counts.pending, seriesSkipped: counts.skipped,
       createdAt: isoTime(job.createdAt), updatedAt: isoTime(updatedAt), finishedAt: active ? null : isoTime(updatedAt) };
-    const items = state.listBatchItems(job.id, page?.limit ?? -1, page?.offset ?? 0).map(({ item }) => ({
-      source: item.source || job.origin.source, seriesId: item.seriesId,
+    if (!page) return summary;
+    const programs = state.seriesTasks(job.id, page);
+    const items = state.listBatchItems(job.id, page.limit, page.offset).map(({ item }) => ({
+      source: item.source || job.origin.source, seriesId: item.seriesId, status: statuses.get(item.seriesId),
       tasks: Object.fromEntries(Object.entries(programs.get(item.seriesId) || {}).map(([type, task]) => [type, publicTask(task)])),
     }));
-    if (!page) return { ...summary, items };
-    return { ...summary, items, nextOffset: page.offset + items.length < seriesTotal ? page.offset + items.length : null };
+    const next = page.offset + items.length;
+    return { ...summary, items, nextOffset: next < rows.length ? next : null };
   }
 
   function finishArtifactDeletion(row) {

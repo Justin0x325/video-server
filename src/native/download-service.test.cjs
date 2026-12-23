@@ -298,6 +298,11 @@ test('jobs share one cross-source contract, with normalized idempotency and page
   const history = await request(download + '?offset=1&limit=1');
   assert.equal(history.data.jobs[0].batchId, first.data.batchId);
   assert.equal(history.data.nextOffset, null);
+  assert.equal('items' in history.data.jobs[0], false);
+  assert.equal(history.data.jobs[0].seriesPending, 3);
+  assert.equal(detail.data.items[0].status, 'pending');
+  const { items: pageItems, nextOffset, ...summary } = detail.data;
+  assert.deepEqual((await request(download + '?limit=1')).data.jobs[0], summary);
   assert.equal((await request(download, { unauthorized: true })).data.code, 'UNAUTHORIZED');
   assert.equal((await request(first.location + '/series')).status, 404);
   assert.equal((await request(first.location + '/files/test')).status, 404);
@@ -358,4 +363,39 @@ test('only the five discovery paths reach the corresponding read methods', async
   for (const route of ['/v1/series/metadata', '/v1/episode/metadata', '/v1/category-page']) {
     assert.equal((await request(route)).status, 404);
   }
+});
+
+test('job counters cover every programme independently of the detail page', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const { backend } = fixtureBackend(state, os.tmpdir());
+  const request = await fixtureServer(t, backend);
+  const id = require('node:crypto').randomUUID();
+  const outcomes = ['completed', 'failed', 'partial', 'retry', 'pending', 'skipped'];
+  const seriesIds = outcomes.map((_, i) => String(123456 + i));
+  const source = 'hongguo';
+  const origin = { kind: 'service', type: 'outputs', outputs: ['metadata'], seriesIds,
+    typesBySeries: Object.fromEntries(seriesIds.map(series => [series, ['comments']])) };
+  state.createBatch({ id, phase: 'settled', operation: 'update', origin },
+    seriesIds.map(seriesId => ({ item: { seriesId, source } })));
+  for (const [index, series] of seriesIds.entries()) {
+    const results = outcomes[index] === 'partial' ? ['completed', 'failed'] : [outcomes[index]];
+    const work = results.map((_, i) => ({ source, episodeId: String(234567 + i),
+      episode: { vid_index: i + 1 }, parts: ['comments'], refresh: true }));
+    state.planOutputs(id, series, { metadataTotal: work.length }, work);
+    for (const [i, status] of results.entries())
+      state.saveMetadataPart({ batch: id, series, episode: work[i].episodeId, part: 'comments' },
+        { status, retryAt: status === 'retry' ? Date.now() + 10000 : 0 });
+  }
+  const list = await request('/v1/download-jobs');
+  const summary = list.data.jobs[0];
+  assert.equal(summary.seriesTotal, 6);
+  assert.equal(summary.status, 'running');
+  assert.equal('items' in summary, false);
+  for (const key of ['Completed','Failed','Partial','Running','Pending','Skipped'])
+    assert.equal(summary['series' + key], 1, key);
+  const detail = await request('/v1/download-jobs/' + id + '?offset=1&limit=3');
+  assert.deepEqual(detail.data.items.map(item => item.status), ['failed','partial','running']);
+  assert.equal(detail.data.nextOffset, 4);
+  assert.equal(detail.data.seriesCompleted, 1);
 });

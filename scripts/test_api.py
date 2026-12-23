@@ -178,16 +178,26 @@ def json_checks(endpoint, data, query, submitted):
                     require(value.get("source") == "official" and value.get("stop_reason") == "source_end", "评论尚未采全")
                 else:
                     require(not value.get("truncated") and value.get("stop_reason") in ("source_end", "timeline_end"), "弹幕尚未采全")
-    elif endpoint.name == "job":
+    elif endpoint.name in ("job", "job-history"):
+        history = endpoint.name == "job-history"
+        summaries = data.get("jobs") if history else [data]
+        require(isinstance(summaries, list) and "nextOffset" in data, "缺少批次摘要或分页信息")
+        statuses = ("completed", "failed", "partial", "running", "pending", "skipped")
+        for summary in summaries:
+            counts = [summary.get("series" + status.capitalize()) for status in statuses]
+            require(all(type(count) is int and count >= 0 for count in counts)
+                    and sum(counts) == summary.get("seriesTotal"), "节目状态计数无效")
+            require(not history or "items" not in summary, "批次列表包含节目明细")
+        if history:
+            return
         require(data.get("batchId") == submitted and data.get("operation") in ("download", "update"), "批次信息无效")
         require(isinstance(data.get("items"), list) and "nextOffset" in data, "缺少剧目清单或分页信息")
         for row in data["items"]:
+            require(row.get("status") in statuses, "节目状态无效")
             require(isinstance(row.get("seriesId"), str) and isinstance(row.get("tasks"), dict), "缺少节目级任务")
             for task in row["tasks"].values():
                 require(all(type(task.get(name)) is int and task[name] >= 0 for name in ("total", "completed", "failed")),
                         "任务进度无效")
-    elif endpoint.name == "job-history":
-        require(isinstance(data.get("jobs"), list) and "nextOffset" in data, "缺少批次列表或偏移量")
     else:
         require(isinstance(data.get("batchId"), str) and data.get("operation") in ("download", "update"), "缺少批次 ID 或操作")
 

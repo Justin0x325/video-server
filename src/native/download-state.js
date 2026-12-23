@@ -306,6 +306,17 @@ function openDownloadState(file) {
   const readBatch = db.prepare('SELECT payload FROM download_batches WHERE id=?');
   const serviceBatchPage = db.prepare(`SELECT payload FROM download_batches
     WHERE json_extract(payload, '$.origin.kind')='service' ORDER BY rowid DESC LIMIT ? OFFSET ?`);
+  const programmeProgress = db.prepare(`SELECT i.series, i.status AS admission,
+    MAX(t.updated_at) AS updatedAt,
+    MAX(t.status IN ('running','retry')) AS running,
+    MAX(t.status IN ('pending','paused')) AS pending,
+    MAX(t.status IN ('failed','partial','cancelled')) AS failed,
+    MAX(json_extract(t.progress,'$.completed') > 0) AS completed,
+    MAX(t.status='skipped' AND json_extract(t.progress,'$.target') > 0) AS skipped,
+    COUNT(t.data_type) AS types
+    FROM download_batch_items i LEFT JOIN series_tasks t
+      ON t.batch_id=i.batch AND t.series_id=i.series
+    WHERE i.batch=? GROUP BY i.series`);
   const addItem = db.prepare(
     'INSERT OR IGNORE INTO download_batch_items (batch, series, sequence, item, status, detail) VALUES (?, ?, ?, ?, ?, ?)');
   const nextSequence = db.prepare('SELECT COALESCE(MAX(sequence), -1) + 1 AS value FROM download_batch_items WHERE batch=?');
@@ -564,7 +575,8 @@ function openDownloadState(file) {
         return summary;
       });
     },
-    seriesTasks(id) { return collection.summaries(id); },
+    programmeProgress(id) { return programmeProgress.all(id); },
+    seriesTasks(id, page) { return collection.summaries(id, page); },
     batchTasks(id, programs = collection.summaries(id)) {
       const row = readBatch.get(id);
       return row ? collection.aggregate(id, programs, JSON.parse(row.payload)) : {};
