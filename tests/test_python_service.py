@@ -13,7 +13,7 @@ from socket import create_connection, socket, socketpair
 from threading import Event, Thread
 from unittest.mock import patch
 
-from local_artifacts import LocalArtifacts
+from local_artifacts import ArtifactError, LocalArtifacts
 from python_service import Worker, create_server, wait_for_lookup
 from scripts import test_api
 
@@ -194,7 +194,7 @@ class ServiceTest(unittest.TestCase):
                         self.assertEqual(test_api.main([*single, "--output", str(downloaded)]), 1)
                     media.unlink()
                     media.symlink_to(downloaded)
-                    self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}")["episodes"], [])
+                    self.assertEqual(artifacts.list(f"source=hongguo&seriesId={sid}"), library)
                     with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
                         self.assertEqual(test_api.main([*single, "--expect", "404"]), 0)
                         self.assertEqual(test_api.main(single), 1)
@@ -205,6 +205,26 @@ class ServiceTest(unittest.TestCase):
                         self.assertEqual(test_api.main([*base, "--endpoint", "artifacts", "--query", "source=hongguo",
                                                        "--query", f"seriesId={sid}"]), 0)
                     self.assertIn('"episodes": []', output.getvalue())
+
+    def test_artifact_list_reads_only_ready_ledger_entries_without_opening_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "state.sqlite"
+            with sqlite3.connect(database) as db:
+                db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
+                            episode_index INTEGER, status TEXT, collected_at TEXT)""")
+                db.executemany("INSERT INTO artifacts VALUES ('hongguo', '123456', ?, ?, ?, ?, NULL)", [
+                    ("", "metadata", None, "ready"), ("123458", "comments", 2, "ready"),
+                    ("123457", "media", 1, "ready"), ("123457", "danmaku", 1, "partial"),
+                    ("123459", "media", 3, "invalid"), ("123460", "metadata", 4, "deleted"),
+                ])
+            artifacts = LocalArtifacts(database, directory)
+            with patch("local_artifacts.os.open", side_effect=AssertionError("opened an artifact")), \
+                    patch("local_artifacts.json.load", side_effect=AssertionError("parsed a sidecar")):
+                result = artifacts.list("source=hongguo&seriesId=123456")
+            self.assertTrue(result["metadata"]["available"])
+            self.assertEqual([row["index"] for row in result["episodes"]], [1, 2])
+            self.assertFalse(result["episodes"][0]["danmaku"]["available"])
+            self.assertTrue(result["episodes"][1]["comments"]["available"])
 
     def test_metadata_replacement_serves_verified_backup_until_sqlite_commit(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
@@ -271,7 +291,7 @@ class ServiceTest(unittest.TestCase):
                     backup.unlink()
                     self.assertEqual(get(f"/v1/artifacts/file?{file_query}"), (200, updated))
 
-    def test_matching_file_identity_cannot_make_incomplete_metadata_available(self):
+    def test_file_endpoint_rejects_incomplete_metadata_even_when_registered_ready(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -297,8 +317,8 @@ class ServiceTest(unittest.TestCase):
             artifacts = LocalArtifacts(database, root)
             query = f"source=hongguo&seriesId={sid}"
             result = artifacts.list(query)
-            self.assertFalse(result["metadata"]["available"])
-            self.assertFalse(result["episodes"][0]["comments"]["available"])
+            self.assertTrue(result["metadata"]["available"])
+            self.assertTrue(result["episodes"][0]["comments"]["available"])
             self.assertTrue(result["episodes"][0]["danmaku"]["available"])
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                 for params in ("&type=metadata", f"&type=comments&episodeId={vid}"):
@@ -333,7 +353,9 @@ class ServiceTest(unittest.TestCase):
                            ("hongguo", sid, vid, "metadata", 1, name, len(content), identity, "ready", "legacy"))
             artifacts = LocalArtifacts(database, root)
             query = f"source=hongguo&seriesId={sid}"
-            self.assertEqual(artifacts.list(query)["episodes"], [])
+            self.assertEqual(artifacts.list(query)["episodes"][0]["metadata"], {"available": True, "collectedAt": None})
+            with self.assertRaises(ArtifactError), artifacts.file(f"{query}&episodeId={vid}&type=metadata"):
+                self.fail("combined file served")
             cmd = ["node", "scripts/migrations/split-legacy-metadata.js", "--data-dir", str(root), "--output-dir", str(root)]
             result = subprocess.run(cmd, check=True, capture_output=True, text=True)
             self.assertEqual(json.loads(result.stdout)["artifacts"], 3)
@@ -349,7 +371,9 @@ class ServiceTest(unittest.TestCase):
             self.assertTrue(all(episode[kind]["collectedAt"] is None for kind in ("media", "metadata", "comments", "danmaku")))
             file.write_bytes(b"broken JSON")
             remaining = artifacts.list(query)["episodes"][0]
-            self.assertFalse(remaining["metadata"]["available"])
+            self.assertTrue(remaining["metadata"]["available"])
+            with self.assertRaises(ArtifactError), artifacts.file(f"{query}&episodeId={vid}&type=metadata"):
+                self.fail("damaged file served")
             self.assertTrue(remaining["comments"]["available"])
             self.assertTrue(remaining["danmaku"]["available"])
 

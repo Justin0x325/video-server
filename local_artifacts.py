@@ -71,22 +71,18 @@ class LocalArtifacts:
         episodes = {}
         series_metadata = availability()
         for row in self.read_rows(source, series_id):
-            try:
-                descriptor, row = self.open_available(row)
-            except ArtifactError:
+            vid, kind = row["episode_id"], row["kind"]
+            if kind not in KINDS:
                 continue
-            with os.fdopen(descriptor, "rb") as stream:
-                vid, kind = row["episode_id"], row["kind"]
-                collected_at = row["collected_at"] if "collected_at" in row.keys() else None
-                if kind not in KINDS or (kind != "media" and not self.is_complete_metadata(stream, row)):
-                    continue
-                if not vid:
-                    if kind == "metadata":
-                        series_metadata = availability(True, collected_at)
-                    continue
-                episode = episodes.setdefault(vid, {"index": row["episode_index"], "episodeId": vid,
-                                                    **{key: availability() for key in KINDS}})
-                episode[kind] = availability(True, collected_at)
+            collected_at = row["collected_at"] if "collected_at" in row.keys() else None
+            if not vid:
+                if kind == "metadata":
+                    series_metadata = availability(True, collected_at)
+                continue
+            if vid not in episodes:
+                episodes[vid] = {"index": row["episode_index"], "episodeId": vid,
+                                 **{key: availability() for key in KINDS}}
+            episodes[vid][kind] = availability(True, collected_at)
         return {"source": source, "seriesId": series_id, "metadata": series_metadata, "episodes": list(episodes.values())}
 
     @contextmanager
