@@ -206,7 +206,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 }
 ```
 
-状态取值为 `pending`、`running`、`completed`、`partial`、`failed`、`skipped`。等待自动重试显示为 `running`。基础元数据总数含整剧 JSON。批次状态和完成数来自 SQLite 持久化的节目级任务，后续文件修改或删除不回写历史进度。逐集成果使用成果接口查询。
+状态取值为 `pending`、`running`、`completed`、`partial`、`failed`、`skipped`。节目任务开始后，分集切换和等待自动重试期间均显示为 `running`。基础元数据总数含整剧 JSON。批次状态和完成数来自 SQLite 持久化的节目级任务，后续文件修改或删除不回写历史进度。逐集成果使用成果接口查询。
 
 ### 成果
 

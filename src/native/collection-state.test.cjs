@@ -217,3 +217,36 @@ test('empty tasks are skipped and a terminal sample stays failed even if another
     } else assert.equal(metadata.status, 'skipped');
   }
 });
+
+test('programme progress stays running between episodes and through worker restart', t => {
+  const runtime = setup(t);
+  const batch = 'between-episodes';
+  const next = '7609630308928867361';
+  runtime.batch(batch, [first], ['metadata']);
+  runtime.state.planOutputs(batch, first, { metadataTotal: 2 }, [
+    { ...episodeInput, parts: ['comments'] },
+    { source, episodeId: next, episode: { vid_index: 2 }, parts: ['comments'] },
+  ]);
+  const check = expected => {
+    assert.equal(runtime.state.seriesTasks(batch).get(first).comments.status, expected);
+    assert.equal(runtime.state.batchTasks(batch).comments.status, expected);
+  };
+  check('pending');
+  const row = runtime.state.nextMetadataPart('comments');
+  runtime.state.saveMetadataPart(row, { status: 'running' });
+  check('running');
+  runtime.reopen();
+  check('running');
+  const { record } = runtime.save(first, episode, 'comments',
+    { ...episodeDocument(first), kind: 'comments', comments }, false);
+  runtime.state.saveMetadataPart(row, { status: 'completed' }, [record]);
+  check('running');
+  const progress = runtime.state.seriesTasks(batch).get(first).comments;
+  assert.deepEqual([progress.completed, progress.running, progress.pending], [1, 0, 1]);
+  runtime.reopen();
+  check('running');
+  const secondRow = runtime.state.nextMetadataPart('comments');
+  assert.equal(secondRow.episode, next);
+  runtime.state.saveMetadataPart(secondRow, { status: 'failed', error: 'fixture' });
+  check('partial');
+});

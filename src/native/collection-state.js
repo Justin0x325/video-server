@@ -23,10 +23,15 @@ function outputTaskTypes(origin, seriesId) {
   });
 }
 
-function taskStatus(counts, retryAt, preparing, held, error) {
+function taskStatus(counts, retryAt, preparing, held, error, started) {
   if (held) return held;
   if (counts.running) return 'running';
-  if (counts.pending || preparing) return retryAt ? 'retry' : 'pending';
+  if (counts.pending || preparing) {
+    if (retryAt) return 'retry';
+    // Between two work items there may be no active executor.
+    const progressed = counts.completed || counts.failed || counts.partial || counts.skipped;
+    return started || progressed ? 'running' : 'pending';
+  }
   if (counts.failed || counts.partial || error) return counts.completed ? 'partial' : 'failed';
   if (!counts.completed) return 'skipped';
   return counts.completed === counts.target ? 'completed' : 'partial';
@@ -124,7 +129,8 @@ function createCollectionState(db) {
     progress.failed += context.changed || 0;
     retryAt ||= context.preparing ? context.retryAt || 0 : 0;
     error ||= context.error || context.directoryError || (context.changed ? '部分目标分集已变更' : null);
-    const status = taskStatus(progress, retryAt, context.preparing, context.control, error);
+    const status = taskStatus(progress, retryAt, context.preparing, context.control, error,
+      row.status === 'running' || row.status === 'retry');
     const serialized = JSON.stringify(progress);
     attempts = Math.max(attempts, context.attempts || 0);
     if (status !== row.status || serialized !== row.progress || attempts !== row.attempts ||
@@ -198,7 +204,8 @@ function createCollectionState(db) {
       const preparing = selected && (active(rows.find(row => active(row.status))?.status) || !rows.length && ['catalog','submit'].includes(job.phase));
       const status = !rows.length && !preparing || rows.length && rows.every(row => row.status === 'skipped') ? 'skipped'
         : taskStatus(progress, retryAt < Infinity ? retryAt : 0, preparing,
-          job.cancelledAt ? 'cancelled' : job.paused ? 'paused' : null, rows.some(row => ['failed','partial'].includes(row.status)));
+          job.cancelledAt ? 'cancelled' : job.paused ? 'paused' : null, rows.some(row => ['failed','partial'].includes(row.status)),
+          rows.some(row => row.status === 'running'));
       return [type, { batchId: batch, taskType: type, status, ...progress, attempts: Math.max(0, ...rows.map(row => row.attempts)),
         ...(retryAt < Infinity && { retryAt }), ...(error && { error }) }];
     }));
