@@ -22,7 +22,8 @@ function failureFor(error, attempts) {
   const delay = retryDelays[attempts - 1];
   const retryAt = error.code === RATE_LIMITED ? error.retryAt
     : error.continueCapture ? Date.now() + 100 : error.retryable !== false && delay ? Date.now() + delay : 0;
-  return { attempts, retryAt, error: safeErrorText(error.message || error) };
+  if (error.continueCapture) return { attempts, retryAt };
+  return { attempts, retryAt, errorCode: error.code, error: safeErrorText(error.message || error) };
 }
 
 function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLegacy, onProgress, runUnproxied = callback => callback(), log = console.warn }) {
@@ -171,14 +172,14 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     const verify = guardPath(file, check);
     let snapshot = await readSidecar(file);
     if (snapshot.data !== null && (snapshot.data.series_id !== row.series || snapshot.data.source !== source || snapshot.data.kind !== 'series'))
-      throw Object.assign(new Error('剧目元数据文件归属不匹配'), { retryable: false });
+      throw Object.assign(new Error('剧目元数据文件归属不匹配'), { code: 'FILE_CONFLICT', retryable: false });
     const receipt = validateSnapshot(row, 'base', file, snapshot, record);
     const expected = { source, series_id: row.series };
     if (receipt?.ready && metadataComplete(snapshot.data, expected, 'series'))
       return { artifacts: [registered(row, {}, 'base', file, receipt.collectedAt)] };
     if (await finishPublication(receipt || state.metadataCheckpoint(row, 'base:publication'), false))
       snapshot = await readSidecar(file);
-    if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
+    if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { code: 'SOURCE_UNAVAILABLE', retryable: false });
     let document = state.metadataCheckpoint(row, 'document');
     if (!metadataComplete(document, expected, 'series')) {
       document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail, refresh: refresh || !!record && !snapshot.data });
@@ -229,7 +230,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       return { status: savedPart.status === 'unavailable' ? 'skipped' : 'partial', error: savedPart.reason };
     let result = {};
     if (refreshPart || !compatible) {
-      if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { retryable: false });
+      if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { code: 'SOURCE_UNAVAILABLE', retryable: false });
       const checkpoint = (key, value) => state.metadataCheckpoint(row, key, value);
       const oldDocument = checkpoint('document');
       let doc;
@@ -305,6 +306,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       : (cursor?.nextMs || 0) > (resume?.nextMs || 0));
     throw Object.assign(new Error(part + ' 未采全（' + result.stop_reason + '）'), {
       continueCapture,
+      code: result.stop_reason === 'request_error' ? 'UPSTREAM_REQUEST_FAILED' : undefined,
       partial: continueCapture || !!(cursor?.pages?.length || cursor?.items?.length || data.items?.length)
         || ['no_cursor', 'empty_pages', 'cursor_stalled'].includes(result.stop_reason),
     });

@@ -338,7 +338,7 @@ function validateEpisodeSidecar(data, expected, kind) {
   if (data !== null && (data.kind !== kind || data.series_id !== expected.series_id || (data.source != null && data.source !== expected.source)
     || data.episode_id !== expected.episode_id || (data.index != null && Number.isSafeInteger(expected.index)
       && Number(data.index) !== expected.index)))
-    throw Object.assign(new Error('分集元数据文件归属不匹配'), { retryable: false });
+    throw Object.assign(new Error('分集元数据文件归属不匹配'), { code: 'FILE_CONFLICT', retryable: false });
 }
 
 function seriesDirectory(data) {

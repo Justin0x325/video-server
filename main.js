@@ -873,6 +873,7 @@ async function executeHongguoDownload(task) {
   const numeric = /^\d{1,30}$/.test(String(vid));
   const preferV8 = numeric;
   try {
+    delete task.errorCode;
     task.status = 'downloading'; task.cancelled = false; task.progress = 0; delete task.retryAt;
     delete task.qualityNotice; delete task.actualQuality; delete task.sourceProvider;
     const settings = getCurrentSettings();
@@ -1092,6 +1093,7 @@ async function executeHongguoDownload(task) {
       }
     } else if (error.code === RATE_LIMITED) {
       task.status = 'failed';
+      task.errorCode = RATE_LIMITED;
       task.retryAt = error.retryAt;
       task.error = error.message;
       withoutDownloadProxy(() => armSourceRetry(task));
@@ -1100,6 +1102,7 @@ async function executeHongguoDownload(task) {
       const publicLimited = numeric && sourceFailureIsPublicLimited(error);
       const accessible = Number(task.hongguoInfo?.web_accessible_episodes);
       task.status = 'failed';
+      task.errorCode = publicLimited ? 'SOURCE_UNAVAILABLE' : error.code;
       task.error = publicLimited
         ? `本集不在官网公开片源范围${Number.isSafeInteger(accessible) && accessible > 0 ? `（公开源只提供前 ${accessible} 集）` : ''}；后续集需在官方 App 观看，本应用不绕过登录、付费或 DRM。`
         : error.code === 'EEXIST' ? '下载临时文件发生冲突或已变化，已有文件已保留，请重试' : error.message;
@@ -2322,6 +2325,8 @@ function publicTask(task) {
   const status = task.status === 'retry' ? 'running' : task.status === 'paused' ? 'pending'
     : task.status === 'cancelled' ? task.completed ? 'partial' : 'failed' : task.status;
   return { status, total: task.target, completed: task.completed, failed: (task.failed || 0) + (task.partial || 0), skipped: task.skipped,
+    ...(task.errors?.length && { errors: task.errors.map(({ code, count, retryAt }) =>
+      ({ code, count, retryAt: isoTime(retryAt) })) }),
     ...(task.error && { message: safeErrorText(task.error) }) };
 }
 

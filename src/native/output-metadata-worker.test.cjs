@@ -199,6 +199,8 @@ test('429 puts one task into retry without counting an attempt or blocking the o
   const { comments } = runtime.tasks('cooling');
   assert.equal(comments.retryAt, retryAt);
   assert.equal(comments.attempts, 0);
+  assert.deepEqual(runtime.db().seriesTasks('cooling').get(sid).comments.errors,
+    [{ code: 'UPSTREAM_RATE_LIMITED', count: 1, retryAt }]);
 });
 
 test('unsupported discussion reaches skipped without delaying third-party base data', async t => {

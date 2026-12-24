@@ -135,7 +135,9 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, epi
       onAdmitted?.(job, taskIds);
     } catch (error) {
       if (!ownsCheckpoint()) return false;
-      if (error?.code === RATE_LIMITED) return deferBatch(job, error);
+      if (error?.code === RATE_LIMITED)
+        return deferBatch({ ...job, retrySeries: entry.item.seriesId, directoryCode: RATE_LIMITED,
+          seriesAttempts: job.retrySeries === entry.item.seriesId ? job.seriesAttempts || 0 : 0 }, error);
       const storageFailure = error?.code === 'BATCH_STORAGE_ERROR' || error?.code === 'ENOSPC';
       if (storageFailure && job.origin?.type !== 'outputs') {
         state.saveBatch({ ...job, paused: true, error: safeErrorText(error?.message || error) });
@@ -144,7 +146,7 @@ function createBatchRunner({ state, canWork, capacity, readPage, readDetail, epi
       } else if ((storageFailure || (!entry.detail || job.retrySeries === entry.item.seriesId) && isTemporary(error))
         && (job.retrySeries !== entry.item.seriesId || job.seriesAttempts < 3)) {
         const attempts = job.retrySeries === entry.item.seriesId ? job.seriesAttempts + 1 : 1;
-        state.saveBatch({ ...job, retrySeries: entry.item.seriesId, seriesAttempts: attempts,
+        state.saveBatch({ ...job, retrySeries: entry.item.seriesId, seriesAttempts: attempts, directoryCode: storageFailure ? 'STORAGE_ERROR' : 'DIRECTORY_FAILED',
           retryAt: now() + attempts * pageRetryDelay, error: safeErrorText(error?.message || error) });
       } else {
         state.saveItem(job.id, { ...entry, detail: null, status: 'failed', error: safeErrorText(error?.message || error) });

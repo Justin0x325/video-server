@@ -215,6 +215,24 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 状态取值为 `pending`、`running`、`completed`、`partial`、`failed`、`skipped`。节目任务开始后，分集切换和等待自动重试期间均显示为 `running`。基础元数据总数含整剧 JSON。批次状态和完成数来自 SQLite 持久化的节目级任务，后续文件修改或删除不回写历史进度。逐集成果使用成果接口查询。
 
+批次详情的 `items[].tasks` 中，有当前错误的类型附带 `errors`。每个错误码的 `count` 统计当前受影响的目标数，同一目标多次重试计一次。目录准备失败按一次节目级错误记录。`retryAt` 为该组最早的计划重试时间，组内都没有计划重试时为 `null`。计数包含自动重试中的目标，`failed` 仅统计终态失败目标。正常分页续采和跳过不产生错误。目标重新执行或完成后移除对应错误。历史任务可能只有 `message`。
+
+```json
+{
+  "status": "running",
+  "total": 80,
+  "completed": 50,
+  "failed": 5,
+  "skipped": 0,
+  "errors": [
+    {"code": "UPSTREAM_INVALID_DATA", "count": 5, "retryAt": null},
+    {"code": "UPSTREAM_RATE_LIMITED", "count": 10, "retryAt": "2026-12-15T10:30:00Z"}
+  ]
+}
+```
+
+常见错误包括上游限流 `UPSTREAM_RATE_LIMITED`、上游数据异常 `UPSTREAM_INVALID_DATA`、超时 `UPSTREAM_TIMEOUT`、请求失败 `UPSTREAM_REQUEST_FAILED`、来源不可用 `SOURCE_UNAVAILABLE`、目录失败 `DIRECTORY_FAILED`、目标变化 `TARGET_CHANGED`、文件冲突 `FILE_CONFLICT`、存储异常 `STORAGE_ERROR`、成果校验失败 `ARTIFACT_INVALID` 和采集不完整 `INCOMPLETE_CAPTURE`。缺少具体原因时使用 `COLLECTION_FAILED`。
+
 ### 成果
 
 `GET /v1/artifacts?source=hongguo&seriesId=123456` 返回节目级 `metadata` 和 `episodes`。每集包含 `episodeId`、`index` 以及 `media`、`metadata`、`comments`、`danmaku` 四个状态对象，每个对象均有 `available` 和 `collectedAt`。列表只查询 SQLite，`available` 反映台账中的 `ready` 状态。至少有一种就绪成果的分集才会列出。部分采集、无效和已删除成果视为不可用，未知采集时间返回 `null`。

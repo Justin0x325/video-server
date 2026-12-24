@@ -399,3 +399,36 @@ test('job counters cover every programme independently of the detail page', asyn
   assert.equal(detail.data.nextOffset, 4);
   assert.equal(detail.data.seriesCompleted, 1);
 });
+
+test('task errors aggregate current targets by code, retain the earliest retry and clear on recovery', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const { backend } = fixtureBackend(state, os.tmpdir());
+  const request = await fixtureServer(t, backend);
+  const id = require('node:crypto').randomUUID();
+  const series = '123456', source = 'hongguo';
+  const origin = { kind: 'service', type: 'outputs', outputs: ['metadata'], seriesIds: [series],
+    typesBySeries: { [series]: ['comments'] } };
+  state.createBatch({ id, phase: 'settled', operation: 'download', origin }, [{ item: { seriesId: series, source } }]);
+  const work = Array.from({ length: 4 }, (_, index) => ({ source, episodeId: String(654321 + index),
+    episode: { vid_index: index + 1 }, parts: ['comments'] }));
+  state.planOutputs(id, series, { metadataTotal: 4 }, work);
+  const save = (i, result) => state.saveMetadataPart({ batch: id, series, episode: work[i].episodeId, part: 'comments' }, result);
+  const task = async () => (await request('/v1/download-jobs/' + id)).data.items[0].tasks.comments;
+  const retryAt = Date.now() + 60000;
+  for (const i of [1, 0]) save(i, { status: 'retry', errorCode: 'UPSTREAM_RATE_LIMITED', error: 'cooldown', retryAt: retryAt + i });
+  save(2, { status: 'failed', errorCode: 'INVALID_RESPONSE', error: 'invalid' });
+  save(3, { status: 'partial', retryAt: Date.now() + 100 });
+  const current = await task();
+  assert.equal(current.failed, 1);
+  assert.equal(current.status, 'running');
+  assert.deepEqual(current.errors, [
+    { code: 'UPSTREAM_INVALID_DATA', count: 1, retryAt: null },
+    { code: 'UPSTREAM_RATE_LIMITED', count: 2, retryAt: new Date(retryAt).toISOString() },
+  ]);
+  save(0, { status: 'completed' });
+  assert.deepEqual((await task()).errors[1],
+    { code: 'UPSTREAM_RATE_LIMITED', count: 1, retryAt: new Date(retryAt + 1).toISOString() });
+  for (const i of [1, 2, 3]) save(i, { status: 'completed' });
+  assert.equal((await task()).errors, undefined);
+});

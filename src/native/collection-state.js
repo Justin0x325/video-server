@@ -37,6 +37,24 @@ function taskStatus(counts, retryAt, preparing, held, error, started) {
   return counts.completed === counts.target ? 'completed' : 'partial';
 }
 
+function collectionError(result) {
+  if (!['retry', 'partial', 'failed', 'stopped', 'cancelled'].includes(result.status)) return null;
+  if (result.status === 'partial' && result.retryAt && !result.error && !result.errorCode) return null;
+  switch (result.errorCode) {
+    case 'UPSTREAM_RATE_LIMITED': case 'HTTP_429': return 'UPSTREAM_RATE_LIMITED';
+    case 'UPSTREAM_INCOMPLETE_METADATA': case 'VIDEO_DETAIL_EPISODE_MISMATCH':
+    case 'PUBLIC_DETAILS_INVALID': case 'INVALID_RESPONSE': return 'UPSTREAM_INVALID_DATA';
+    case 'PUBLIC_DETAILS_TIMEOUT': case 'ETIMEDOUT': case 'ECONNABORTED': return 'UPSTREAM_TIMEOUT';
+    case 'VIDEO_DETAIL_REQUEST_FAILED': case 'PUBLIC_DETAILS_HTTP': case 'PUBLIC_DETAILS_NETWORK':
+    case 'ECONNRESET': case 'ENOTFOUND': case 'UPSTREAM_REQUEST_FAILED': return 'UPSTREAM_REQUEST_FAILED';
+    case 'SOURCE_UNAVAILABLE': case 'SOURCE_UNSUPPORTED': case 'EPISODE_NOT_FOUND': return 'SOURCE_UNAVAILABLE';
+    case 'EEXIST': case 'FILE_CONFLICT': return 'FILE_CONFLICT';
+    case 'ENOSPC': case 'EACCES': case 'EIO': return 'STORAGE_ERROR';
+    case 'ARTIFACT_INVALID': return 'ARTIFACT_INVALID';
+    default: return result.status === 'partial' ? 'INCOMPLETE_CAPTURE' : 'COLLECTION_FAILED';
+  }
+}
+
 function createCollectionState(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS series_tasks (
     batch_id TEXT NOT NULL, source TEXT NOT NULL, series_id TEXT NOT NULL,
@@ -79,20 +97,22 @@ function createCollectionState(db) {
         WHERE batch=work.batch_id AND series=work.series_id AND episode=work.episode_id AND json_extract(payload,'$.refresh'));
       COMMIT;`);
   }
+  if (!db.prepare('PRAGMA table_info(collection_work_items)').all().some(column => column.name === 'error_code'))
+    db.exec('ALTER TABLE collection_work_items ADD COLUMN error_code TEXT');
   const parentWhere = 'batch_id=? AND source=? AND series_id=? AND data_type=?';
   const childWhere = parentWhere + ' AND target_scope=? AND episode_id=?';
   const add = db.prepare('INSERT OR IGNORE INTO series_tasks(batch_id,source,series_id,data_type) VALUES (?,?,?,?)');
   const parent = db.prepare(`SELECT * FROM series_tasks WHERE ${parentWhere}`);
-  const group = db.prepare(`SELECT target_scope,status,COUNT(*) AS count,MAX(attempts) AS attempts,
+  const group = db.prepare(`SELECT target_scope,status,error_code,COUNT(*) AS count,MAX(attempts) AS attempts,
     MIN(NULLIF(retry_at,0)) AS retry_at,MIN(error) AS error FROM collection_work_items WHERE ${parentWhere}
-    GROUP BY target_scope,status,retry_at>0`);
+    GROUP BY target_scope,status,error_code,retry_at>0`);
   const write = db.prepare(`UPDATE series_tasks SET status=?,progress=?,attempts=?,retry_at=?,error=?,updated_at=? WHERE ${parentWhere}`);
   const setContext = db.prepare(`UPDATE series_tasks SET context=?,operation=? WHERE ${parentWhere}`);
   const setReuse = db.prepare(`UPDATE series_tasks SET reused=? WHERE ${parentWhere}`);
   const child = db.prepare(`SELECT * FROM collection_work_items WHERE ${childWhere}`);
   const addWork = db.prepare(`INSERT OR IGNORE INTO collection_work_items
     (batch_id,source,series_id,data_type,target_scope,episode_id,episode_index,media_task_id) VALUES (?,?,?,?,?,?,?,?)`);
-  const updateWork = db.prepare(`UPDATE collection_work_items SET status=?,attempts=?,retry_at=?,error=?,
+  const updateWork = db.prepare(`UPDATE collection_work_items SET status=?,attempts=?,retry_at=?,error=?,error_code=?,
     media_task_id=COALESCE(?,media_task_id),episode_index=COALESCE(?,episode_index),
     refresh=COALESCE(?,refresh),published_identity=COALESCE(?,published_identity) WHERE ${childWhere}`);
   const dropWork = db.prepare(`DELETE FROM collection_work_items WHERE ${childWhere}`);
@@ -109,11 +129,19 @@ function createCollectionState(db) {
     const reuse = Object.keys(JSON.parse(row.reused));
     const progress = emptyProgress();
     progress.target = progress.completed = reuse.length;
+    const errors = new Map();
+    function addError(code, count, at) {
+      const entry = errors.get(code) || { code, count: 0, retryAt: null };
+      entry.count += count;
+      if (at && (!entry.retryAt || at < entry.retryAt)) entry.retryAt = at;
+      errors.set(code, entry);
+    }
     let retryAt = 0, attempts = 0, error;
     for (const work of group.all(...id)) {
       const { status, count, retry_at } = work;
       const field = status === 'held' || status === 'retry' || retry_at && ['failed', 'stopped', 'partial'].includes(status) ? 'pending'
         : status === 'downloading' ? 'running' : ['stopped', 'cancelled'].includes(status) ? 'failed' : status;
+      if (work.error_code) addError(work.error_code, count, retry_at);
       progress.target += count;
       progress[field] += count;
       if (retry_at) retryAt = retryAt ? Math.min(retryAt, retry_at) : retry_at;
@@ -131,6 +159,11 @@ function createCollectionState(db) {
     error ||= context.error || context.directoryError || (context.changed ? '部分目标分集已变更' : null);
     const status = taskStatus(progress, retryAt, context.preparing, context.control, error,
       row.status === 'running' || row.status === 'retry');
+    if (context.changed) addError('TARGET_CHANGED', context.changed);
+    if (context.error || context.preparing && context.directoryError)
+      addError(context.error ? 'DIRECTORY_FAILED' : context.directoryCode || 'DIRECTORY_FAILED', 1,
+        context.error ? null : context.retryAt);
+    if (errors.size) progress.errors = [...errors.values()].sort((a, b) => a.code.localeCompare(b.code));
     const serialized = JSON.stringify(progress);
     attempts = Math.max(attempts, context.attempts || 0);
     if (status !== row.status || serialized !== row.progress || attempts !== row.attempts ||
@@ -157,7 +190,8 @@ function createCollectionState(db) {
       setReuse.run(JSON.stringify(reused), ...id);
     }
     const added = addWork.run(...goal, index ?? null, mediaTask).changes;
-    if (result.status) updateWork.run(result.status, result.attempts || 0, result.retryAt || 0, result.error || null, mediaTask, index ?? null, result.refresh == null ? null : Number(result.refresh),
+    if (result.status) updateWork.run(result.status, result.attempts || 0, result.retryAt || 0, result.error || null,
+      collectionError(result), mediaTask, index ?? null, result.refresh == null ? null : Number(result.refresh),
       result.publishedIdentity ?? null, ...goal);
     return !!added;
   }

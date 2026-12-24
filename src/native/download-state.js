@@ -292,7 +292,7 @@ function openDownloadState(file) {
     const before = previous && JSON.parse(previous.payload);
     const result = writeBatch.run(batch.id, JSON.stringify(batch));
     const controlChanged = before?.paused !== batch.paused || before?.cancelledAt !== batch.cancelledAt;
-    const retryChanged = ['retrySeries','retryAt','seriesAttempts','error'].some(field => before?.[field] !== batch[field]);
+    const retryChanged = ['retrySeries','retryAt','seriesAttempts','error','directoryCode'].some(field => before?.[field] !== batch[field]);
     if (controlChanged || retryChanged && (before?.retrySeries || batch.retrySeries)) {
       for (const row of collection.rows(batch.id)) {
         if (!controlChanged && row.series_id !== before?.retrySeries && row.series_id !== batch.retrySeries) continue;
@@ -376,6 +376,7 @@ function openDownloadState(file) {
   const batchControl = batch => ({ control: batch.cancelledAt ? 'cancelled' : batch.paused ? 'paused' : null });
   const directoryRetry = (batch, series) => ({ retryAt: batch.retrySeries === series ? batch.retryAt || 0 : 0,
     attempts: batch.retrySeries === series ? batch.seriesAttempts || 0 : 0,
+    directoryCode: batch.retrySeries === series ? batch.directoryCode || null : null,
     directoryError: batch.retrySeries === series ? batch.error : null });
   function enabledTypes(batch, series) {
     const origin = batch.origin || {};
@@ -413,6 +414,7 @@ function openDownloadState(file) {
       const status = historic || ready ? 'completed' : task.resumeAfterRestart && (batch.paused || batch.cancelledAt) ? 'held'
         : task.status === 'completed' ? 'failed' : task.retryAt ? 'retry' : task.status;
       collection.put(id, episode, index, { status, attempts: task.sourceRetries, retryAt: task.retryAt,
+        errorCode: task.status === 'completed' && status === 'failed' ? 'ARTIFACT_INVALID' : task.errorCode,
         error: task.error || (task.status === 'completed' && status === 'failed' ? '介质成品未通过校验' : null) }, task.id);
     }
     collection.refresh(id);

@@ -32,7 +32,7 @@ function checkMetadataSnapshot(root, file, snapshot, record) {
   // A damaged registered inode can be repaired. Preserve externally substituted files and valid edits.
   if (record && (!owned || snapshot.data !== null && !sameArtifactFingerprint(expected, observed)) ||
     snapshot.data === null && !owned)
-    throw Object.assign(new Error('元数据文件归属无法确认或已被外部替换，已保留原文件'), { retryable: false });
+    throw Object.assign(new Error('元数据文件归属无法确认或已被外部替换，已保留原文件'), { code: 'FILE_CONFLICT', retryable: false });
 }
 
 function inspectFile(root, relativePath) {

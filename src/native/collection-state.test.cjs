@@ -122,6 +122,7 @@ test('work changes persist immediately, restore independent checkpoints, and lea
   assert.equal(restored.comments.status, 'retry');
   assert.equal(restored.comments.attempts, 2);
   assert.equal(restored.comments.retryAt, retryAt);
+  assert.deepEqual(restored.comments.errors, [{ code: 'COLLECTION_FAILED', count: 1, retryAt }]);
   assert.deepEqual(runtime.state.metadataCheckpoint(comment, 'comments'), { cursor: 'second-page' });
   runtime.state.saveBatch({ ...job, cancelledAt: Date.now() });
   assert.equal(runtime.state.seriesTasks(job.id).get(first).comments.status, 'cancelled');
