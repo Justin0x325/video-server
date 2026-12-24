@@ -22,7 +22,7 @@ function checkpointCategoryPage(state, job, page) {
         : roundPages === scan.maxPages ? 'page_limit' : null;
   const nextPage = remainder.length ? job.page : job.page + 1;
   state.appendBatchPage({ ...job, page: nextPage, phase: stopReason ? 'submit' : 'catalog', retryAt: null, error: null,
-    scan: { ...scan, pagesScanned: scan.pagesScanned + (scan.remainder ? 0 : 1), roundPages, roundSeries,
+    scan: { ...scan, ...(page.continuation && { continuation: page.continuation }), pagesScanned: scan.pagesScanned + (scan.remainder ? 0 : 1), roundPages, roundSeries,
       selected: scan.selected + selected.length, duplicatePages, stopReason, attempts: 0, error: null,
       nextPage: hasMore && stopReason !== 'repeated_pages' ? nextPage : null,
       remainder: remainder.length ? { entries: remainder, hasMore: page.hasMore } : null },

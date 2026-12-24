@@ -15,6 +15,7 @@ const { readEpisodeDirectory } = require('./selection-batch');
 const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
 const pendingWrites = new Map();
+const { PRIORITY, seriesFields, canFallback } = require('./source-order');
 const VERSION = 2;
 const VIDEO_DETAIL_SOURCE = 'openhongguo';
 const complete = result => ['available', 'unavailable'].includes(result?.status);
@@ -98,6 +99,8 @@ async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal, f
   } catch (error) {
     throwIfAborted(signal);
     if (error.code === RATE_LIMITED) throw error;
+    if (!canFallback(error)) throw Object.assign(new Error('红果分集详情请求失败'),
+      { code: 'VIDEO_DETAIL_REQUEST_FAILED', retryable: false });
     return { status: 'error', source, code: 'VIDEO_DETAIL_REQUEST_FAILED', reason: '红果分集详情请求失败',
       ...(Number.isInteger(error?.status) && { http_status: error.status }),
       ...(error?.networkFailure && { network_failure: error.networkFailure }) };
@@ -180,7 +183,7 @@ function buildDanmaku(previous, result) {
   if (current.truncated || current.status === 'error' && items.length) current.status = 'partial';
   return { ...current, ...(current.status === 'partial' && { truncated: true }),
     pages: result?.pages ?? null, received_count: result?.received ?? null, stop_reason: result?.stop_reason ?? null,
-    total: items.length, captured_count: items.length, source_total: null, items };
+    total: items.length, captured_count: items.length, source_total: result?.source_total ?? previous?.source_total ?? null, items };
 }
 
 const unchangedSidecar = (current, observed) => current.isFile() &&
@@ -324,6 +327,8 @@ async function buildSeriesMetadata(options, previous) {
     })) : unsupported();
   if (!refresh && refreshed.status === 'error' && complete(previous?.public)) return { report: { public: 'error' } };
   const publicInfo = refresh ? keepSuccessful(previous?.public, refreshed) : refreshed;
+  if (supportsPublic && !publicCurrent && refreshed.status === 'available')
+    Object.assign(publicInfo, seriesFields(series, publicInfo, coverUrl));
   const tags = publicInfo.tags ?? (catalogReady ? catalog.tags : previous?.tags) ?? [];
   const completion = publicInfo.completion_status ?? (catalogReady ? catalog.completion_status : previous?.completion_status) ?? 'unknown';
   const catalogStatus = catalogSupported ? (catalogReady ? 'available' : previous?.catalog_status || 'error') : undefined;
@@ -363,19 +368,21 @@ async function buildSeriesMetadata(options, previous) {
       cell_title: retained[0].cell_title || saved.cell_title,
       show_type: retained[0].show_type ?? saved.show_type, items: retained,
     } : null;
-    const website = projectRecommendations(details?.webRecommendations, coverUrl);
-    if (website?.items.length && details.webRecommendations.complete) document.recommendations = website;
+    const website = PRIORITY.recommendations.includes('web') && projectRecommendations(details?.webRecommendations, coverUrl);
+    const sdkRecommendations = PRIORITY.recommendations.includes('openhongguo') ? fresh.recommendations : null;
+    if (PRIORITY.recommendations[0] === 'openhongguo' && sdkRecommendations) document.recommendations = sdkRecommendations;
+    else if (website?.items.length && details.webRecommendations.complete) document.recommendations = website;
     else if (website?.items.length || (preserved?.cell_title === '相关作品' && preserved.show_type === null)) {
       const preferred = website || preserved;
       const seen = new Set();
       const items = [];
-      for (const row of [...preferred.items, ...retained, ...(fresh.recommendations?.items || [])]) {
+      for (const row of [...preferred.items, ...retained, ...(sdkRecommendations?.items || [])]) {
         if (row.id === seriesId || seen.has(row.id)) continue;
         seen.add(row.id);
         items.push(row);
       }
       document.recommendations = { ...preferred, items };
-    } else document.recommendations = fresh.recommendations ?? preserved;
+    } else document.recommendations = sdkRecommendations ?? preserved;
     for (const key of ['related_works', 'album']) {
       const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
       document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);

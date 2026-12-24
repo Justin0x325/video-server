@@ -8,7 +8,7 @@ function deferred() {
     return { promise, resolve, reject };
 }
 
-function loadNative({ axios = {}, appFetch, openhongguoFetch, linuxSdk, timers, sourceOrder = ['app', 'web', 'openhongguo'] } = {}) {
+function loadNative({ axios = {}, appFetch, openhongguoFetch, timers, sourceOrder = ['app', 'web', 'openhongguo'] } = {}) {
     require('./source-order').setSourceOrder(sourceOrder);
     const modules = new Map();
     let requestSignal;
@@ -21,11 +21,6 @@ function loadNative({ axios = {}, appFetch, openhongguoFetch, linuxSdk, timers, 
         if (name === 'axios') return axios;
         if (name === './app-source' && appFetch) return {
             fetchAppPlayUrl: appFetch,
-            parseSdkPlayModel: require('./app-source').parseSdkPlayModel,
-        };
-        if (name === './linux-sdk-playback' && linuxSdk) return {
-            isSdkPlaybackEnabled: () => true, SDK_COLD_TIMEOUT_MS: require('./linux-sdk-playback').SDK_COLD_TIMEOUT_MS,
-            resolveSdkPlayback: linuxSdk,
         };
         if (name === './openhongguo-source') return {
             fetchPlayUrlSingle: openhongguoFetch || (async () => { throw new Error('fixture openhongguo unavailable'); }),

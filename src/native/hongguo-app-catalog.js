@@ -98,7 +98,12 @@ async function browseList(options = {}) {
     unsupported: true, emptyMessage: '漫画属于图文阅读，暂不支持视频播放或下载；请切换「漫剧」或打开官网阅读。' };
   // Recommendation refreshes must not invalidate the discovery page's cursor chain.
   const key = `${catalogScope}\0${category}\0${genre}`;
-  let state = sessions.get(key);
+  const continuation = options.serviceCursor;
+  let state = continuation ? {
+    genres: (continuation.genres || []).map(row => ({ ...row, slug: row.slug.replace('-', '_') })),
+    pages: new Map(), cursors: new Map([[pg, pg === 1 ? { offset: 0, sessionId: '' } : continuation.cursor]]),
+    pending: new Map(),
+  } : sessions.get(key);
   if (state && (state.expires <= Date.now() || (forceRefresh && pg === 1 && !state.pending.get(1)?.forceRefresh))) {
     discard(key, state); state = null;
   }
@@ -151,11 +156,14 @@ async function browseList(options = {}) {
       if (parsed.next) state.cursors.set(pg + 1, parsed.next);
       else state.cursors.delete(pg + 1);
     }
-    return parsed.response;
+    return continuation ? { ...parsed.response, cursor: parsed.next } : parsed.response;
   });
-  const promise = Promise.race([task, timeout]).catch(error => fail(error.code?.startsWith('APP_') ? error
+  const promise = Promise.race([task, timeout]).catch(error => {
+    if (continuation) throw error;
+    return fail(error.code?.startsWith('APP_') ? error
     : appError(/TIMEOUT|ETIMEDOUT|ECONNABORTED/.test(error.code || '') ? 'App 目录加载超时' : 'App 目录网络请求失败',
-      /TIMEOUT|ETIMEDOUT|ECONNABORTED/.test(error.code || '') ? 'APP_TIMEOUT' : 'APP_NETWORK'), sourceUrl))
+      /TIMEOUT|ETIMEDOUT|ECONNABORTED/.test(error.code || '') ? 'APP_TIMEOUT' : 'APP_NETWORK'), sourceUrl);
+  })
     .finally(() => {
       timer?.(); controller.signal.removeEventListener('abort', abort);
       if (state.pending.get(pg)?.promise === promise) state.pending.delete(pg);

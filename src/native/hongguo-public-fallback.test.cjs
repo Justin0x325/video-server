@@ -21,7 +21,7 @@ test('a legacy source order tries OpenHongGuo, App and public Web in order', asy
       return { status: 200, data: Buffer.from('{}') };
     };
     const native = loadNative({
-      axios, sourceOrder: ['openhongguo', 'sdk', 'app', 'web'],
+      axios, sourceOrder: ['openhongguo', 'sdk', 'app', 'linux-sdk', 'web'],
       openhongguoFetch: async () => {
         calls.push('openhongguo');
         if (expected === 'openhongguo') return { url: media, sourceProvider: expected };
@@ -37,43 +37,6 @@ test('a legacy source order tries OpenHongGuo, App and public Web in order', asy
     assert.equal(result.url, media);
     assert.equal(result.sourceProvider || result.source, expected);
     assert.deepEqual(calls, expectedCalls);
-  }
-});
-
-test('Linux SDK supplies a validated source and skips explicit upstream restrictions', async () => {
-  for (const [openFailure, appFailure, useSdk] of [
-    [{ code: 'MISSING_MODEL' }, { status: 503 }, true],
-    [{ code: 'MISSING_MODEL' }, { status: 429 }, false],
-    [{ code: 'RATE_LIMITED' }, { status: 503 }, false],
-    [{ code: 'HTTP_429' }, { status: 503 }, false],
-    [{ code: 'AUTHENTICATION_REQUIRED' }, { status: 503 }, false],
-    [{ code: 'MISSING_MODEL' }, { code: 'DEVICE_REGISTRATION_FAILED', registrationFailure: 'BUSINESS_REJECTED' }, false],
-    [{ code: 'MISSING_MODEL' }, { code: 'DEVICE_REGISTRATION_FAILED', registrationFailure: 'NETWORK_ERROR' }, true],
-  ]) {
-    const calls = [];
-    const axios = async () => {
-      calls.push('web');
-      return { status: 200, data: { base_resp: { StatusCode: 0 }, main_url: media } };
-    };
-    axios.post = async () => ({ status: 200, data: Buffer.from('{}') });
-    const native = loadNative({
-      axios, sourceOrder: ['openhongguo', 'app', 'web'],
-      openhongguoFetch: async () => { throw Object.assign(new Error('fixture OpenHongGuo'), openFailure); },
-      appFetch: async () => { throw Object.assign(new Error('fixture App'), appFailure); },
-      linuxSdk: async (vid, options) => {
-        calls.push('linux-sdk');
-        assert.equal(vid, '7690125606729550872');
-        assert.equal(options.contentType, '1001');
-        return {
-          model: { video_list: { one: { main_url: media, codec_type: 'h264', width: 1080, height: 1920 } } },
-          userAgent: 'synthetic SDK',
-        };
-      },
-    });
-    const result = await native.fetchPlayUrlSingle('7690125606729550872', '22', { content_type: '1001' });
-    assert.equal(result.url, media);
-    assert.equal(result.sourceProvider || result.source, useSdk ? 'linux-sdk' : 'web');
-    assert.deepEqual(calls, useSdk ? ['linux-sdk'] : ['web']);
   }
 });
 

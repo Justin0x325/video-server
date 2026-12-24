@@ -5,7 +5,6 @@ const path = require('node:path');
 const { app } = require('./src/native/node-download-platform').createNodeDownloadPlatform();
 
 const { downloadServiceOptions, startDownloadService } = require('./src/native/download-service');
-const { isSdkPlaybackEnabled, SDK_COLD_TIMEOUT_MS } = require('./src/native/linux-sdk-playback');
 
 let downloadService;
 
@@ -1188,6 +1187,11 @@ async function searchAtSource(keyword, { source, page, channel, cursor, deadline
     return { ...response, total: response.total || null };
   }
   if (source !== 'hongguo') throw new Error('不支持的搜索来源');
+  if (channel === 'openhongguo') {
+    const sdk = require('./src/native/openhongguo-source');
+    const data = await sdk.search(keyword, cursor || undefined, { timeout: Math.min(7000, deadline - requestTime()) });
+    return require('./src/native/hongguo-discovery').sdkPage(data, cursor);
+  }
   if (channel === 'app') {
     const response = await require('./src/native/hongguo-app-search').searchApp(keyword, { page, cursor, deadline });
     return { ...response, total: response.total || null };
@@ -1455,8 +1459,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
         info = !round && options.playInfo;
         if (!info) {
           const resolve = async () => {
-            const sdkBudget = isSdkPlaybackEnabled(String(vid)) ? SDK_COLD_TIMEOUT_MS : 0;
-            lookup = boundedSignal(controller.signal, 30000 + sdkBudget);
+            lookup = boundedSignal(controller.signal, 30000);
             const resolved = await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
               { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
                 content_type: options.content_type,
@@ -2078,6 +2081,7 @@ function pauseBatchForDisk(id, failedTask) {
 function batchDetail(detail, classification) {
   return {
     series_id: String(detail.series_id), series_title: detail.series_title, cover: detail.cover, total: detail.total,
+    source: detail.source, description: detail.description, like_count: detail.like_count, play_count: detail.play_count,
     episode_count: detail.episode_count, content_type: detail.content_type, web_accessible_episodes: detail.web_accessible_episodes,
     tags: detail.tags, completion_status: detail.completion_status, related_album_id: detail.related_album_id, novel: detail.novel,
     classification,
@@ -2142,7 +2146,7 @@ function startDownloadBatchRunner(state) {
     capacity: batchAdmissionCapacity,
     isTemporary: error => /超时|连接中断|暂不可用|网络错误|timeout|ECONNRESET|ENETUNREACH/i.test(String(error?.message)),
     readPage: (job, page) => managedRequestOperation({ batchId: job.id, operation: 'catalog' }, async () => {
-      if (job.scan) return readServiceCategoryPage(job.origin.request, page);
+      if (job.scan) return readServiceCategoryPage(job.origin.request, page, job.scan);
       const { source, category, genre } = job.locator;
       const result = await browseListForOptions({ source, category, genre, page, forceRefresh: source === 'hongguo' || page === 1,
         ...(source === 'hongguo' ? { catalogChannel: 'web' } : {}) });
@@ -2300,10 +2304,16 @@ function serviceHongguoCategory(category, genre) {
   return entry && !(entry.group === 'rank' && genre) ? entry : null;
 }
 
-async function readServiceCategoryPage({ source, category, genre }, page) {
+async function readServiceCategoryPage({ source, category, genre }, page, scan) {
   const hongguoCategory = source === 'hongguo' && serviceHongguoCategory(category, genre);
-  const result = await browseListForOptions({ source, category, genre: source === 'hongguo' ? genre : category,
-    page, catalogChannel: 'web' });
+  const browse = (catalogChannel, filter = genre, previous) => browseListForOptions({ source, category,
+    ...(catalogChannel === 'app' && { serviceCursor: previous || {} }),
+    genre: source === 'hongguo' ? filter : category, page, catalogChannel });
+  if (proxyStartupFallback) throw new Error('网络代理配置无效');
+  const result = source === 'hongguo'
+    ? await require('./src/native/hongguo-discovery').categoryPage({
+        category, genre, page, scan, ranking: hongguoCategory?.group === 'rank', browse })
+    : await browse('web');
   if (!result.success && /题材无效/.test(result.error)) {
     throw Object.assign(new Error('来源没有该分类或题材'), { code: 'INVALID_CATALOG' });
   }
@@ -2314,7 +2324,7 @@ async function readServiceCategoryPage({ source, category, genre }, page) {
     ranking: hongguoCategory?.group === 'rank' ? category : '' };
   const { readSelectionCategoryPage } = await import('./src/native/category-selection.mjs');
   const data = readSelectionCategoryPage(page, result, locator);
-  return { ...data, genres, total: result.total > 0 ? result.total : null,
+  return { ...data, genres, ...(scan && result.continuation && { continuation: result.continuation }), total: result.total > 0 ? result.total : null,
     totalPages: result.totalPages > 0 ? result.totalPages : null };
 }
 
@@ -2430,7 +2440,7 @@ function serviceDownloadBackend(state) {
       return { batchId: id, operation, reused: false };
     },
     async search(keyword, { source, limit }, signal) {
-      const channel = source === 'hongguo' && getCurrentSettings().search_app_enabled === true ? 'app' : 'web';
+      const prefer = getCurrentSettings().search_app_enabled === true ? 'app' : undefined;
       const scope = { source, limit };
       try {
         const result = await managedRequestOperation({ operation: 'search', signal }, async () => {
@@ -2439,13 +2449,12 @@ function serviceDownloadBackend(state) {
             (page, cursor) => searchAtSource(keyword, { source, page, channel: selected, cursor, deadline }),
             { limit, deadline, signal },
           );
-          try { return await searchChannel(channel); }
-          catch (error) {
-            throwIfAborted(signal);
-            if (source !== 'hongguo' || [RATE_LIMITED, 'ERR_CANCELED', 'SECURITY_BLOCKED'].includes(error?.code)
-              || requestTime() >= deadline) throw error;
-            return searchChannel(channel === 'web' ? 'app' : 'web');
-          }
+          if (source !== 'hongguo') return searchChannel('web');
+          return playbackSourceOrder.fromSources('search', {
+            openhongguo: () => searchChannel('openhongguo'),
+            app: () => searchChannel('app'),
+            web: () => searchChannel('web'),
+          }, { signal, prefer });
         });
         return { ...scope, success: true, partial: result.partial, total: result.total,
           results: result.results.map(row => ({
@@ -2563,8 +2572,6 @@ async function startWorker() {
     const proxyStartup = await applyProxyForStartup(settings);
     proxyStartupFallback = proxyStartup.fallback;
     if (proxyStartup.fallback) throw new Error(`启动代理不可用：${proxyStartup.reason}`);
-    if (process.env.HG_LINUX_SDK_PLAYBACK && !isSdkPlaybackEnabled())
-      console.warn('[Linux SDK] 已跳过：需要 Linux x86_64、绝对路径和直连网络');
     try {
       const bundledEnvelope = JSON.parse(fs.readFileSync(path.join(__dirname, 'source-packs', 'hongguo-playback.pack.json'), 'utf8'));
       appSourcePacks = createSourcePackService({ filePath: path.join(serviceOptions.dataDir, 'source-packs.json'),

@@ -807,12 +807,4 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
         });
 }
 
-function parseSdkPlayModel({ model, userAgent }, vid, options) {
-    const result = parseAppPlayModel(model, vid, options, false);
-    return {
-        ...result, sourceProvider: 'linux-sdk', userAgent,
-        variants: result.variants.map(variant => ({ ...variant, sourceProvider: 'linux-sdk', userAgent })),
-    };
-}
-
-module.exports = { fetchAppPlayUrl, parseSdkPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, signedSearchRequest, signedMetadataRequest, signedAccountRequest, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };

@@ -31,6 +31,7 @@
  */
 
 const { requestTimeout } = require('./request-signal');
+const { fromSources } = require('./source-order');
 const axios = require('axios');
 const fs = require('node:fs');
 const { isDeepStrictEqual } = require('node:util');
@@ -405,7 +406,9 @@ async function fetchEpisodeComments({ seriesId, vid, signal, transport, now, ran
   try {
     while (pages.length - initialPages < EPISODE_COMMENT_MAX_PAGES) {
       if (pages.length) await pageGap(signal);
-      const { data } = await requestCommentPage({ vid, body, signal, transport, now, random });
+      const { data } = await fromSources('comments', {
+        app: () => requestCommentPage({ vid, body, signal, transport, now, random }),
+      }, { signal });
       pages.push(data);
       const { has_more: hasMore, cursor } = data.common_list_info ?? data;
       if (hasMore === false) {
@@ -478,6 +481,27 @@ function present(result, items, limit) {
   };
 }
 
+function sdkWindow(page, start, cursor) {
+  // Accept contiguous windows with either an inclusive or an exclusive end.
+  if (!Array.isArray(page?.items) || typeof page.has_more !== 'boolean' ||
+      !(page.start_ms === start || (cursor && page.start_ms === start + 1)))
+    throw new Error('SDK 弹幕时间窗口无效');
+  if (page.has_more && (!Number.isSafeInteger(page.end_ms) || page.end_ms <= page.start_ms ||
+      !page.cursor || typeof page.cursor !== 'string' || page.cursor === cursor))
+    throw new Error('SDK 弹幕游标无效');
+  const items = page.items.map(row => {
+    if (!Number.isSafeInteger(row?.offset_ms) || row.offset_ms < 0 || typeof row.text !== 'string')
+      throw new Error('SDK 弹幕条目无效');
+    const created = Date.parse(row.created_at);
+    return { text: row.text, timeRaw: row.offset_ms, color: normalizeColor(), mode: normalizeMode(),
+      ...(/^\d{1,30}$/.test(row.id) && { id: String(row.id) }),
+      ...(Number.isFinite(created) && { created_at: created }),
+      likes: safeCount(row.likes), replies: null, plus_ones: safeCount(row.plus_ones) };
+  });
+  return { items, rawCount: items.length, hasMore: page.has_more, nextMs: page.has_more ? page.end_ms : null,
+    cursor: page.cursor, sourceTotal: safeCount(page.total), provider: 'openhongguo' };
+}
+
 /**
  * 抓取一集的官方弹幕。
  *
@@ -535,6 +559,9 @@ async function fetchDanmaku(options = {}) {
     const itemKey = item => item.id ? `id:${item.id}` : `${Number(item.time).toFixed(3)}|${item.text}`;
     const seen = new Set(collected.map(itemKey));
     let start = resume?.nextMs || 0;
+    // Older checkpoints used only Native App offsets. Never feed those to the SDK.
+    let provider = resume ? resume.provider || 'app' : transport ? 'app' : undefined;
+    let cursor = resume?.cursor, sourceTotal = resume?.sourceTotal;
     let duration = Math.min(start + EFFECTIVE_DURATION_MS, MAX_DURATION_MS);
     let emptyPages = 0;
     let truncated = false;
@@ -548,9 +575,19 @@ async function fetchDanmaku(options = {}) {
         throwIfCancelled(signal);
         if (page > 0) await pageGap(signal);
 
-        let payload;
+        let window;
         try {
-          payload = await requestWindow({ vid, bookId: seriesId, start, duration, signal, transport, now, random });
+          window = await fromSources('danmaku', {
+            openhongguo: async () => sdkWindow(await require('./openhongguo-source')
+              .danmakuPage(seriesId, vid, cursor, signal), start, cursor),
+            app: async () => {
+              const payload = await requestWindow({ vid, bookId: seriesId, start, duration, signal, transport, now, random });
+              return { ...parsePage(payload, vid), rawCount: payload.data.data_list.length, provider: 'app' };
+            },
+          }, { signal, pinned: provider });
+          provider = window.provider;
+          cursor = window.cursor;
+          sourceTotal = window.sourceTotal ?? sourceTotal;
           throwIfCancelled(signal);
         } catch (error) {
           if (signal?.aborted) throw error;
@@ -570,10 +607,9 @@ async function fetchDanmaku(options = {}) {
           break;
         }
 
-        const rawCount = payload.data.data_list.length;
+        const { rawCount, items: pageItems, nextMs, hasMore } = window;
         received += rawCount;
         pages++;
-        const { items: pageItems, nextMs, hasMore } = parsePage(payload, vid);
         if (rawCount) emptyPages = 0;
         else emptyPages++;
 
@@ -614,7 +650,7 @@ async function fetchDanmaku(options = {}) {
         }
         const emptyWithUnknownMore = hasMore !== true && emptyPages >= MAX_EMPTY_PAGES;
         if (fullCapture && !stalled && !emptyWithUnknownMore) {
-          options.checkpoint({ items: collected, nextMs, pages, received, stop_reason: 'page_limit' });
+          options.checkpoint({ items: collected, nextMs, pages, received, provider, cursor, sourceTotal, stop_reason: 'page_limit' });
         }
         if (stalled || emptyWithUnknownMore || page === MAX_PAGES - 1) {
           truncated = true;
@@ -637,6 +673,7 @@ async function fetchDanmaku(options = {}) {
 
     // 缓存完整结果与完整列表；limit 只在呈现时裁剪，避免缓存被"半截"结果污染。
     const result = finalize({ seriesId, vid, items: collected, truncated, error: failure, pages, received, stopReason });
+    if (sourceTotal != null) result.source_total = sourceTotal;
     if (fullCapture) {
       if (!result.truncated && !failure && ['source_end', 'timeline_end'].includes(stopReason)) options.checkpoint(result);
       return { result, items: collected };

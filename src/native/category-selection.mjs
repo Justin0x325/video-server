@@ -35,6 +35,8 @@ export function readSelectionCategoryPage(page, result, selection) {
   let hasMore;
   if (selection.source === 'hongguo' && Number.isSafeInteger(result.totalPages) && result.totalPages >= page) {
     hasMore = page < result.totalPages;
+  } else if (selection.source === 'hongguo' && result.cursorPage && typeof result.hasMore === 'boolean') {
+    hasMore = result.hasMore;
   } else if (selection.source !== 'hongguo' && typeof result.hasMore === 'boolean') {
     hasMore = result.hasMore;
     if (hasMore && result.nextPage !== page + 1) throw new Error('来源返回了错误的下一页');

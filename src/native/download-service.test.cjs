@@ -65,11 +65,11 @@ test('Hongguo search starts the fallback at page one and keeps partial results a
   const backend = vm.runInNewContext(source.slice(source.indexOf('function serviceDownloadBackend('),
     source.indexOf('function isTaskInFlight(')) + '; serviceDownloadBackend({});', {
     getCurrentSettings: () => ({}), managedRequestOperation, RATE_LIMITED, requestTime, throwIfAborted,
-    safeErrorText: String, seriesSearch: require('./series-search'),
+    safeErrorText: String, playbackSourceOrder: require('./source-order'), seriesSearch: require('./series-search'),
     async searchAtSource(keyword, { channel, page, cursor: token }) {
       calls.push([channel, page, token]);
       if (keyword === 'cooldown') throw Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED, retryAt: 2000000000000 });
-      if (channel === 'web' && (keyword === 'fallback' || page === 2)) throw new Error('HTTP 444');
+      if (channel === 'openhongguo' && (keyword === 'fallback' || page === 2)) throw new Error('HTTP 444');
       return { success: true, results: [{ series_id: String(page), series_title: `Fixture ${page}` }], hasMore: page === 1, cursor };
     },
   });
@@ -82,20 +82,20 @@ test('Hongguo search starts the fallback at page one and keeps partial results a
   let response = await search('fallback');
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).results.map(row => row.seriesId), ['1', '2']);
-  assert.deepEqual(calls.splice(0), [['web', 1, null], ['app', 1, null], ['app', 2, cursor]]);
+  assert.deepEqual(calls.splice(0), [['openhongguo', 1, null], ['app', 1, null], ['app', 2, cursor]]);
 
   response = await search('partial');
   assert.equal(response.status, 200);
   const partial = await response.json();
   assert.equal(partial.partial, true);
   assert.deepEqual(partial.results.map(row => row.seriesId), ['1']);
-  assert.deepEqual(calls.splice(0), [['web', 1, null], ['web', 2, cursor]]);
+  assert.deepEqual(calls.splice(0), [['openhongguo', 1, null], ['openhongguo', 2, cursor]]);
 
   response = await search('cooldown');
   assert.equal(response.status, 429);
   assert.equal((await response.json()).code, RATE_LIMITED);
   assert.ok(Number(response.headers.get('Retry-After')) > 0);
-  assert.deepEqual(calls, [['web', 1, null]]);
+  assert.deepEqual(calls, [['openhongguo', 1, null]]);
 });
 
 test('episode basics distinguish upstream failures from missing source capabilities', async t => {

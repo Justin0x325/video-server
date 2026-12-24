@@ -6,7 +6,7 @@ const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const axios = require('axios');
-const { throwIfAborted, withAbort, pauseRequestClock, boundedSignal, requestContext } = require('./request-signal');
+const { abortError, throwIfAborted, withAbort, pauseRequestClock, boundedSignal, requestContext } = require('./request-signal');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { isPublicMediaUrl } = require('./web-media-guard');
 
@@ -161,9 +161,9 @@ function inspectRelation(trace, route, body) {
 
 function axiosTransport({ request = axios, timeout = 15000 } = {}) {
   return async req => {
-    const route = req.relations && new URL(req.url).pathname;
-    let metadata = req.metadata && new URL(req.url).pathname === '/novel/player/multi_video_detail/player/v1';
-    if (route) {
+    const route = new URL(req.url).pathname;
+    let metadata = req.metadata && route === '/novel/player/multi_video_detail/player/v1';
+    if (req.relations) {
       // seasons() can silently fall back to matching titles. Only accept explicit upstream links.
       if (route.startsWith('/reading/bookapi/search/')) {
         req.relations.searchBlocked = true;
@@ -181,6 +181,7 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
       method: req.method || 'GET',
       hgRoute: 'openhongguo',
       ...(metadata && { hgQueue: 'metadata' }),
+      ...(route.startsWith('/novel/commentapi/comment/list/') && { hgQueue: 'discussion' }),
       url: req.url,
       headers: requestHeaders,
       ...(req.body?.length ? { data: Buffer.from(req.body) } : {}),
@@ -387,7 +388,9 @@ function createOpenhongguoSource({
     const detail = Array.isArray(details) ? details[0] : null;
     const series = detail?.series;
     const rows = Array.isArray(detail?.episodes) ? detail.episodes : [];
-    if (String(series?.id || '') !== sid || !rows.length) {
+    if (series?.id && String(series.id) !== sid)
+      throw Object.assign(new Error('openhongguo 节目编号不匹配'), { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+    if (!series?.id || !rows.length) {
       throw Object.assign(new Error('openhongguo 未返回完整分集'), { code: 'INVALID_RESPONSE' });
     }
     const requestedContentType = episodeContentType(options.content_type || options.contentType, '');
@@ -395,7 +398,9 @@ function createOpenhongguoSource({
     const seriesCover = safeCoverUrl(series.cover_url);
     const episodes = rows.map((item, index) => {
       const vid = String(item?.id || '');
-      if (!/^\d{1,30}$/.test(vid) || String(item?.series_id || '') !== sid) {
+      if (item?.series_id && String(item.series_id) !== sid)
+        throw Object.assign(new Error('openhongguo 分集归属不匹配'), { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+      if (!/^\d{1,30}$/.test(vid) || !item?.series_id) {
         throw Object.assign(new Error('openhongguo 分集数据异常'), { code: 'INVALID_RESPONSE' });
       }
       const contentType = requestedContentType || episodeContentType(item?.content_type, seriesContentType || '1004');
@@ -413,7 +418,9 @@ function createOpenhongguoSource({
         comment_count: Number.isSafeInteger(item.comment_count) && item.comment_count >= 0 ? item.comment_count : null,
       };
     }).sort((a, b) => a.vid_index - b.vid_index);
-    if (new Set(episodes.map(item => item.vid)).size !== episodes.length
+    if (episodes.some(item => !Number.isSafeInteger(item.vid_index))
+        || new Set(episodes.map(item => item.vid_index)).size !== episodes.length
+        || new Set(episodes.map(item => item.vid)).size !== episodes.length
         || Number(series.episode_count) > episodes.length) {
       throw Object.assign(new Error('openhongguo 分集列表不完整'), { code: 'INVALID_RESPONSE' });
     }
@@ -424,6 +431,8 @@ function createOpenhongguoSource({
       cover: seriesCover || (episodes[0] && episodes[0].cover) || '',
       novel: novelInfo(series),
       description: series.description || '',
+      like_count: Number.isSafeInteger(series.digg_count) && series.digg_count >= 0 ? series.digg_count : null,
+      play_count: Number.isSafeInteger(series.play_count) && series.play_count >= 0 ? series.play_count : null,
       content_type: topContentType,
       ...(/^[1-9]\d{0,29}$/.test(series.related_album_id) && { related_album_id: series.related_album_id }),
       total: episodes.length,
@@ -431,6 +440,26 @@ function createOpenhongguoSource({
       episodes,
       source: 'openhongguo',
     };
+  }
+
+  const limitedUntil = new Map();
+  async function query(operation, { scope, signal = requestContext()?.signal, timeout = 8000 } = {}) {
+    throwIfAborted(signal);
+    if (timeout <= 0) throw Object.assign(new Error('来源请求超时'), { code: 'ETIMEDOUT' });
+    const budget = boundedSignal(signal, timeout);
+    try {
+      if (now() < limitedUntil.get(scope))
+        throw Object.assign(new Error('该接口匿名访问暂时受限'), { code: 'ANONYMOUS_LIMITED', cooldown: true });
+      const client = await withAbort(getClient(), budget.signal);
+      return await invoke(() => operation(client), budget.signal);
+    } catch (error) {
+      throwIfAborted(signal);
+      if (requestContext()?.deferred) throw requestContext().deferred;
+      if (error?.code === 'ANONYMOUS_LIMITED' && !error.cooldown) limitedUntil.set(scope, now() + anonymousLimitCooldownMs);
+      throw budget.signal.aborted ? abortError(budget.signal) : error;
+    } finally {
+      budget.dispose();
+    }
   }
 
   async function relations(seriesId, { albumId, signal = requestContext()?.signal } = {}) {
@@ -465,7 +494,7 @@ function createOpenhongguoSource({
     return { novel: trace.novel, recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };
   }
 
-  return { resolve, list, relations };
+  return { resolve, list, relations, query };
 }
 
 const provider = createOpenhongguoSource();
@@ -477,6 +506,11 @@ module.exports = {
   selectStreams,
   candidateFrom,
   createOpenhongguoSource,
+  search: (keyword, cursor, options) => provider.query(client => client.search(keyword, { tab: '剧集', cursor }), { ...options, scope: 'search' }),
+  filterPanel: (genre, options) => provider.query(client => client.shortFilterPanel(genre), { ...options, scope: 'filter' }),
+  filter: (selections, cursor, options) => provider.query(client => client.shortFilter({ selections, cursor }), { ...options, scope: 'filter' }),
+  danmakuPage: (seriesId, vid, cursor, signal) => provider.query(client =>
+    client.listDanmaku(seriesId, vid, { cursor }), { signal, scope: 'danmaku', timeout: 15000 }),
   fetchSeriesRelations: (...args) => provider.relations(...args),
   fetchEpisodeList: (...args) => provider.list(...args),
   fetchPlayUrlSingle: (...args) => provider.resolve(...args),

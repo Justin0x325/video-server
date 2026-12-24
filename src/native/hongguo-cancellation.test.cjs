@@ -35,7 +35,7 @@ test('synchronous final cancellation stops the deferred provider before any tran
 });
 
 test('directory API keeps its old no-signal concurrency and successful cache reuse', async () => {
-    let gets = 0;
+    let gets = 0, preloads = 0;
     const page = `<script>window._ROUTER_DATA=${JSON.stringify({ loaderData: {
         'player_(series_id)/(vid)/page': { vid: '11', series_id: '1', seriesDetail: {
             series_id: '1', vid_list: ['11', '12'], series_name: 'synthetic',
@@ -43,10 +43,10 @@ test('directory API keeps its old no-signal concurrency and successful cache reu
     } })}</script>`;
     const native = loadNative({ axios: {
         get: async () => { gets++; return { data: page }; },
-        post: () => assert.fail('valid web directory must not reach legacy API'),
+        post: async () => { preloads++; return { status: 200, data: Buffer.from('{}') }; },
     } });
     const [a, b] = await Promise.all([native.fetchEpisodeList('1'), native.fetchEpisodeList('1')]);
-    assert.equal(a.total, 2); assert.equal(a, b); assert.equal(gets, 2);
+    assert.equal(preloads, 1); assert.equal(a.total, 2); assert.equal(a, b); assert.equal(gets, 2);
     assert.equal(await native.fetchEpisodeList('1'), a); assert.equal(gets, 2);
 });
 

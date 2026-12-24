@@ -95,6 +95,9 @@ test('SDK statistics survive planning and produce the API document without any m
   assert.equal(runtime.lookups(), 0);
   await assert.rejects(readEpisodeMetadata({ ...request, episode: { ...episode, series_id: '999999' } }),
     { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+  t.mock.method(require('axios'), 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
+    loaderData: { player: { vid, seriesDetail: { series_id: sid, episode_cnt: 1 } } },
+  }) }));
   const missing = await readEpisodeMetadata({ ...request, episode: { ...episode, like_count: null, comment_count: null } });
   assert.equal(missing.public.status, 'unavailable');
 });
