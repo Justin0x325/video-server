@@ -291,7 +291,7 @@ class ServiceTest(unittest.TestCase):
                     backup.unlink()
                     self.assertEqual(get(f"/v1/artifacts/file?{file_query}"), (200, updated))
 
-    def test_file_endpoint_rejects_incomplete_metadata_even_when_registered_ready(self):
+    def test_file_endpoint_streams_ready_json_without_parsing_business_fields(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -299,17 +299,10 @@ class ServiceTest(unittest.TestCase):
             with sqlite3.connect(database) as db:
                 db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
                     episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, collected_at TEXT)""")
-                episodes = [{"episode_id": vid, "index": 1}]
-                rows = [
-                    ("metadata", "", {"kind": "series", "public": {"status": "available"}, "episodes": episodes * 2}),
-                    ("comments", vid, {"kind": "comments",
-                                      "comments": {"status": "available", "source": "official", "stop_reason": "page_limit", "items": []}}),
-                    ("danmaku", vid, {"kind": "danmaku",
-                                      "danmaku": {"status": "available", "truncated": False, "stop_reason": "timeline_end", "items": []}}),
-                ]
-                for kind, episode, data in rows:
-                    file = root / f"{kind}.json"
-                    file.write_text(json.dumps({"source": "hongguo", "series_id": sid, "episode_id": episode, **data}))
+                rows = [("metadata", ""), ("metadata", vid), ("comments", vid), ("danmaku", vid)]
+                for kind, episode in rows:
+                    file = root / f"{episode}_{kind}.json"
+                    file.write_text(json.dumps({"kind": kind, "episode_id": episode, "payload": "a" * 70000}, indent=2))
                     info = file.stat()
                     identity = json.dumps({"device": str(info.st_dev), "inode": str(info.st_ino), "mtimeNs": str(info.st_mtime_ns)})
                     db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -321,13 +314,22 @@ class ServiceTest(unittest.TestCase):
             self.assertTrue(result["episodes"][0]["comments"]["available"])
             self.assertTrue(result["episodes"][0]["danmaku"]["available"])
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
-                for params in ("&type=metadata", f"&type=comments&episodeId={vid}"):
+                for kind, episode in rows:
+                    params = f"&type={kind}" + (f"&episodeId={episode}" if episode else "")
                     client = HTTPConnection("127.0.0.1", port, timeout=3)
                     try:
-                        client.request("GET", f"/v1/artifacts/file?{query}{params}", headers={"Authorization": "Bearer front-test"})
-                        self.assertEqual(client.getresponse().status, 404)
+                        with patch("local_artifacts.json.load", side_effect=AssertionError("unexpected JSON parse")):
+                            client.request("GET", f"/v1/artifacts/file?{query}{params}", headers={"Authorization": "Bearer front-test"})
+                            response = client.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.getheader("Content-Type"), "application/json")
+                            self.assertEqual(response.read(), (root / f"{episode}_{kind}.json").read_bytes())
                     finally:
                         client.close()
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE artifacts SET status='partial' WHERE kind='comments'")
+            with self.assertRaises(ArtifactError), artifacts.file(f"{query}&episodeId={vid}&type=comments"):
+                self.fail("partial artifact served")
 
     def test_migrated_metadata_is_served_as_independent_files(self):
         sid, vid = "7609630308928867352", "7609630308928867353"
@@ -354,8 +356,6 @@ class ServiceTest(unittest.TestCase):
             artifacts = LocalArtifacts(database, root)
             query = f"source=hongguo&seriesId={sid}"
             self.assertEqual(artifacts.list(query)["episodes"][0]["metadata"], {"available": True, "collectedAt": None})
-            with self.assertRaises(ArtifactError), artifacts.file(f"{query}&episodeId={vid}&type=metadata"):
-                self.fail("combined file served")
             cmd = ["node", "scripts/migrations/split-legacy-metadata.js", "--data-dir", str(root), "--output-dir", str(root)]
             result = subprocess.run(cmd, check=True, capture_output=True, text=True)
             self.assertEqual(json.loads(result.stdout)["artifacts"], 3)

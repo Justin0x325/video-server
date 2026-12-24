@@ -237,7 +237,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 `GET /v1/artifacts?source=hongguo&seriesId=123456` 返回节目级 `metadata` 和 `episodes`。每集包含 `episodeId`、`index` 以及 `media`、`metadata`、`comments`、`danmaku` 四个状态对象，每个对象均有 `available` 和 `collectedAt`。列表只查询 SQLite，`available` 反映台账中的 `ready` 状态。至少有一种就绪成果的分集才会列出。部分采集、无效和已删除成果视为不可用，未知采集时间返回 `null`。
 
-`GET /v1/artifacts/file?source=hongguo&seriesId=123456&episodeId=123457&type=media` 返回单集 MP4。其他三类返回各自的 JSON。整剧 `metadata` 省略 `episodeId`。Python 直接从 SQLite 和文件读取成果，按台账核对身份和路径。系统外删除或修改文件后，台账核对前列表可能仍显示可用，文件接口校验失败时返回 404。
+`GET /v1/artifacts/file?source=hongguo&seriesId=123456&episodeId=123457&type=media` 返回单集 MP4。其他三类返回各自的 JSON。整剧 `metadata` 省略 `episodeId`。Python 直接从 SQLite 和文件读取成果，只交付 ready 成果，核对安全路径、普通文件类型、大小、设备号、inode 和修改时间后流式返回。JSON 业务完整性由 Node 在登记前校验，Python 下载时不再解析文件内容。历史合并文件须在启动服务前完成迁移。系统外删除或修改文件后，台账核对前列表可能仍显示可用，文件接口校验失败时返回 404。
 
 已就绪 JSON 在刷新提交前继续读取已校验的旧版。SQLite 提交后读取新版，采集时间随之更新。Worker 异常退出后按发布凭据恢复，并清理已提交的临时备份。
 
