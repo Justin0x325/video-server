@@ -246,6 +246,35 @@ async function syncMetadataDirectory(file) {
   finally { await directory.close(); }
 }
 
+// Project only public SDK fields. Never persist feed session IDs or signed URL parameters.
+function seriesRelations(seriesId, result, coverUrl) {
+  const validId = id => typeof id === 'string' && /^\d{1,30}$/.test(id);
+  const { recommendations, seasons, album, albumId } = result;
+  const items = recommendations?.items;
+  const recommended = Array.isArray(items) ? {
+    cell_title: recommendations.cell_title,
+    items: items.filter(item => validId(item?.id)).map(item => ({
+      id: item.id, title: item.title, description: item.description, cover_url: coverUrl(item.cover_url),
+      episode_count: item.episode_count, author: item.author, category: item.category, words: item.words,
+    })),
+  } : null;
+  function collection(data, requireId) {
+    if (!data || (requireId && (!validId(albumId) || data.id !== albumId)) ||
+        (data.id && (!validId(data.id) || (albumId && data.id !== albumId)))) return null;
+    const rows = data.seasons;
+    if (!Array.isArray(rows) || !rows.some(row => row?.series_id === seriesId) ||
+        rows.some(row => !validId(row?.series_id)) || new Set(rows.map(row => row.series_id)).size !== rows.length) return null;
+    return {
+      id: data.id || null, title: data.title, description: data.description, cover_url: coverUrl(data.cover_url),
+      season_count: data.season_count ?? rows.length,
+      seasons: rows.map(row => ({ series_id: row.series_id, title: row.title, index: row.index,
+        episode_count: row.episode_count, status: row.status, cover_url: coverUrl(row.cover_url) })),
+    };
+  }
+  const verifiedAlbum = collection(album, true);
+  return { recommendations: recommended, related_works: collection(seasons, false) || verifiedAlbum, album: verifiedAlbum };
+}
+
 async function buildSeriesMetadata(options, previous) {
   const { series, seriesId, source, fetchers, fetchSeries, refresh, catalogRefreshed } = options;
   const catalogSupported = ['xifan', 'hema'].includes(source);
@@ -296,6 +325,17 @@ async function buildSeriesMetadata(options, previous) {
       document.downloadable_episodes = counts.available.length;
       document.locked_episodes = counts.locked;
     } catch { /* Incomplete upstream directories are rejected before registration. */ }
+  }
+  if (source === 'hongguo' && fetchers.relations && metadataComplete(document, { source, series_id: seriesId }, 'series')) {
+    const prior = options.previousRelations || previous;
+    const result = publicCurrent ? {} : await fetchers.relations(seriesId, {
+      albumId: series?.related_album_id, signal: options.signal,
+    });
+    const fresh = seriesRelations(seriesId, result, coverUrl);
+    for (const key of ['recommendations', 'related_works', 'album']) {
+      const changedAlbum = key !== 'recommendations' && result.albumId && prior?.[key]?.id !== result.albumId;
+      document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);
+    }
   }
   const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
   const unchanged = publicCurrent && Object.entries(document).every(([key, value]) =>
@@ -476,6 +516,7 @@ async function exportDownloadMetadata(options) {
   const input = {
     ...options, seriesId, source, check() { signal?.throwIfAborted(); check(); },
     fetchers: options.fetchers || {
+      relations: require('./openhongguo-source').fetchSeriesRelations,
       publicDetails: fetchPublicDetails, videoDetail: fetchAppEpisodeDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku,
     },
   };

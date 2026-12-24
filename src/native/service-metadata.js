@@ -6,7 +6,7 @@ const { fetchPublicDetails } = require('./public-details');
 const { buildSeriesMetadata, loadEpisodePublic, metadataComplete } = require('./download-metadata');
 const { throwIfAborted } = require('./request-signal');
 
-async function readSeriesMetadata({ source, seriesId, directory, refresh = false }) {
+async function readSeriesMetadata({ source, seriesId, directory, refresh = false, previousRelations }) {
   if (!['hongguo', 'xifan', 'hema'].includes(source))
     throw Object.assign(new Error('当前来源不支持节目详情'), { code: 'SOURCE_UNSUPPORTED', retryable: false });
   let series = directory;
@@ -26,7 +26,8 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
   series ||= details?.directory?.complete ? details.directory : await hongguo.fetchEpisodeList(seriesId, { metadata: source !== 'hongguo' });
   readEpisodeDirectory(series, seriesId);
   const { document } = await buildSeriesMetadata({
-    source, seriesId, series, catalogRefreshed: refresh, fetchers: { publicDetails: async () => details },
+    source, seriesId, series, catalogRefreshed: refresh, previousRelations,
+    fetchers: { publicDetails: async () => details, relations: require('./openhongguo-source').fetchSeriesRelations },
   });
   if (!metadataComplete(document, { source, series_id: seriesId }, 'series'))
     throw Object.assign(new Error('上游未返回完整节目基础信息或分集目录'), { code: 'UPSTREAM_INCOMPLETE_METADATA' });

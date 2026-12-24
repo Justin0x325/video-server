@@ -183,7 +183,8 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     if (!isEnabled(source)) throw Object.assign(new Error('此来源已关闭'), { code: 'SOURCE_UNAVAILABLE', retryable: false });
     let document = state.metadataCheckpoint(row, 'document');
     if (!metadataComplete(document, expected, 'series')) {
-      document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail, refresh: refresh || !!record && !snapshot.data });
+      document = await readSeriesMetadata({ source, seriesId: row.series, directory: input.detail || state.outputPlan(row.batch, row.series)?.detail,
+        previousRelations: ready ? snapshot.data : null, refresh: refresh || !!record && !snapshot.data });
       state.metadataCheckpoint(row, 'document', document);
     }
     let collectedAt;

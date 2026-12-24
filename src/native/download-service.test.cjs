@@ -157,6 +157,7 @@ test('programme basics count the entire directory and reject incomplete catalogu
 test('programme basics use the verified episode player when both programme pages lack router data', async t => {
   const axios = require('axios');
   const { readSeriesMetadata } = require('./service-metadata');
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => ({}));
   const seriesId = '761234560090001', episodeId = '761234560090002';
   const directory = { series_id: seriesId, total: 1, episodes: [{ vid: episodeId, vid_index: 1 }] };
   let returnedVid = episodeId;

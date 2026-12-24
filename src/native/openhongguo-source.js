@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const axios = require('axios');
-const { throwIfAborted, withAbort, pauseRequestClock } = require('./request-signal');
+const { throwIfAborted, withAbort, pauseRequestClock, boundedSignal, requestContext } = require('./request-signal');
 const { normalizeDownloadQuality } = require('./download-quality');
 const { isPublicMediaUrl } = require('./web-media-guard');
 
@@ -65,16 +65,16 @@ let sdkCall;
 const defaultClient = createLazyClient({ createTransport() {
   const transport = axiosTransport();
   // Go WASM callbacks may run from another caller's async resource.
-  return request => sdkCall.run(transport, { ...request, signal: sdkCall.signal });
+  return request => sdkCall.run(transport, { ...request, signal: sdkCall.signal, relations: sdkCall.relations });
 } });
 
-function runSdkCall(operation, signal) {
+function runSdkCall(operation, signal, relations) {
   const run = AsyncLocalStorage.snapshot();
   const resume = pauseRequestClock();
   const pending = sdkQueue.then(async () => {
     resume();
     throwIfAborted(signal);
-    sdkCall = { run, signal };
+    sdkCall = { run, signal, relations };
     try { return await operation(); }
     finally { sdkCall = undefined; }
   });
@@ -84,6 +84,17 @@ function runSdkCall(operation, signal) {
 
 function axiosTransport({ request = axios, timeout = 15000 } = {}) {
   return async req => {
+    let metadata = false;
+    if (req.relations) {
+      const route = new URL(req.url).pathname;
+      // seasons() can silently fall back to matching titles. Only accept explicit upstream links.
+      if (route.startsWith('/reading/bookapi/search/')) {
+        req.relations.searchBlocked = true;
+        throw new Error('不按标题推测系列关系');
+      }
+      if (route === '/novel/player/album_detail/v1/') req.relations.albumRequested = true;
+      metadata = ['/reading/bookapi/plan/v1/', '/novel/player/video_detail/v1/', '/novel/player/album_detail/v1/'].includes(route);
+    }
     const requestHeaders = { ...(req.headers || {}) };
     for (const name of Object.keys(requestHeaders)) {
       if (name.toLowerCase() === 'accept-encoding') delete requestHeaders[name];
@@ -92,6 +103,7 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
     const response = await request({
       method: req.method || 'GET',
       hgRoute: 'openhongguo',
+      ...(metadata && { hgQueue: 'metadata' }),
       url: req.url,
       headers: requestHeaders,
       ...(req.body?.length ? { data: Buffer.from(req.body) } : {}),
@@ -331,6 +343,7 @@ function createOpenhongguoSource({
       cover: seriesCover || (episodes[0] && episodes[0].cover) || '',
       description: series.description || '',
       content_type: topContentType,
+      ...(/^[1-9]\d{0,29}$/.test(series.related_album_id) && { related_album_id: series.related_album_id }),
       total: episodes.length,
       web_accessible_episodes: null,
       episodes,
@@ -338,7 +351,37 @@ function createOpenhongguoSource({
     };
   }
 
-  return { resolve, list };
+  async function relations(seriesId, { albumId, signal = requestContext()?.signal } = {}) {
+    const trace = {};
+    async function optional(query) {
+      const budget = boundedSignal(signal, 5000);
+      try {
+        checkAvailability(budget.signal);
+        const client = await withAbort(getClient(), budget.signal);
+        return await invoke(() => query(client), budget.signal, trace);
+      } catch (error) {
+        throwIfAborted(signal);
+        noteFailure(error);
+        return null;
+      } finally {
+        budget.dispose();
+      }
+    }
+    const seasons = await optional(client => client.seasons(seriesId));
+    // SDK may already have fetched the album as the authoritative season list.
+    const id = [albumId, seasons?.id].find(value => typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value));
+    let album = null;
+    if (trace.albumRequested) {
+      if (!trace.searchBlocked) album = seasons;
+    } else if (id) {
+      album = await optional(client => client.getAlbum(id));
+    }
+    const recommendations = await optional(client => client.seriesRecommend(seriesId));
+    throwIfAborted(signal);
+    return { recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };
+  }
+
+  return { resolve, list, relations };
 }
 
 const provider = createOpenhongguoSource();
@@ -349,6 +392,7 @@ module.exports = {
   selectStreams,
   candidateFrom,
   createOpenhongguoSource,
+  fetchSeriesRelations: (...args) => provider.relations(...args),
   fetchEpisodeList: (...args) => provider.list(...args),
   fetchPlayUrlSingle: (...args) => provider.resolve(...args),
 };

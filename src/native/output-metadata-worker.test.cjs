@@ -636,3 +636,41 @@ test('web token metadata verifies the player page and never submits tokens to nu
     { code: 'PUBLIC_DETAILS_INVALID' });
   assert.equal(runtime.lookups(), 0);
 });
+
+test('programme JSON includes independent relations and retains valid sections across partial refresh', async t => {
+  const runtime = await setup(t, { comments: assert.fail, danmaku: assert.fail });
+  const albumId = '7123456789012345';
+  const detail = { series_id: sid, related_album_id: albumId, episodes: [{ vid, vid_index: 1 }] };
+  const series = { source: 'hongguo', episodeId: '', detail };
+  const collection = { id: albumId, seasons: [{ series_id: sid, index: 1 }, { series_id: secondVid, index: 2 }] };
+  const requests = [];
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async (id, options) => {
+    requests.push([id, options.albumId]);
+    return requests.length === 1
+      ? { albumId, seasons: collection, album: { ...collection, description: '合集简介' },
+        recommendations: { cell_title: '更多好剧', items: [{ id: '123456', title: '推荐' }] } }
+      : { albumId, seasons: null, album: null, recommendations: { items: [{ id: '654321', title: '新推荐' }] } };
+  });
+  t.mock.method(require('axios'), 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
+    loaderData: { detail_page: { seriesDetail: { series_id: sid, series_name: '第一季' } } },
+  }) + ';' }));
+  runtime.plan('initial', ['base'], [series]);
+  await until(() => currentArtifact(runtime.root, runtime.key('metadata', '')));
+  const file = path.join(runtime.root, runtime.key('metadata', '').relative_path);
+  const first = JSON.parse(await fs.readFile(file));
+  assert.equal(first.related_works.seasons[1].series_id, secondVid);
+  assert.equal(first.album.description, '合集简介');
+  assert.equal(first.recommendations.cell_title, '更多好剧');
+  assert.deepEqual(requests, [[sid, albumId]]);
+  runtime.plan('reuse', ['base'], [series]);
+  await until(() => runtime.tasks('reuse').metadata.completed === 1);
+  assert.equal(requests.length, 1);
+  await sleep(5);
+  runtime.plan('update', ['base'], [{ ...series, refresh: true }], 'update');
+  await until(() => runtime.tasks('update').metadata.completed === 1);
+  const second = JSON.parse(await fs.readFile(file));
+  assert.equal(second.recommendations.items[0].id, '654321');
+  assert.deepEqual(second.related_works, first.related_works);
+  assert.deepEqual(second.album, first.album);
+  assert.equal(requests.length, 2);
+});

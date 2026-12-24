@@ -130,6 +130,7 @@ test('a restricted public episode stops before the player-page fallback hides th
 
 test('public directory survives anonymous and App failures, keeps opaque IDs and rejects unsafe or duplicate IDs', async t => {
   const hg = require('./hongguo');
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => ({}));
   const sid = '7621200213801176126';
   const token = 'v1_AbCdEfGh1234';
   const page = ids => 'window._ROUTER_DATA=' + JSON.stringify({ loaderData: { detail_page: {

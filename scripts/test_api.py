@@ -166,6 +166,17 @@ def json_checks(endpoint, data, query, submitted):
         require(type(data.get("schema_version")) is int, "缺少 JSON 版本")
         if kind == "series":
             require(isinstance(data.get("episodes"), list), "缺少分集列表")
+            for section, key, identity in (("recommendations", "items", "id"), ("related_works", "seasons", "series_id"),
+                                           ("album", "seasons", "series_id")):
+                value = data.get(section)
+                if value is None:
+                    continue
+                require(isinstance(value, dict) and isinstance(value.get(key), list), f"{section} 格式错误")
+                rows = value[key]
+                require(all(isinstance(row, dict) and isinstance(row.get(identity), str) for row in rows),
+                        f"{section} 节目 ID 无效")
+                if key == "seasons":
+                    require(any(row[identity] == data["series_id"] for row in rows), f"{section} 未包含本剧")
         else:
             require(data.get("episode_id") == params.get("episodeId"), "分集 ID 不匹配")
             if kind == "episode":

@@ -147,6 +147,16 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 - OpenHongguo 的分集目录和播放解析共享 60 秒匿名受限冷却。冷却期间跳过该来源，保留其他已启用来源的正常处理。
 - 实时详情与异步采集复用基础元数据模型。实时详情直接返回文档，搜索与单纯核对目录走发现查询。西饭和河马的分集目录用于采集节目基础信息时，同一次请求进入 Metadata 队列并供任务规划复用。分集目录足以返回其他来源的基础字段时，`public.status` 为 `unavailable`，并附来源能力标记。
 
+**红果节目关联信息**
+
+实时 `/v1/series` 和整剧 `_metadata.json` 共用以下顶层字段。分集 JSON 不变，不会自动采集关联作品。
+
+- `recommendations` 来自 OpenHongguo 的 `seriesRecommend`，保留栏目名 `cell_title` 和上游顺序的 `items`，每项用字符串 `id` 标识节目。栏目可能是“更多好剧”，不能据此判定续作。
+- `related_works.seasons` 来自 `seasons` 的官方系列列表或合集，包含本季。按 `series_id` 区分节目，`index` 为季序号。取其他季时排除当前节目 ID。禁止按标题搜索推断系列关系。
+- `album` 来自 `getAlbum`，包含合集 ID、标题、简介、封面、季数和 `seasons`。仅在有合集 ID 时查询，已由系列查询取得的合集直接复用。
+
+上述请求使用 Metadata 配额。系列查询使用 `/novel/player/video_detail/v1/` 和 `/reading/bookapi/plan/v1/`，推荐以不同参数请求同一 plan 路径，合集使用 `/novel/player/album_detail/v1/`。各部分独立获取，缺失时为 `null`。刷新时未取到的部分保留旧值，已知合集 ID 变化时不沿用原合集及其系列。已有完整文件按下载补缺策略复用，需补齐这些字段时提交 `/v1/update-jobs` 并选择 `["metadata"]`，会同时刷新该剧的分集基础信息。
+
 **下载与采集的上游映射**
 
 介质下载先调用分集目录请求核对目标分集，再取片源和传输文件。下表的域名和路径对应仓库适配器，实际 MP4 和 HLS 传输使用来源返回的地址。

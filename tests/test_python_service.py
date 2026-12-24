@@ -166,7 +166,10 @@ class ServiceTest(unittest.TestCase):
                            ("hongguo", sid, episode_id, "metadata", 1, "pending.json", 0, "{}", "deleting", None))
                 series_file = root / "series.json"
                 series_file.write_text(json.dumps({"kind": "series", "source": "hongguo", "series_id": sid,
-                                                   "public": {"status": "available"},
+                                                   "schema_version": 2, "public": {"status": "available"},
+                                                   "recommendations": {"items": [{"id": "123456"}]},
+                                                   "related_works": {"seasons": [{"series_id": sid, "index": 1}]},
+                                                   "album": {"id": "456789", "seasons": [{"series_id": sid}]},
                                                    "episodes": [{"episode_id": episode_id, "index": 1}]}))
                 series_info = series_file.stat()
                 series_identity = json.dumps({"device": str(series_info.st_dev), "inode": str(series_info.st_ino),
@@ -182,6 +185,9 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(library["episodes"][0]["metadata"], {"available": False, "collectedAt": None})
                 with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                     base = ["--url", f"http://127.0.0.1:{port}"]
+                    with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), redirect_stdout(StringIO()):
+                        self.assertEqual(test_api.main([*base, "--endpoint", "artifact-series", "--query", "source=hongguo",
+                                                       "--query", f"seriesId={sid}"]), 0)
                     downloaded = root / "saved.mp4"
                     with patch.dict("os.environ", {"HG_PYTHON_SERVICE_TOKEN": "front-test"}), \
                             patch("builtins.input", side_effect=["11", sid, "", "12", "", episode_id, "", str(downloaded), "0"]), \
