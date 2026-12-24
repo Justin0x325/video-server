@@ -13,6 +13,10 @@ from socket import create_connection, socket, socketpair
 from threading import Event, Thread
 from unittest.mock import patch
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from local_artifacts import ArtifactError, LocalArtifacts
 from python_service import Worker, create_server, wait_for_lookup
 from scripts import test_api
@@ -400,7 +404,7 @@ class ServiceTest(unittest.TestCase):
             query = f"source=hongguo&seriesId={sid}"
             self.assertEqual(artifacts.list(query)["episodes"][0]["metadata"], {"available": True, "collectedAt": None})
             cmd = ["node", "scripts/migrations/split-legacy-metadata.js", "--data-dir", str(root), "--output-dir", str(root)]
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            result = subprocess.run(cmd, cwd=PROJECT_ROOT, check=True, capture_output=True, text=True)
             self.assertEqual(json.loads(result.stdout)["artifacts"], 3)
             with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"), artifacts)) as port:
                 for endpoint in ("artifact-episode", "artifact-comments", "artifact-danmaku"):
@@ -488,3 +492,7 @@ class RankScriptTest(unittest.TestCase):
                 self.assertEqual(route, "download-jobs")
                 self.assertTrue(key.startswith("hot-rank:v2:same:"))
                 self.assertEqual(set(body["items"][0]["types"]), {"media", "metadata", "comments", "danmaku"})
+
+
+if __name__ == "__main__":
+    unittest.main()

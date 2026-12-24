@@ -293,6 +293,8 @@ node scripts/migrations/cleanup-legacy-data.js --data-dir /srv/hongguo/state --o
 
 ## 验收
 
+也可直接运行 `python3 tests/test_python_service.py -v`。在 `tests/` 目录下执行 `python3 test_python_service.py -v` 即可。迁移测试需要能在 PATH 中找到 Node.js。
+
 ```bash
 npm test
 python3 -m unittest discover -s tests
