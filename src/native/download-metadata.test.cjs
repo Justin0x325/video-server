@@ -54,7 +54,7 @@ test('base sidecars publish before episode discussions and only discussions are 
   assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).needsBase, true);
   assert.deepEqual(calls, []);
   assert.equal((await exportDownloadMetadata({ ...options, stage: 'base' })).complete, true);
-  assert.deepEqual(calls.sort(), ['counts', 'probe', 'series']);
+  assert.deepEqual(calls.sort(), ['counts', 'series']);
   const series = await read('series.metadata.json');
   assert.equal(JSON.parse(series).public.reviews.items[0].content, '整剧剧评');
   const base = JSON.parse(await read('E1.metadata.json'));
@@ -65,12 +65,13 @@ test('base sidecars publish before episode discussions and only discussions are 
   await assert.rejects(read('E1.danmaku.json'), { code: 'ENOENT' });
   calls.length = 0;
   assert.equal((await exportDownloadMetadata({ ...options, stage: 'details' })).complete, true);
-  assert.deepEqual(calls.sort(), ['comments', 'danmaku']);
+  assert.deepEqual(calls.sort(), ['comments', 'danmaku', 'probe']);
   assert.equal(await read('series.metadata.json'), series);
   const enriched = await readEpisode(path.join(folder, 'E1.metadata.json'));
   assert.deepEqual(JSON.parse(await read('E1.metadata.json')), base);
   assert.deepEqual(enriched.public, base.public);
-  assert.deepEqual(enriched.media, base.media);
+  assert.equal(base.locked, false);
+  for (const key of ['media', 'quality', 'source_provider', 'video']) assert.ok(!Object.hasOwn(base, key));
   assert.equal(enriched.comments.status, 'available');
   assert.equal(enriched.danmaku.items[0].text, '弹幕');
 
@@ -169,14 +170,14 @@ test('exports a shared series document and per-episode metadata, and retries onl
   assert.equal(series.public.favorite_count, 47);
   assert.equal(series.public.reviews.items[0].avatar, 'https://example.com/a');
   const episode = await readEpisode(path.join(folder, 'E1.metadata.json'));
-  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 12, comment_count: 82 });
+  assert.deepEqual(episode.public, { status: 'available', source: 'openhongguo', like_count: 12, comment_count: 82 });
   assert.equal(episode.comments.limited, true);
   assert.equal(episode.comments.items[0].content, '评论');
   assert.equal(episode.comments.items[0].likes, 3);
   assert.equal(episode.danmaku.status, 'error');
   const second = await readEpisode(path.join(folder, 'E2.metadata.json'));
   assert.equal(second.danmaku.items[0].time, 4.5);
-  assert.deepEqual(second.public, { status: 'available', source: 'video_detail', like_count: 0, comment_count: 0 });
+  assert.deepEqual(second.public, { status: 'available', source: 'openhongguo', like_count: 0, comment_count: 0 });
   failDanmaku = false;
   await exportDownloadMetadata(input('7654321', 1));
   assert.equal((await readEpisode(path.join(folder, 'E1.metadata.json'))).danmaku.items[0].text, '弹幕');
@@ -230,8 +231,8 @@ test('preserves saved danmaku while retrying a truncated or failed capture', asy
   assert.equal(first.danmaku.total, 2);
   assert.equal(first.danmaku.items[1].text, '只在旧数据中');
   assert.equal(first.danmaku.stop_reason, 'request_error');
-  assert.equal(first.media.duration_seconds, 81);
-  assert.equal(first.source_provider, 'web');
+  assert.equal(first.media, undefined);
+  assert.equal(first.source_provider, undefined);
   const series = await read(seriesFile);
   assert.equal(series.public.rank_label, '热播榜 No.4');
   assert.equal(series.public.cast[0].avatar, 'https://example.com/a');
@@ -245,7 +246,7 @@ test('preserves saved danmaku while retrying a truncated or failed capture', asy
   assert.equal(second.danmaku.source_total, null);
   assert.deepEqual(second.danmaku.items.map(item => item.id || item.text), ['101', '102', '只在旧数据中']);
   assert.equal(attempts, 2);
-  assert.equal(mediaProbes, 1);
+  assert.equal(mediaProbes, 2);
   assert.equal(officialReads, 1);
 });
 
@@ -293,7 +294,7 @@ test('retries episode counts from video detail independently of web comments and
   const read = () => readEpisode(path.join(folder, 'E1.metadata.json'));
   await exportDownloadMetadata(options);
   let episode = await read();
-  assert.deepEqual(episode.public, { status: 'error', source: 'video_detail', code: 'VIDEO_DETAIL_REQUEST_FAILED',
+  assert.deepEqual(episode.public, { status: 'error', source: 'openhongguo', code: 'VIDEO_DETAIL_REQUEST_FAILED',
     reason: '红果分集详情请求失败', http_status: 503 });
   assert.equal(episode.comments, undefined);
   assert.equal(danmakuRequests, 0);
@@ -304,7 +305,7 @@ test('retries episode counts from video detail independently of web comments and
   phase = 'ready';
   await exportDownloadMetadata(options);
   episode = await read();
-  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 15, comment_count: null });
+  assert.deepEqual(episode.public, { status: 'available', source: 'openhongguo', like_count: 15, comment_count: null });
   assert.equal(episode.comments.status, 'unavailable');
   assert.equal(danmakuRequests, 1);
 });
@@ -355,7 +356,7 @@ test('upgrades a saved web preview to the first five pages of signed episode com
   await exportDownloadMetadata(input);
   assert.deepEqual(cursors, ['', 'cursor-1', 'cursor-2', 'cursor-3', 'cursor-4']);
   const episode = await readEpisode(file);
-  assert.deepEqual(episode.public, { status: 'available', source: 'video_detail', like_count: 21, comment_count: 400 });
+  assert.deepEqual(episode.public, { status: 'available', source: 'openhongguo', like_count: 21, comment_count: 400 });
   assert.deepEqual(episode.comments, {
     status: 'available', source: 'official', total: 400, limited: true, pages: 5, received_count: 10,
     captured_count: 1, stop_reason: 'page_limit', items: [{ id: '7200000000000000001', author: '作者',

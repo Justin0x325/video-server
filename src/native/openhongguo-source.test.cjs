@@ -79,8 +79,8 @@ test('openhongguo list resets rejected anonymous device once and preserves SDK c
       return [{
         series: { id: sid, title: 'PUGC剧', cover_url: 'javascript:alert(1)', content_type: 1001, episode_count: 2 },
         episodes: [
-          { id: '7700000000000000301', series_id: sid, number: 1, cover_url: 'https://img.example/ep1.jpg', content_type: 1001, playable: true },
-          { id: '7700000000000000302', series_id: sid, number: 2, cover_url: 'file:///etc/passwd', playable: false },
+          { id: '7700000000000000301', series_id: sid, number: 1, digg_count: 0, comment_count: 7206, cover_url: 'https://img.example/ep1.jpg', content_type: 1001, playable: true },
+          { id: '7700000000000000302', series_id: sid, number: 2, digg_count: -1, cover_url: 'file:///etc/passwd', playable: false },
         ],
       }];
     },
@@ -94,6 +94,7 @@ test('openhongguo list resets rejected anonymous device once and preserves SDK c
   assert.deepEqual(result.episodes.map(item => item.content_type), ['1001', '1001']);
   assert.deepEqual(result.episodes.map(item => item.cover), ['https://img.example/ep1.jpg', '']);
   assert.deepEqual(result.episodes.map(item => item.locked), [false, true]);
+  assert.deepEqual(result.episodes.map(e => [e.like_count, e.comment_count]), [[0, 7206], [null, null]]);
   const overridden = await provider.list('7700000000000000003', { content_type: '1004' });
   assert.equal(overridden.content_type, '1004');
   assert.deepEqual(overridden.episodes.map(item => item.content_type), ['1004', '1004']);
@@ -121,6 +122,19 @@ test('openhongguo axios transport preserves raw bodies and inherits ambient prox
   assert.equal(Buffer.from(response.body).toString(), 'raw-body');
   assert.equal(response.headers['content-encoding'], 'gzip');
   assert.equal(response.cookies.a, '1');
+});
+
+test('only the final SDK episode metadata call consumes metadata quota', async () => {
+  const queues = [];
+  const transport = axiosTransport({ request: async config => {
+    queues.push(config.hgQueue);
+    return { status: 200, headers: {}, data: Buffer.from('{}') };
+  } });
+  const url = 'https://api.example/novel/player/multi_video_detail/player/v1';
+  await transport({ url, metadata: true });
+  await transport({ url, metadata: false });
+  await transport({ url: 'https://api.example/service/2/device_register/', metadata: true });
+  assert.deepEqual(queues, ['metadata', undefined, undefined]);
 });
 
 test('explicit quality prefers a stream that meets the target before allowing lower fallback', async () => {

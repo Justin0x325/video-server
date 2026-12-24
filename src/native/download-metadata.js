@@ -7,7 +7,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
 const { isGenericRecommendation } = require('./openhongguo-source');
-const { fetchAppEpisodeDetails } = require('./hongguo');
+const { fetchSdkEpisodeDetails } = require('./hongguo');
 const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
 const { downloadIdName, isIdNamedEpisode } = require('./download-names');
 const { readEpisodeDirectory } = require('./selection-batch');
@@ -16,7 +16,7 @@ const publicId = /^\d{6,30}$/;
 const pendingSeries = new Map();
 const pendingWrites = new Map();
 const VERSION = 2;
-const VIDEO_DETAIL_SOURCE = 'video_detail';
+const VIDEO_DETAIL_SOURCE = 'openhongguo';
 const complete = result => ['available', 'unavailable'].includes(result?.status);
 const settledDanmaku = value => complete(value) && !value.truncated
   || value?.status === 'partial' && ['page_limit', 'item_limit'].includes(value.stop_reason);
@@ -81,11 +81,20 @@ function commentCount(value) {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
-async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal, force }) {
+function episodeDocument({ source, seriesId, episodeId, episode, details }) {
+  return { kind: 'episode', schema_version: VERSION, source, series_id: seriesId, episode_id: episodeId,
+    index: Number(episode.vid_index), title: episode.ep_title || episode.title || '', locked: !!episode.locked,
+    public: details, fetched_at: new Date().toISOString() };
+}
+
+async function loadEpisodePublic(fetchDetails, { seriesId, vid, index, signal, force, episode }) {
   const source = VIDEO_DETAIL_SOURCE;
   let details;
   try {
-    details = await fetchDetails(seriesId, { signal, force });
+    // New plans already contain the SDK row. Older pending work may only have its ID.
+    details = episode && episode.like_count !== undefined && episode.comment_count !== undefined
+      ? { series_id: episode.series_id, episodes: [episode] }
+      : await fetchDetails(seriesId, { signal, force });
   } catch (error) {
     throwIfAborted(signal);
     if (error.code === RATE_LIMITED) throw error;
@@ -247,26 +256,31 @@ async function syncMetadataDirectory(file) {
   finally { await directory.close(); }
 }
 
-// Project only public SDK fields. Never persist feed session IDs or signed URL parameters.
-function seriesRelations(seriesId, result, coverUrl) {
-  const validId = id => typeof id === 'string' && /^\d{1,30}$/.test(id);
-  const { recommendations, seasons, album, albumId } = result;
+const validRelatedId = id => typeof id === 'string' && /^\d{1,30}$/.test(id);
+
+// Project only public fields. Never persist feed session IDs or signed URL parameters.
+function projectRecommendations(recommendations, coverUrl) {
   const items = recommendations?.items;
-  const recommended = Array.isArray(items) ? {
+  return Array.isArray(items) ? {
     show_type: recommendations.show_type,
     cell_title: recommendations.cell_title,
-    items: items.filter(item => validId(item?.id)).map(item => ({
+    items: items.filter(item => validRelatedId(item?.id)).map(item => ({
       show_type: item.show_type, cell_title: item.cell_title,
       id: item.id, title: item.title, description: item.description, cover_url: coverUrl(item.cover_url),
       episode_count: item.episode_count, author: item.author, category: item.category, words: item.words,
+      ...(Array.isArray(item.tags) && { tags: item.tags }),
     })),
   } : null;
+}
+
+function seriesRelations(seriesId, result, coverUrl) {
+  const { recommendations, seasons, album, albumId } = result;
   function collection(data, requireId) {
-    if (!data || (requireId && (!validId(albumId) || data.id !== albumId)) ||
-        (data.id && (!validId(data.id) || (albumId && data.id !== albumId)))) return null;
+    if (!data || (requireId && (!validRelatedId(albumId) || data.id !== albumId)) ||
+        (data.id && (!validRelatedId(data.id) || (albumId && data.id !== albumId)))) return null;
     const rows = data.seasons;
     if (!Array.isArray(rows) || !rows.some(row => row?.series_id === seriesId) ||
-        rows.some(row => !validId(row?.series_id)) || new Set(rows.map(row => row.series_id)).size !== rows.length) return null;
+        rows.some(row => !validRelatedId(row?.series_id)) || new Set(rows.map(row => row.series_id)).size !== rows.length) return null;
     return {
       id: data.id || null, title: data.title, description: data.description, cover_url: coverUrl(data.cover_url),
       season_count: data.season_count ?? rows.length,
@@ -275,7 +289,8 @@ function seriesRelations(seriesId, result, coverUrl) {
     };
   }
   const verifiedAlbum = collection(album, true);
-  return { recommendations: recommended, related_works: collection(seasons, false) || verifiedAlbum, album: verifiedAlbum };
+  return { recommendations: projectRecommendations(recommendations, coverUrl),
+    related_works: collection(seasons, false) || verifiedAlbum, album: verifiedAlbum };
 }
 
 async function buildSeriesMetadata(options, previous) {
@@ -292,8 +307,11 @@ async function buildSeriesMetadata(options, previous) {
     cover_url: coverUrl(item.cover), content_type: item.content_type || '',
   }));
   const publicCurrent = !refresh && previous?.schema_version === VERSION && complete(previous.public);
-  const refreshed = publicCurrent ? previous.public : publicId.test(seriesId) && source === 'hongguo'
-    ? outcome(await fetchers.publicDetails(seriesId, '', { reviewsLimit: 1000 }).catch(() => null), value => ({
+  const supportsPublic = publicId.test(seriesId) && source === 'hongguo';
+  const details = !publicCurrent && supportsPublic
+    ? await fetchers.publicDetails(seriesId, '', { reviewsLimit: 1000, withRelatedWorks: true }).catch(() => null) : null;
+  const refreshed = publicCurrent ? previous.public : supportsPublic
+    ? outcome(details, value => ({
       title: value.title || '', description: value.description, cover_url: coverUrl(value.cover),
       tags: value.tags, cast: value.cast?.map(person => ({ ...person, avatar: publicUrl(person.avatar) })),
       total_episodes: value.total_episodes, published_at: value.published_at,
@@ -341,10 +359,23 @@ async function buildSeriesMetadata(options, previous) {
     const saved = prior?.recommendations;
     const retained = Array.isArray(saved?.items) ? saved.items.filter(item =>
       item?.id && !isGenericRecommendation(item.cell_title || saved.cell_title)) : [];
-    document.recommendations = fresh.recommendations ?? (retained.length ? {
+    const preserved = retained.length ? {
       cell_title: retained[0].cell_title || saved.cell_title,
       show_type: retained[0].show_type ?? saved.show_type, items: retained,
-    } : null);
+    } : null;
+    const website = projectRecommendations(details?.webRecommendations, coverUrl);
+    if (website?.items.length && details.webRecommendations.complete) document.recommendations = website;
+    else if (website?.items.length || (preserved?.cell_title === '相关作品' && preserved.show_type === null)) {
+      const preferred = website || preserved;
+      const seen = new Set();
+      const items = [];
+      for (const row of [...preferred.items, ...retained, ...(fresh.recommendations?.items || [])]) {
+        if (row.id === seriesId || seen.has(row.id)) continue;
+        seen.add(row.id);
+        items.push(row);
+      }
+      document.recommendations = { ...preferred, items };
+    } else document.recommendations = fresh.recommendations ?? preserved;
     for (const key of ['related_works', 'album']) {
       const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
       document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);
@@ -425,8 +456,7 @@ function metadataComplete(data, expected, kind) {
 }
 
 async function exportEpisode(file, options) {
-  const { episode, seriesId, source, quality, savePath, check, signal, fetchers, probeMedia,
-    sourceProvider, refresh, stage } = options;
+  const { episode, seriesId, source, savePath, check, signal, fetchers, probeMedia, refresh, stage } = options;
   const episodeId = String(episode.vid);
   const episodeIndex = Number(episode.vid_index);
   const ids = { series_id: seriesId, source, episode_id: episodeId, index: episodeIndex };
@@ -435,33 +465,25 @@ async function exportEpisode(file, options) {
   options.verifyMetadata?.(episodeId, 'metadata', file, snapshot);
   let base = snapshot.data;
   const preserve = part => options.preserveMetadata?.(episodeId, part);
-  const fingerprint = options.fileFingerprint || null;
   const supported = supportsEpisodeDiscussion(episode);
-  const mediaCurrent = !refresh && base?.media && base.media.file_fingerprint === fingerprint;
-  const publicCurrent = !refresh && complete(base?.public) && (!supported || base.public.source === VIDEO_DETAIL_SOURCE);
-  const baseCurrent = publicCurrent && (!probeMedia || mediaCurrent);
+  const publicCurrent = !refresh && complete(base?.public) &&
+    (!supported || [VIDEO_DETAIL_SOURCE, 'video_detail'].includes(base.public.source));
+  const baseCurrent = publicCurrent && base.schema_version === VERSION;
   if (stage === 'details' && !baseCurrent && !preserve('base')) return { needsBase: true };
 
   const report = {};
-  if (stage !== 'details' && !preserve('base') &&
-      !(baseCurrent && base.quality === (quality || null) && base.source_provider === (sourceProvider || null))) {
-    const [publicData, media] = await Promise.all([
-      publicCurrent ? base.public : supported
-        ? loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal }) : unsupported(),
-      probeMedia && !mediaCurrent ? probeMedia(savePath).catch(() => null)
-        .then(info => info && { ...info, file_fingerprint: fingerprint }) : base?.media || null,
-    ]);
-    base = { ...ids, kind: 'episode', schema_version: VERSION, title: episode.ep_title || episode.title || '',
-      video: path.basename(savePath), quality: quality || null, source_provider: sourceProvider || null,
-      media: media || (base?.media?.file_fingerprint === fingerprint ? base.media : null),
-      public: keepSuccessful(base?.public, publicData), fetched_at: new Date().toISOString() };
+  if (stage !== 'details' && !preserve('base') && !baseCurrent) {
+    const publicData = publicCurrent ? base.public : supported
+      ? await loadEpisodePublic(fetchers.videoDetail, { seriesId, vid: episodeId, index: episodeIndex, signal, episode })
+      : unsupported();
+    base = episodeDocument({ source, seriesId, episodeId, episode, details: keepSuccessful(base?.public, publicData) });
+    if (publicCurrent && snapshot.data.fetched_at) base.fetched_at = snapshot.data.fetched_at;
     await writeSidecar(file, snapshot, base, check);
     if (publicData.status === 'available' || !supported && publicData.status === 'unavailable')
       options.onCollected?.(episodeId, 'metadata', file, base.fetched_at);
     report.public = publicData.status;
-    report.media = media ? 'available' : probeMedia ? 'error' : 'unavailable';
   }
-  const baseReady = preserve('base') || complete(base?.public) && (!probeMedia || Boolean(base.media));
+  const baseReady = preserve('base') || complete(base?.public);
   if (stage === 'base' || !baseReady) return { complete: !!baseReady, report };
 
   const parts = await Promise.allSettled(['comments', 'danmaku'].map(async part => {
@@ -481,7 +503,8 @@ async function exportEpisode(file, options) {
         const previous = refresh ? null : old;
         if (!supported) return unsupported();
         if (part === 'comments') return legacyComments(fetchers, { seriesId, episodeId, episodeIndex, signal, previous });
-        const result = await fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: base?.media?.duration_seconds,
+        const media = await probeMedia?.(savePath).catch(() => null);
+        const result = await fetchers.danmaku({ seriesId, vid: episodeId, durationSeconds: media?.duration_seconds,
           signal: AbortSignal.any([signal, requestTimeoutSignal(120000)].filter(Boolean)),
           fresh: refresh || Boolean(old && old.status !== 'pending'),
         }).catch(() => null);
@@ -530,7 +553,7 @@ async function exportDownloadMetadata(options) {
     ...options, seriesId, source, check() { signal?.throwIfAborted(); check(); },
     fetchers: options.fetchers || {
       relations: require('./openhongguo-source').fetchSeriesRelations,
-      publicDetails: fetchPublicDetails, videoDetail: fetchAppEpisodeDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku,
+      publicDetails: fetchPublicDetails, videoDetail: fetchSdkEpisodeDetails, comments: fetchEpisodeComments, danmaku: fetchDanmaku,
     },
   };
   input.check();
@@ -564,4 +587,4 @@ async function exportDownloadMetadata(options) {
 
 module.exports = { buildSeriesMetadata, exportDownloadMetadata, supportsEpisodeDiscussion,
   buildEpisodeComments, mergeEpisodeComments, buildDanmaku, loadEpisodePublic, readSidecar, writeSidecar, episodePartPath,
-  episodePartDocument, validateEpisodeSidecar, discussionComplete, metadataComplete, syncMetadataDirectory, legacyComments };
+  episodeDocument, episodePartDocument, validateEpisodeSidecar, discussionComplete, metadataComplete, syncMetadataDirectory, legacyComments };

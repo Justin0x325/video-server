@@ -3,7 +3,7 @@ const { isWebEpisodeToken } = require('./hongguo-episode-id');
 const hongguo = require('./hongguo');
 const { readEpisodeDirectory } = require('./selection-batch');
 const { fetchPublicDetails } = require('./public-details');
-const { buildSeriesMetadata, loadEpisodePublic, metadataComplete } = require('./download-metadata');
+const { buildSeriesMetadata, episodeDocument, loadEpisodePublic, metadataComplete } = require('./download-metadata');
 const { throwIfAborted } = require('./request-signal');
 
 async function readSeriesMetadata({ source, seriesId, directory, refresh = false, previousRelations }) {
@@ -11,7 +11,7 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
     throw Object.assign(new Error('当前来源不支持节目详情'), { code: 'SOURCE_UNSUPPORTED', retryable: false });
   let series = directory;
   let details = source === 'hongguo'
-    ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 50, withDirectory: !directory, fresh: refresh })
+    ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 50, withDirectory: !directory, withRelatedWorks: true, fresh: refresh })
     : null;
   if ((details?.retryable && details.code === 'PUBLIC_DETAILS_INVALID') || details?.http_status === 404) {
     // When both landing pages lack data, use the player link for a verified episode of this same series.
@@ -19,7 +19,7 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
     const { available } = readEpisodeDirectory(series, seriesId);
     const episode = available.find(item => item.web_available !== false);
     if (episode) details = await fetchPublicDetails(seriesId, '', {
-      reviewsLimit: 50, fresh: refresh, seriesEpisodeId: String(episode.vid),
+      reviewsLimit: 50, withRelatedWorks: true, fresh: refresh, seriesEpisodeId: String(episode.vid),
     });
   }
   if (details && !details.success) throw Object.assign(new Error(details.error), { code: details.code, retryable: details.retryable });
@@ -51,7 +51,7 @@ async function readEpisodeMetadata({ source, seriesId, episodeId, episode, signa
     if (!page.success) throw Object.assign(new Error(page.error), { code: page.code, retryable: page.retryable });
   }
   if (!episode) {
-    const directory = web ? page.directory : await hongguo.fetchEpisodeList(seriesId, { signal, metadata: source !== 'hongguo' });
+    const directory = web ? page.directory : await hongguo.fetchEpisodeList(seriesId, { signal, force, metadata: true });
     readEpisodeDirectory(directory, seriesId);
     episode = directory.episodes.find(row => String(row.vid) === episodeId);
     if (!episode) throw Object.assign(new Error('该剧目录中未找到指定分集'), { code: 'EPISODE_NOT_FOUND' });
@@ -60,14 +60,12 @@ async function readEpisodeMetadata({ source, seriesId, episodeId, episode, signa
   let details = basic;
   if (!details && web) details = webEpisodeDetails(page);
   if (!details) details = source === 'hongguo'
-    ? await loadEpisodePublic(hongguo.fetchAppEpisodeDetails, { seriesId, vid: episodeId, index, signal, force })
+    ? await loadEpisodePublic(hongguo.fetchSdkEpisodeDetails, { seriesId, vid: episodeId, index, signal, force, episode })
     : { status: 'unavailable', code: 'SOURCE_UNSUPPORTED', reason: '来源仅提供分集目录' };
   throwIfAborted(signal);
   if (details.status === 'error')
     throw Object.assign(new Error(details.reason), { code: details.code, retryable: details.retryable });
-  return { kind: 'episode', schema_version: 2, source, series_id: seriesId, episode_id: episodeId,
-    index, title: episode.ep_title || episode.title || '', locked: !!episode.locked,
-    public: details, fetched_at: new Date().toISOString() };
+  return episodeDocument({ source, seriesId, episodeId, episode, details });
 }
 
 module.exports = { readSeriesMetadata, readEpisodeMetadata };

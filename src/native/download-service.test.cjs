@@ -104,10 +104,10 @@ test('episode basics distinguish upstream failures from missing source capabilit
   const { RATE_LIMITED } = require('./request-signal');
   const seriesId = '7609630308928867352', episodeId = '7609630308928867353';
   const episode = { vid: episodeId, vid_index: 2, title: 'Fixture', locked: true };
-  let appError = Object.assign(new Error('fixture business refusal'), { code: 'BUSINESS_REJECTED' });
+  let sdkError = Object.assign(new Error('fixture business refusal'), { code: 'BUSINESS_REJECTED' });
   let fallbackCalls = 0;
-  t.mock.method(hongguo, 'fetchAppEpisodeDetails', async () => {
-    if (appError) throw appError;
+  t.mock.method(hongguo, 'fetchSdkEpisodeDetails', async () => {
+    if (sdkError) throw sdkError;
     return { series_id: seriesId, episodes: [{ ...episode, like_count: 12 }] };
   });
   t.mock.method(hongguo, 'fetchEpisodeList', async () => {
@@ -122,9 +122,9 @@ test('episode basics distinguish upstream failures from missing source capabilit
   assert.equal(directory.public.status, 'unavailable');
   assert.equal(directory.public.code, 'SOURCE_UNSUPPORTED');
   await assert.rejects(readEpisodeMetadata({ ...request, episodeId: '7609630308928867354' }), { code: 'EPISODE_NOT_FOUND' });
-  appError = null;
+  sdkError = null;
   assert.equal((await readEpisodeMetadata(request)).public.like_count, 12);
-  appError = Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED });
+  sdkError = Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED });
   await assert.rejects(readEpisodeMetadata(request), { code: RATE_LIMITED });
   assert.equal(fallbackCalls, 5);
 });

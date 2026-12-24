@@ -30,7 +30,7 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   let state;
   let active;
   let lookups = 0;
-  t.mock.method(provider, 'fetchAppEpisodeDetails', async (_series, options) => {
+  t.mock.method(provider, 'fetchSdkEpisodeDetails', async (_series, options) => {
     lookups++;
     if (handlers.base) await handlers.base(options);
     return { series_id: sid, episodes: [{ vid, vid_index: 1, like_count: 4 },
@@ -74,6 +74,30 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
     checkpoint: (batch, part) => state.metadataCheckpoint({ batch, series, episode: vid }, part),
   };
 }
+
+test('SDK statistics survive planning and produce the API document without any media or extra requests', async t => {
+  const runtime = await setup(t, { comments: failure, danmaku: failure });
+  const episode = { ...input.episode, vid, series_id: sid, like_count: 0, comment_count: 12 };
+  const { readEpisodeMetadata } = require('./service-metadata');
+  t.mock.method(provider, 'fetchEpisodeList', async () => ({ series_id: sid, episodes: [episode] }));
+  const request = { source: 'hongguo', seriesId: sid, episodeId: vid };
+  const live = await readEpisodeMetadata(request);
+  assert.deepEqual(live.public, { status: 'available', source: 'openhongguo', like_count: 0, comment_count: 12 });
+  runtime.plan('sdk', ['base'], [{ ...input, episode, quality: '1080p', sourceProvider: 'app' }]);
+  await until(() => runtime.row('sdk').status === 'completed');
+  const read = async () => JSON.parse(await fs.readFile(path.join(runtime.root, runtime.key('metadata').relative_path), 'utf8'));
+  const saved = await read();
+  assert.deepEqual(saved, { ...live, fetched_at: saved.fetched_at });
+  for (const key of ['media', 'video', 'quality', 'source_provider']) assert.ok(!Object.hasOwn(saved, key));
+  runtime.plan('updated', ['base'], [{ ...input, refresh: true, episode: { ...episode, comment_count: 15 } }], 'update');
+  await until(() => runtime.row('updated').status === 'completed');
+  assert.equal((await read()).public.comment_count, 15);
+  assert.equal(runtime.lookups(), 0);
+  await assert.rejects(readEpisodeMetadata({ ...request, episode: { ...episode, series_id: '999999' } }),
+    { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+  const missing = await readEpisodeMetadata({ ...request, episode: { ...episode, like_count: null, comment_count: null } });
+  assert.equal(missing.public.status, 'unavailable');
+});
 
 for (const part of ['comments', 'danmaku']) {
   test(`base publishes before discussions, and ${part} can fail and retry independently`, async t => {

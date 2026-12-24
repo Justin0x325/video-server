@@ -99,7 +99,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
     if (availableSources.has(source) && (source === 'hongguo' || settings?.builtin_sources?.[source] !== false)) {
       try {
         const detail = await managedRequestOperation({ operation: 'episodes', signal }, () => fetchEpisodeList(seriesId, {
-          force: true, metadata: source !== 'hongguo', contentType: original?.content_type || group[0].hongguoInfo.content_type,
+          force: true, metadata: true, contentType: original?.content_type || group[0].hongguoInfo.content_type,
           deadline: requestTime() + 20000,
         }));
         const { total } = readEpisodeDirectory(detail, seriesId);
@@ -135,8 +135,8 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
               || !fileIdentityStillSameObject(task.identity, task.savePath)) throw new Error('视频文件或目录已变化');
         };
         const result = await managedRequestOperation({ operation: 'metadata', taskId: task.id, signal },
-          () => exportDownloadMetadata({ savePath: task.savePath, episode, series: current, refresh: true,
-            quality: task.actualQuality, fileFingerprint: task.identity.contentHash, sourceProvider: task.sourceProvider,
+          () => exportDownloadMetadata({ savePath: task.savePath, series: current, refresh: true,
+            episode: currentEpisode || { ...episode, like_count: undefined, comment_count: undefined },
             probeMedia: probeDownloadedMedia, signal, check, seriesJobs, catalogRefreshed: Boolean(latest),
             preserveMetadata: (episodeId, part) => preservesArtifact?.(source, seriesId, episodeId, part),
             verifyMetadata: (episodeId, kind, file, snapshot) => verifyMetadata?.(source, seriesId, episodeId, kind, file, snapshot),
@@ -154,7 +154,7 @@ async function refreshLibrary({ files, series, settings, dataDir, outputDir, sig
         if (fields.includes('error')) stats.episodeErrors++;
         if (fields.includes('partial')) stats.partial++;
         if (fields.includes('unavailable')) stats.unavailable++;
-        const detail = [['媒体', 'media'], ['公开数据', 'public'], ['评论', 'comments'], ['弹幕', 'danmaku']]
+        const detail = [['公开数据', 'public'], ['评论', 'comments'], ['弹幕', 'danmaku']]
           .map(([name, key]) => `${name}=${result?.episode?.[key] || 'unknown'}`).join(' ');
         console.log(`[${processed + 1}/${files.length}] ${label} ${detail}`);
       } catch (error) {

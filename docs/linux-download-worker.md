@@ -143,6 +143,8 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 - 榜单省略 `ranking` 可查询可用榜单。指定 `hot-drama`、`hot-real-drama`、`hot-comic-drama` 或 `hot-ai-drama` 返回对应的前 100 个节目。
 - 搜索、分类浏览和榜单使用 `results`，每条提供 `source`、`seriesId`、`title` 和 `total`。榜单另带 `rank`。字段缺失时沿用当前来源的数据范围。分类分页通过 `hasMore` 和 `nextPage` 判断。
 - `/v1/series?source=hongguo&seriesId=123456` 返回与整剧基础 JSON 同结构的文档，其中 `episodes` 包含字符串 `episode_id`。`total_episodes`、`listed_episodes`、`downloadable_episodes`、`locked_episodes` 分别表示总集数、目录中列出的集数、可下载集数和锁定集数。红果详情页缺少路由数据或返回 HTTP 404 时尝试同剧官网播放器页，必要时从已验证目录选择同剧分集的播放器页。返回前仍校验节目身份及分集完整性。查询分集时向 `/v1/episode` 传同一 `source`、`seriesId` 和 `episodeId`。
+- 单集基础 JSON 与 `/v1/episode` 的文档字段一致，包括 `kind`、`schema_version`、`source`、`series_id`、`episode_id`、`index`、`title`、`locked`、`public` 和 `fetched_at`。红果数字分集复用 OpenHongGuo 目录，`public.source` 为 `openhongguo`，`digg_count` 映射到 `public.like_count`，`comment_count` 映射到 `public.comment_count`。缺失的计数为 `null`，两项都缺失时不登记为可用。官网播放器标识仍从官网读取。
+- 单集基础采集不需要 MP4。新生成的文件不含 `video`、`quality`、`source_provider` 和 `media`。旧文件仍可复用，提交 `/v1/update-jobs` 选择 `metadata` 后按新格式刷新。评论和弹幕仍独立存储。
 - 红果官网可能返回 `v1_…` 等公开分集标识。调用方应原样传递，保留大小写。此类分集通过官网播放器页核对归属并获取可用的分集统计，媒体仅使用官网公开来源。完整评论及弹幕需要数字分集 ID，仅有官网标识时相应工作项为 `skipped`，不登记空成果。不能按集号猜测两种标识的对应关系。
 - OpenHongguo 的分集目录和播放解析共享 60 秒匿名受限冷却。冷却期间跳过该来源，保留其他已启用来源的正常处理。
 - 实时详情与异步采集复用基础元数据模型。实时详情直接返回文档，搜索与单纯核对目录走发现查询。西饭和河马的分集目录用于采集节目基础信息时，同一次请求进入 Metadata 队列并供任务规划复用。分集目录足以返回其他来源的基础字段时，`public.status` 为 `unavailable`，并附来源能力标记。
@@ -152,7 +154,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 实时 `/v1/series` 和整剧 `_metadata.json` 共用以下顶层字段。分集 JSON 不变，不会自动采集关联作品。
 
 - `novel` 复用 OpenHongguo 目录及系列查询中的原著信息，不另发请求。只公开关联书号时提供字符串 `book_id`，上游有详情时可含 `title`、`short_title`、`status`（0 完结、1 连载、3 今日更新）、`tags`、`reads`、`cover_url` 和 `show_at_episode`。同一书号可保留已有字段，书号变化时不沿用旧书资料。
-- `recommendations.items` 合并 OpenHongguo 的 `seriesRecommend` 一次响应中各推荐栏目的作品。排除“猜你喜欢”和“更多好剧”，系列剧栏目单独处理。其余作品按节目字符串 `id` 去重并保留首次出现顺序，不按剧名筛选。每项带原栏目名 `cell_title` 和上游提供的 `show_type`，外层同名字段对应首项。推荐作品不代表已确认的系列关系。当前未请求官网“加载更多”的后续页。
+- `recommendations.items` 优先按红果官网「相关作品」栏目的顺序返回。先读详情页内嵌的首屏作品，有后续数据时再用首屏节目 ID 调用同源 `/api/detail/related-works` 补齐。按节目字符串 `id` 去重，保留官网提供的集数和题材标签，官网未提供 `show_type` 时返回 `null`。官网列表暂不可用时沿用 OpenHongGuo 推荐，过滤「猜你喜欢」和「更多好剧」。官网后续请求失败时保留已验证的首屏和此前已登记的作品。
 - `related_works.seasons` 来自 `seasons` 的官方系列列表或合集，包含本季。按 `series_id` 区分节目，`index` 为季序号。取其他季时排除当前节目 ID。禁止按标题搜索推断系列关系。
 - `album` 来自 `getAlbum`，包含合集 ID、标题、简介、封面、季数和 `seasons`。仅在有合集 ID 时查询，已由系列查询取得的合集直接复用。
 

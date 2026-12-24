@@ -648,12 +648,12 @@ async function resolveSeriesId(shareUrl) {
 /**
  * 获取全集剧集列表
  */
-function fetchAppEpisodeDetails(seriesId, { signal, force = false } = {}) {
-  const key = `app-episode-details:${seriesId}:${currentDownloadProxyId() ?? 'default'}`;
+function fetchSdkEpisodeDetails(seriesId, { signal, force = false } = {}) {
+  const key = `sdk-episode-details:${seriesId}:${currentDownloadProxyId() ?? 'default'}`;
   return cachedRequest(key, 60000, async requestSignal => {
-    const budget = boundedSignal(requestSignal, APP_DETAIL_LIST_TIMEOUT_MS);
+    const budget = boundedSignal(requestSignal, OPENHONGGUO_LIST_TIMEOUT_MS);
     try {
-      return await require('./app-source').fetchAppEpisodeList(seriesId, { signal: budget.signal, metadata: true });
+      return await require('./openhongguo-source').fetchEpisodeList(seriesId, { signal: budget.signal, metadata: true });
     } finally {
       budget.dispose();
     }
@@ -675,7 +675,7 @@ async function fetchEpisodeList(seriesId, options = {}) {
       try {
         return rememberEpisodeIndices(await fetchEpisodeListFresh(seriesId, {
           deadline: remaining === undefined ? 0 : requestTime() + remaining,
-          content_type: options.content_type || options.contentType,
+          content_type: options.content_type || options.contentType, metadata: options.metadata,
         }));
       } catch (error) {
         throwIfAborted(requestSignal);
@@ -759,7 +759,6 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0) {
 }
 
 const OPENHONGGUO_LIST_TIMEOUT_MS = 9000;
-const APP_DETAIL_LIST_TIMEOUT_MS = 9000;
 
 function describeListSourceError(error) {
   const code = String(error?.code || '');
@@ -787,7 +786,7 @@ function describeListSourceError(error) {
   return '暂不可用';
 }
 
-async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = {}) {
+async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type, metadata } = {}) {
   let sdkError;
   const remaining = deadline ? deadline - requestTime() : OPENHONGGUO_LIST_TIMEOUT_MS;
   if (deadline && remaining <= 0) {
@@ -800,37 +799,13 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = 
     try {
       return await require('./openhongguo-source').fetchEpisodeList(seriesId, {
         deadline,
-        content_type,
+        content_type, metadata,
         signal: budget.signal,
       });
     } catch (error) {
       sdkError = budget.signal.aborted ? abortError(budget.signal) : error;
     } finally {
       budget.dispose();
-    }
-  }
-  let appError = null;
-  const appSource = require('./app-source');
-  if (typeof appSource?.fetchAppEpisodeList === 'function') {
-    const appRemaining = deadline ? deadline - requestTime() : APP_DETAIL_LIST_TIMEOUT_MS;
-    if (deadline && appRemaining <= 0) {
-      appError = Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' });
-    } else {
-      const appTimeout = deadline
-        ? Math.min(APP_DETAIL_LIST_TIMEOUT_MS, Math.max(1, Math.floor(appRemaining * 0.6)))
-        : APP_DETAIL_LIST_TIMEOUT_MS;
-      const appBudget = boundedSignal(undefined, appTimeout);
-      try {
-        return await appSource.fetchAppEpisodeList(seriesId, {
-          deadline: requestTime() + appTimeout,
-          content_type,
-          signal: appBudget.signal,
-        });
-      } catch (error) {
-        appError = appBudget.signal.aborted ? abortError(appBudget.signal) : error;
-      } finally {
-        appBudget.dispose();
-      }
     }
   }
   let webError;
@@ -850,8 +825,7 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type } = 
   try {
     j = await apiCall("/novel/player/multi_video_detail/preload/v1", body, 3, 25000, deadline);
   } catch (e) {
-    const appPart = appError ? `，App详情（${describeListSourceError(appError)}）` : '';
-    throw new Error(`获取分集失败：openhongguo（${describeListSourceError(sdkError)}）${appPart}，官网数据源（${webError.message}），备用接口（${e.message}）`);
+    throw new Error(`获取分集失败：openhongguo（${describeListSourceError(sdkError)}），官网数据源（${webError.message}），备用接口（${e.message}）`);
   }
   if (!j || j.code !== 0) {
     throw new Error("detail API 失败: " + JSON.stringify(j || {}).slice(0, 200));
@@ -1584,7 +1558,7 @@ function decryptMp4File(srcPath, dstPath, key) {
 module.exports = {
   resolveSeriesId,
   fetchEpisodeList,
-  fetchAppEpisodeDetails,
+  fetchSdkEpisodeDetails,
   fetchEpisodeListFromWeb,
   parseEpisodeListHtml,
   resolvePublicPlayerEpisodeId,

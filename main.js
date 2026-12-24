@@ -2157,12 +2157,13 @@ function startDownloadBatchRunner(state) {
         if (existing) return existing.admission;
       }
       const selection = job.origin?.selection?.[item.seriesId];
-      const capturesSeries = job.origin?.type === 'outputs'
-        ? outputTaskTypes(job.origin, item.seriesId).includes('metadata') && (!selection || selection.seriesMetadata)
+      const capturesMetadata = job.origin?.type === 'outputs'
+        ? outputTaskTypes(job.origin, item.seriesId).includes('metadata')
         : job.origin?.metadataIndependent;
-      const metadata = ['xifan', 'hema'].includes(item.source) && capturesSeries &&
-        (job.operation === 'update' || selection?.refreshSeries ||
-          !state.checkedArtifact(job.root, item.source, item.seriesId, '', 'metadata'));
+      const metadata = capturesMetadata && (item.source === 'hongguo' ||
+        (['xifan', 'hema'].includes(item.source) && (!selection || selection.seriesMetadata) &&
+          (job.operation === 'update' || selection?.refreshSeries ||
+            !state.checkedArtifact(job.root, item.source, item.seriesId, '', 'metadata'))));
       const detail = await hongguo.fetchEpisodeList(item.seriesId, { contentType: item.contentType, force: true,
         ...(metadata && { metadata: true }) });
       if (!stillCurrent()) return detail;

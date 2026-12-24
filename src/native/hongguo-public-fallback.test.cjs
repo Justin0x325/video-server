@@ -128,7 +128,7 @@ test('a restricted public episode stops before the player-page fallback hides th
   assert.equal(f.calls.length, 1);
 });
 
-test('public directory survives anonymous and App failures, keeps opaque IDs and rejects unsafe or duplicate IDs', async t => {
+test('public directory survives SDK failure, keeps opaque IDs and rejects unsafe or duplicate IDs', async t => {
   const hg = require('./hongguo');
   t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => ({}));
   const sid = '7621200213801176126';
@@ -138,7 +138,6 @@ test('public directory survives anonymous and App failures, keeps opaque IDs and
   } } }) + ';';
   const mockFailure = code => async () => { throw Object.assign(new Error(code), { code }); };
   t.mock.method(require('./openhongguo-source'), 'fetchEpisodeList', mockFailure('ANONYMOUS_LIMITED'));
-  t.mock.method(require('./app-source'), 'fetchAppEpisodeList', mockFailure('EMPTY_RESPONSE'));
   t.mock.method(require('axios'), 'get', async () => ({ status: 200, data: page([token, '123456']) }));
   const directory = await hg.fetchEpisodeList(sid, { force: true });
   assert.deepEqual(directory.episodes.map(e => e.vid), [token, '123456']);

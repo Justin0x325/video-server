@@ -1,6 +1,6 @@
 const { isPlayerId, isWebEpisodeToken } = require('./hongguo-episode-id');
 const axios = require('axios');
-const { readRouterData, publicMetadata } = require('./catalog');
+const { readRouterData, publicMetadata, decodeHtml } = require('./catalog');
 const { networkFailure, requestTimeoutSignal } = require('./request-signal');
 const SITE = 'https://hongguoduanju.com';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -64,12 +64,63 @@ function parsePublicDetails(html, seriesId, vid = '', options = {}) {
     sourceUrl: vid ? `${SITE}/player/${seriesId}/${playerId}` : `${SITE}/detail?series_id=${seriesId}` };
 }
 
-function fetchPage(url, queue) {
+function fetchPage(url, queue, { timeout = 10000, referer = `${SITE}/` } = {}) {
   // Axios defaults preserve the app's configured proxy; no cookies or account headers are added.
-  return axios.get(url, { timeout: 10000, signal: requestTimeoutSignal(10000),
+  return axios.get(url, { timeout, signal: requestTimeoutSignal(timeout),
     maxRedirects: 0, responseType: 'text', maxContentLength: 8 * 1024 * 1024,
     ...(queue && { hgQueue: queue }),
-    headers: { 'User-Agent': UA, Referer: `${SITE}/` } });
+    headers: { 'User-Agent': UA, Referer: referer } });
+}
+
+function relatedWorksPayload(html) {
+  // Modern.js resolves the deferred loader using an HTML-encoded JSON argument.
+  for (const [, attributes] of String(html).matchAll(/<script\b([^>]*)>/gi)) {
+    if (!/\sdata-fn-name=["']r["']/.test(attributes)) continue;
+    const encoded = attributes.match(/\sdata-fn-args=(?:"([^"]*)"|'([^']*)')/);
+    if (!encoded) continue;
+    try {
+      const [route, key, value] = JSON.parse(decodeHtml(encoded[1] ?? encoded[2]));
+      if (route !== 'detail_page' || key !== 'recommendations') continue;
+      const payload = typeof value === 'string' ? JSON.parse(value) : value;
+      if (Array.isArray(payload?.relatedDramas)) return payload;
+    } catch { /* Ignore malformed optional data. */ }
+  }
+  return readRouterData(html).loaderData?.detail_page?.recommendations;
+}
+
+async function readRelatedWorks(html, seriesId, queue, referer) {
+  const initial = relatedWorksPayload(html);
+  if (!Array.isArray(initial?.relatedDramas) || initial.isSuccess === false) return null;
+  const seen = new Set([seriesId]);
+  const items = [];
+  const append = rows => {
+    for (const row of rows) {
+      const id = row?.series_id;
+      const title = text(row?.series_name);
+      if (typeof id !== 'string' || !/^[1-9]\d{0,29}$/.test(id) || seen.has(id) || !title) continue;
+      seen.add(id);
+      const episodeCount = Number(/^(?:共|全|更新至)\s*(\d+)\s*集$/.exec(text(row.episode_right_text))?.[1]);
+      items.push({ id, title, show_type: null, cell_title: '相关作品', cover_url: row.series_cover,
+        episode_count: Number.isSafeInteger(episodeCount) && episodeCount > 0 ? episodeCount : null,
+        tags: Array.isArray(row.tags) ? [...new Set(row.tags.map(text).filter(Boolean))] : [] });
+    }
+  };
+  append(initial.relatedDramas);
+  if (!items.length) return null;
+  let complete = initial.hasMoreRelatedDramas === false;
+  if (initial.hasMoreRelatedDramas === true) {
+    const url = new URL('/api/detail/related-works', SITE);
+    url.search = new URLSearchParams({ series_id: seriesId, exclude_ids: items.map(row => row.id).join(',') });
+    try {
+      const { data } = await fetchPage(url.href, queue, { timeout: 5000, referer });
+      const result = typeof data === 'string' ? JSON.parse(data) : data;
+      if (Array.isArray(result?.relatedDramas)) {
+        append(result.relatedDramas);
+        complete = true;
+      }
+    } catch { /* Base metadata and verified first-page works are still useful. */ }
+  }
+  return { show_type: null, cell_title: '相关作品', items, complete };
 }
 
 function episodeUnavailable(sourceUrl) {
@@ -101,7 +152,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
   const seriesEpisode = !vid && isPlayerId(options.seriesEpisodeId) ? options.seriesEpisodeId : '';
   const url = vid || seriesEpisode ? `${SITE}/player/${seriesId}/${vid || seriesEpisode}` : `${SITE}/detail?series_id=${seriesId}`;
   const queue = vid ? (options.metadata ? 'metadata' : 'discussion') : options.metadata === false ? null : 'metadata';
-  const cacheKey = `${url}#${queue}:r${reviewsLimit}${options.withDirectory ? ':directory' : ''}`;
+  const cacheKey = `${url}#${queue}:r${reviewsLimit}${options.withDirectory ? ':directory' : ''}${options.withRelatedWorks ? ':related' : ''}`;
   if (!options.fresh && cache.get(cacheKey)?.expires > Date.now()) return cache.get(cacheKey).data;
   if (pending.has(cacheKey)) return pending.get(cacheKey);
   const request = (async () => {
@@ -111,6 +162,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
     const load = async () => {
       const response = await fetchPage(sourceUrl, queue);
       const data = parsePublicDetails(response.data, seriesId, vid, { reviewsLimit, playerId });
+      if (!vid && options.withRelatedWorks) data.webRecommendations = await readRelatedWorks(response.data, seriesId, queue, sourceUrl);
       if (options.withDirectory) {
         try { data.directory = require('./hongguo').parseEpisodeListHtml(response.data, seriesId); }
         catch { data.directory = null; }

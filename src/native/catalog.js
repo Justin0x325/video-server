@@ -250,4 +250,4 @@ async function browseList(options = {}, proxyLogin) {
   });
 }
 
-module.exports = { browseList, readRouterData, publicMetadata };
+module.exports = { browseList, readRouterData, publicMetadata, decodeHtml };

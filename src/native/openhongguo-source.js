@@ -66,16 +66,16 @@ let sdkCall;
 const defaultClient = createLazyClient({ createTransport() {
   const transport = axiosTransport();
   // Go WASM callbacks may run from another caller's async resource.
-  return request => sdkCall.run(transport, { ...request, signal: sdkCall.signal, relations: sdkCall.relations });
+  return request => sdkCall.run(transport, { ...request, signal: sdkCall.signal, relations: sdkCall.relations, metadata: sdkCall.metadata });
 } });
 
-function runSdkCall(operation, signal, relations) {
+function runSdkCall(operation, signal, relations, metadata) {
   const run = AsyncLocalStorage.snapshot();
   const resume = pauseRequestClock();
   const pending = sdkQueue.then(async () => {
     resume();
     throwIfAborted(signal);
-    sdkCall = { run, signal, relations };
+    sdkCall = { run, signal, relations, metadata };
     try { return await operation(); }
     finally { sdkCall = undefined; }
   });
@@ -162,7 +162,7 @@ function inspectRelation(trace, route, body) {
 function axiosTransport({ request = axios, timeout = 15000 } = {}) {
   return async req => {
     const route = req.relations && new URL(req.url).pathname;
-    let metadata = false;
+    let metadata = req.metadata && new URL(req.url).pathname === '/novel/player/multi_video_detail/player/v1';
     if (route) {
       // seasons() can silently fall back to matching titles. Only accept explicit upstream links.
       if (route.startsWith('/reading/bookapi/search/')) {
@@ -214,7 +214,7 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
       }
     }
     const body = Buffer.from(response.data || []);
-    if (metadata && response.status === 200) inspectRelation(req.relations, route, body);
+    if (req.relations && metadata && response.status === 200) inspectRelation(req.relations, route, body);
     return {
       status: Number(response.status) || 0,
       headers,
@@ -368,7 +368,7 @@ function createOpenhongguoSource({
     if (!/^\d{1,30}$/.test(sid)) throw Object.assign(new Error('红果剧集编号无效'), { code: 'INVALID_OPTIONS' });
     const client = await withAbort(getClient(), options.signal);
     const query = async () => {
-      try { return await invoke(() => client.getSeriesBatch([sid]), options.signal); }
+      try { return await invoke(() => client.getSeriesBatch([sid]), options.signal, undefined, options.metadata); }
       catch (error) { throw noteFailure(error); }
     };
     let details;
@@ -409,6 +409,8 @@ function createOpenhongguoSource({
         content_type: contentType,
         web_available: null,
         locked: item.playable === false,
+        like_count: Number.isSafeInteger(item.digg_count) && item.digg_count >= 0 ? item.digg_count : null,
+        comment_count: Number.isSafeInteger(item.comment_count) && item.comment_count >= 0 ? item.comment_count : null,
       };
     }).sort((a, b) => a.vid_index - b.vid_index);
     if (new Set(episodes.map(item => item.vid)).size !== episodes.length

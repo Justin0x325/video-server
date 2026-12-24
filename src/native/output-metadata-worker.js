@@ -243,15 +243,10 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
         doc = metadataComplete(saved, ids, kind) ? saved : null;
         if (!doc) {
           const savedPublic = oldDocument?.public || saved;
-          const basic = await readEpisodeMetadata({ source, seriesId: row.series, episodeId: row.episode,
+          doc = await readEpisodeMetadata({ source, seriesId: row.series, episodeId: row.episode,
             episode, signal: attemptSignal, force, basic: savedPublic?.status === 'available' ? savedPublic : undefined });
-          if (source === 'hongguo' && basic.public.status !== 'available')
-            throw Object.assign(new Error(basic.public.reason || '分集基础资料不可用'), { retryable: basic.public.status !== 'unavailable' });
-          const media = state.getArtifact(source, row.series, row.episode, 'media');
-          const video = currentArtifact(root, media) ? path.join(root, media.relative_path) : null;
-          doc = { ...basic, video: video ? path.basename(video) : namedVideo,
-            quality: input.quality || null, source_provider: input.sourceProvider || null,
-            media: video ? await probeDownloadedMedia(video).catch(() => null) : null };
+          if (source === 'hongguo' && doc.public.status !== 'available')
+            throw Object.assign(new Error(doc.public.reason || '分集基础资料不可用'), { retryable: doc.public.status !== 'unavailable' });
           checkpoint('base', doc);
         }
       } else {

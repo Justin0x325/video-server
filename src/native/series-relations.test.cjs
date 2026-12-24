@@ -134,3 +134,52 @@ test('optional SDK failures are isolated and cancellation is propagated', async 
   assert.deepEqual(calls, [albumId]);
   await assert.rejects(provider.relations(sid, { signal: AbortSignal.abort() }), { code: 'ERR_CANCELED' });
 });
+
+test('programme recommendations follow the official related works order and retain the verified list on a partial refresh', async t => {
+  const id = '7621200213801176126';
+  const initial = [
+    { series_id: '7628202881140657177', series_name: '万妖图录传第二季', episode_right_text: '共53集', tags: ['玄幻', '时空穿梭'] },
+    { series_id: '7633436713011907608', series_name: '万妖图录传第三季', episode_right_text: '共58集' },
+  ];
+  const additional = { series_id: '7626703075843001369', series_name: '镇魔少女', episode_right_text: '共89集',
+    series_cover: 'https://img.example/related.jpg?tracking=1', tags: ['反转', '历史玄幻'] };
+  const requests = [];
+  let fail = false;
+  let more = true;
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => ({
+    recommendations: { cell_title: '相似 IP', show_type: 160, items: [{ id: '777', title: 'SDK 作品', show_type: 160 }] },
+  }));
+  t.mock.method(axios, 'get', async (url, options) => {
+    const route = new URL(url);
+    if (route.pathname === '/api/detail/related-works') {
+      requests.push(route.searchParams.get('exclude_ids'));
+      assert.equal(route.searchParams.get('series_id'), id);
+      assert.equal(options.hgQueue, 'metadata');
+      assert.equal(options.maxRedirects, 0);
+      if (fail) throw new Error('fixture secondary response unavailable');
+      return { data: JSON.stringify({ relatedDramas: [initial[0], additional, { series_id: id, series_name: '本剧' }] }) };
+    }
+    assert.equal(route.pathname, '/detail');
+    const encode = value => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const router = JSON.stringify({ loaderData: { detail_page: { seriesDetail: { series_id: id, series_name: '万妖图录传第一季' } } } });
+    const unrelated = encode(JSON.stringify(['detail_page', 'youMayLike', { relatedDramas: [{ series_id: '888', series_name: '猜你喜欢' }] }]));
+    const related = encode(JSON.stringify(['detail_page', 'recommendations', JSON.stringify({ relatedDramas: initial, hasMoreRelatedDramas: more })]));
+    return { data: `<script>window._ROUTER_DATA=${router};</script><script data-fn-name="r" data-fn-args="${unrelated}"></script>` +
+      `<script data-fn-name="r" data-fn-args="${related}"></script>` };
+  });
+  const request = { source: 'hongguo', seriesId: id, directory: { ...directory, series_id: id }, refresh: true };
+  const doc = await readSeriesMetadata(request);
+  assert.deepEqual(requests, [initial.map(row => row.series_id).join(',')]);
+  assert.deepEqual(doc.recommendations.items.map(row => row.id), [...initial.map(row => row.series_id), additional.series_id]);
+  assert.equal(doc.recommendations.items[2].episode_count, 89);
+  assert.deepEqual(doc.recommendations.items[2].tags, additional.tags);
+  assert.equal(doc.recommendations.items[2].cover_url, 'https://img.example/related.jpg');
+  assert.equal(doc.related_works, null);
+  fail = true;
+  const partial = await readSeriesMetadata({ ...request, previousRelations: doc });
+  assert.deepEqual(partial.recommendations.items.map(row => row.id), [...doc.recommendations.items.map(row => row.id), '777']);
+  more = false;
+  const short = await readSeriesMetadata({ ...request, previousRelations: doc });
+  assert.deepEqual(short.recommendations.items.map(row => row.id), initial.map(row => row.series_id));
+  assert.equal(requests.length, 2);
+});
