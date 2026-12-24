@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { isDirectoryId } = require('./hongguo-episode-id');
 const { requestTimeoutSignal, requestContext, managedRequestOperation, RATE_LIMITED, throwIfAborted } = require('./request-signal');
 const fs = require('node:fs/promises');
 const { constants, lstatSync, linkSync, renameSync } = require('node:fs');
@@ -345,7 +346,7 @@ function seriesDirectory(data) {
   const episodes = data.episodes.map(episode => {
     const vid = episode.episode_id;
     const suffix = typeof vid === 'string' && vid.slice(data.series_id.length + 1);
-    const valid = data.source === 'hongguo' ? /^\d{1,30}$/.test(vid)
+    const valid = data.source === 'hongguo' ? isDirectoryId(vid)
       : typeof vid === 'string' && vid.startsWith(data.series_id + ':') &&
         (data.source === 'hema' ? /^\d{1,30}$/.test(suffix) : /^[a-zA-Z0-9_-]{1,200}$/.test(suffix));
     if (typeof vid !== 'string' || !valid || !Number.isSafeInteger(episode.index))

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { isWebEpisodeToken } = require('./hongguo-episode-id');
 const fs = require('node:fs/promises');
 const { realpathSync, lstatSync, renameSync, unlinkSync } = require('node:fs');
 const path = require('node:path');
@@ -202,6 +203,8 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
     if (ready && (!refreshPart || state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
+    if (part !== 'base' && isWebEpisodeToken(row.episode))
+      return { status: 'skipped', error: '官网分集标识缺少评论和弹幕所需的数字 ID' };
     const kind = part === 'base' ? 'episode' : part;
     const namedVideo = idEpisodeFilename(episode.vid_index, row.episode);
     const baseRecord = state.getArtifact(source, row.series, row.episode, 'metadata');

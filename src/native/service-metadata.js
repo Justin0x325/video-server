@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { isWebEpisodeToken } = require('./hongguo-episode-id');
 const hongguo = require('./hongguo');
 const { readEpisodeDirectory } = require('./selection-batch');
 const { fetchPublicDetails } = require('./public-details');
@@ -32,17 +33,34 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
   return document;
 }
 
+function webEpisodeDetails(page) {
+  const likes = page.episode_like_count;
+  const comments = page.episode_reviews?.total ?? null;
+  if (likes === null && comments === null)
+    return { status: 'unavailable', source: 'web', code: 'EPISODE_FIELD_UNAVAILABLE', reason: '官网未提供分集统计' };
+  return { status: 'available', source: 'web', like_count: likes, comment_count: comments };
+}
+
 async function readEpisodeMetadata({ source, seriesId, episodeId, episode, signal, force, basic }) {
+  const web = source === 'hongguo' && isWebEpisodeToken(episodeId);
+  let page;
+  if (web && (!basic || !episode)) {
+    page = await fetchPublicDetails(seriesId, episodeId, { metadata: true, fresh: force, withDirectory: !episode });
+    throwIfAborted(signal);
+    if (!page.success) throw Object.assign(new Error(page.error), { code: page.code, retryable: page.retryable });
+  }
   if (!episode) {
-    const directory = await hongguo.fetchEpisodeList(seriesId, { signal, metadata: source !== 'hongguo' });
+    const directory = web ? page.directory : await hongguo.fetchEpisodeList(seriesId, { signal, metadata: source !== 'hongguo' });
     readEpisodeDirectory(directory, seriesId);
     episode = directory.episodes.find(row => String(row.vid) === episodeId);
     if (!episode) throw Object.assign(new Error('该剧目录中未找到指定分集'), { code: 'EPISODE_NOT_FOUND' });
   }
   const index = Number(episode.vid_index);
-  const details = basic || (source === 'hongguo'
+  let details = basic;
+  if (!details && web) details = webEpisodeDetails(page);
+  if (!details) details = source === 'hongguo'
     ? await loadEpisodePublic(hongguo.fetchAppEpisodeDetails, { seriesId, vid: episodeId, index, signal, force })
-    : { status: 'unavailable', code: 'SOURCE_UNSUPPORTED', reason: '来源仅提供分集目录' });
+    : { status: 'unavailable', code: 'SOURCE_UNSUPPORTED', reason: '来源仅提供分集目录' };
   throwIfAborted(signal);
   if (details.status === 'error')
     throw Object.assign(new Error(details.reason), { code: details.code, retryable: details.retryable });

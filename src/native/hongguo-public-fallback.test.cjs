@@ -127,3 +127,32 @@ test('a restricted public episode stops before the player-page fallback hides th
   assert.equal(failure.code, 'PUBLIC_ACCESS_LIMITED');
   assert.equal(f.calls.length, 1);
 });
+
+test('public directory survives anonymous and App failures, keeps opaque IDs and rejects unsafe or duplicate IDs', async t => {
+  const hg = require('./hongguo');
+  const sid = '7621200213801176126';
+  const token = 'v1_AbCdEfGh1234';
+  const page = ids => 'window._ROUTER_DATA=' + JSON.stringify({ loaderData: { detail_page: {
+    isSuccess: true, seriesDetail: { series_id: sid, episode_cnt: ids.length, vid_list: ids },
+  } } }) + ';';
+  const mockFailure = code => async () => { throw Object.assign(new Error(code), { code }); };
+  t.mock.method(require('./openhongguo-source'), 'fetchEpisodeList', mockFailure('ANONYMOUS_LIMITED'));
+  t.mock.method(require('./app-source'), 'fetchAppEpisodeList', mockFailure('EMPTY_RESPONSE'));
+  t.mock.method(require('axios'), 'get', async () => ({ status: 200, data: page([token, '123456']) }));
+  const directory = await hg.fetchEpisodeList(sid, { force: true });
+  assert.deepEqual(directory.episodes.map(e => e.vid), [token, '123456']);
+  const data = await require('./service-metadata').readSeriesMetadata({ source: 'hongguo', seriesId: sid, directory });
+  assert.equal(data.episodes[0].episode_id, token);
+  for (const ids of [[token, token], ['v1_short'], ['v1_abcdefgh/xyz'], ['v1_' + 'a'.repeat(129)]])
+    assert.throws(() => hg.parseEpisodeListHtml(page(ids), sid), /官网分集数据异常/);
+});
+
+test('a web token only uses the public playback provider', async () => {
+  const calls = [];
+  const native = loadNative({
+    axios: async () => { calls.push('web'); return { status: 200, data: { base_resp: { StatusCode: 0 }, main_url: media } }; },
+    appFetch: async () => calls.push('app'), openhongguoFetch: async () => calls.push('sdk'),
+  });
+  await native.fetchPlayUrlSingle('v1_AbCdEfGh1234', '7621200213801176126');
+  assert.deepEqual(calls, ['web']);
+});

@@ -610,3 +610,29 @@ test('programme publication replaces an invalid checkpoint with verified source 
   assert.equal(doc.catalog_status, 'available');
   assert.equal(doc.episodes[0].episode_id, series + ':1');
 });
+
+test('web token metadata verifies the player page and never submits tokens to numeric discussion APIs', async t => {
+  const token = 'v1_AbCdEfGh1234';
+  const runtime = await setup(t, { comments: assert.fail, danmaku: assert.fail });
+  const calls = [];
+  t.mock.method(require('axios'), 'get', async (url, options) => {
+    calls.push([url, options.hgQueue]);
+    return { data: 'window._ROUTER_DATA=' + JSON.stringify({ loaderData: { detail_page: {
+      vid: token, seriesDetail: { series_id: sid, vid_list: [token] }, episodeSocialInfo: { episode_like_count: 10, reviews: { total_count: 2 } },
+    } } }) + ';' };
+  });
+  runtime.plan('web', undefined, [{ ...input, episodeId: token }]);
+  await until(() => currentArtifact(runtime.root, runtime.key('metadata', token)) &&
+    runtime.tasks('web').comments.skipped === 1 && runtime.tasks('web').danmaku.skipped === 1);
+  const doc = JSON.parse(await fs.readFile(path.join(runtime.root, runtime.key('metadata', token).relative_path)));
+  assert.deepEqual(doc.public, { status: 'available', source: 'web', like_count: 10, comment_count: 2 });
+  assert.deepEqual(calls, [[`https://hongguoduanju.com/player/${sid}/${token}`, 'metadata']]);
+  const { readEpisodeMetadata } = require('./service-metadata');
+  const live = await readEpisodeMetadata({ source: 'hongguo', seriesId: sid, episodeId: token });
+  assert.deepEqual(live.public, doc.public);
+  assert.equal(live.index, 1);
+  assert.equal(calls.length, 2);
+  await assert.rejects(readEpisodeMetadata({ source: 'hongguo', seriesId: sid, episodeId: 'v1_ZyXwVuTs5678' }),
+    { code: 'PUBLIC_DETAILS_INVALID' });
+  assert.equal(runtime.lookups(), 0);
+});

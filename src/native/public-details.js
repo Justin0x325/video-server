@@ -1,9 +1,9 @@
+const { isPlayerId, isWebEpisodeToken } = require('./hongguo-episode-id');
 const axios = require('axios');
 const { readRouterData, publicMetadata } = require('./catalog');
 const { networkFailure, requestTimeoutSignal } = require('./request-signal');
 const SITE = 'https://hongguoduanju.com';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
-const PLAYER_ID = /^(?:\d{6,30}|v\d+_[A-Za-z0-9_-]{8,128})$/;
 const cache = new Map();
 const pending = new Map();
 const count = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : null;
@@ -97,10 +97,11 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
   seriesId = String(seriesId || '');
   vid = String(vid || '');
   const reviewsLimit = Number.isInteger(options.reviewsLimit) && options.reviewsLimit > 0 ? options.reviewsLimit : 50;
-  if (!/^\d{6,30}$/.test(seriesId) || (vid && !/^\d{6,30}$/.test(vid))) return { success: false, error: '仅支持有效的红果剧集和分集编号' };
-  const seriesEpisode = !vid && /^\d{6,30}$/.test(options.seriesEpisodeId || '') ? options.seriesEpisodeId : '';
+  if (!/^\d{6,30}$/.test(seriesId) || (vid && !isPlayerId(vid))) return { success: false, error: '仅支持有效的红果剧集和分集编号' };
+  const seriesEpisode = !vid && isPlayerId(options.seriesEpisodeId) ? options.seriesEpisodeId : '';
   const url = vid || seriesEpisode ? `${SITE}/player/${seriesId}/${vid || seriesEpisode}` : `${SITE}/detail?series_id=${seriesId}`;
-  const cacheKey = `${url}#r${reviewsLimit}${options.withDirectory ? ':directory' : ''}`;
+  const queue = vid ? (options.metadata ? 'metadata' : 'discussion') : options.metadata === false ? null : 'metadata';
+  const cacheKey = `${url}#${queue}:r${reviewsLimit}${options.withDirectory ? ':directory' : ''}`;
   if (!options.fresh && cache.get(cacheKey)?.expires > Date.now()) return cache.get(cacheKey).data;
   if (pending.has(cacheKey)) return pending.get(cacheKey);
   const request = (async () => {
@@ -108,10 +109,9 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
     let sourceUrl = url;
     let stage = vid ? 'episode_page' : seriesEpisode ? 'series_player_episode' : 'series_page';
     const load = async () => {
-      const queue = vid ? 'discussion' : options.metadata === false ? null : 'metadata';
       const response = await fetchPage(sourceUrl, queue);
       const data = parsePublicDetails(response.data, seriesId, vid, { reviewsLimit, playerId });
-      if (!vid && options.withDirectory) {
+      if (options.withDirectory) {
         try { data.directory = require('./hongguo').parseEpisodeListHtml(response.data, seriesId); }
         catch { data.directory = null; }
       }
@@ -126,7 +126,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
           // The detail route sometimes serves a 404 shell with HTTP 200. The same-series player page carries the verified data.
           sourceUrl = `${SITE}/player/${seriesId}`;
           stage = 'series_player';
-        } else if (vid && error.response?.status === 404) {
+        } else if (vid && !isWebEpisodeToken(vid) && error.response?.status === 404) {
           const { resolvePublicPlayerEpisodeId } = require('./hongguo');
           stage = 'episode_directory';
           const resolved = await resolvePublicPlayerEpisodeId(seriesId, vid, {
@@ -149,7 +149,7 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
           const redirect = new URL(error.response.headers?.location, SITE);
           const prefix = `/player/${seriesId}/`;
           if (redirect.origin === SITE && !redirect.username && !redirect.password &&
-              redirect.pathname.startsWith(prefix) && PLAYER_ID.test(redirect.pathname.slice(prefix.length)) &&
+              redirect.pathname.startsWith(prefix) && isPlayerId(redirect.pathname.slice(prefix.length)) &&
               redirect.searchParams.get('pc_locked_episode') === playerId) {
             return episodeUnavailable(sourceUrl);
           }

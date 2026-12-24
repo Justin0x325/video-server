@@ -346,7 +346,7 @@ class ServiceTest(unittest.TestCase):
             with sqlite3.connect(database) as db:
                 db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
                     episode_index INTEGER, relative_path TEXT, size INTEGER, identity TEXT, status TEXT, collected_at TEXT)""")
-                rows = [("metadata", ""), ("metadata", vid), ("comments", vid), ("danmaku", vid)]
+                rows = [("metadata", ""), ("metadata", vid), ("comments", vid), ("danmaku", vid), ("metadata", "v1_AbCdEfGh1234")]
                 for kind, episode in rows:
                     file = root / f"{episode}_{kind}.json"
                     file.write_text(json.dumps({"kind": kind, "episode_id": episode, "payload": "a" * 70000}, indent=2))

@@ -99,7 +99,7 @@ class LocalArtifacts:
             raise ArtifactError(400, "成品类型或分集 ID 无效")
         if vid:
             pattern = {
-                "hongguo": r"[0-9]{6,30}",
+                "hongguo": r"(?:[0-9]{6,30}|v[0-9]{1,10}_[A-Za-z0-9_-]{8,128})",
                 "hema": r"hema:[0-9]{1,30}:[0-9]{1,30}",
                 "xifan": r"xifan(?::[A-Za-z0-9_-]{1,200}){3}",
             }[source]

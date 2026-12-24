@@ -1,3 +1,4 @@
+const { isDirectoryId, isWebEpisodeToken } = require('./hongguo-episode-id');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
@@ -284,7 +285,7 @@ function rememberEpisodeIndices(list) {
   for (const ep of list.episodes) {
     const vid = String(ep?.vid || '');
     const idx = Number(ep?.vid_index);
-    if (!/^\d{1,30}$/.test(vid) || !Number.isSafeInteger(idx) || idx < 1) continue;
+    if (!isDirectoryId(vid) || !Number.isSafeInteger(idx) || idx < 1) continue;
     const key = `${sid}:${vid}`;
     episodeIndexByVid.delete(key);
     episodeIndexByVid.set(key, idx);
@@ -335,7 +336,7 @@ async function resolvePublicPlayerEpisodeId(seriesId, vid, { episodeIndex, signa
     const { ids, accessible } = directory;
     if (accessible !== null && index > accessible) return { unavailable: true };
     const playerId = ids[index - 1];
-    if (/^v\d+_[A-Za-z0-9_-]{8,128}$/.test(playerId) && ids.indexOf(playerId) === ids.lastIndexOf(playerId)) return { playerId };
+    if (isWebEpisodeToken(playerId) && ids.indexOf(playerId) === ids.lastIndexOf(playerId)) return { playerId };
   }
   if (lastError) throw lastError;
   return null;
@@ -344,7 +345,7 @@ async function resolvePublicPlayerEpisodeId(seriesId, vid, { episodeIndex, signa
 async function fetchPublicFallbackPlayUrl(vid, signal, canonicalVid = vid) {
   throwIfAborted(signal);
   const itemId = String(vid);
-  if (!/^(?:\d{1,30}|v\d+_[A-Za-z0-9_-]{8,128})$/.test(itemId)) return null;
+  if (!isDirectoryId(itemId)) return null;
   if (typeof axios !== 'function') return null;
   const guarded = webMediaRequestOptions(PUBLIC_FALLBACK_PLAY_URL, { trustedOfficialDns: currentDownloadProxyId() === undefined });
   const response = await axios({
@@ -415,8 +416,8 @@ function parseEpisodeListHtml(html, seriesId) {
     throw new Error('官网返回的剧集与请求不一致或缺少剧集身份');
   }
   if (!Array.isArray(detail.vid_list)) throw new Error('官网页面未找到分集数据（vid_list）');
-  const vids = detail.vid_list.map(String);
-  if (vids.some(vid => !/^\d{1,30}$/.test(vid)) || new Set(vids).size !== vids.length) {
+  const vids = detail.vid_list.map(id => typeof id === 'string' || Number.isSafeInteger(id) ? String(id) : '');
+  if (vids.some(vid => !isDirectoryId(vid)) || new Set(vids).size !== vids.length) {
     throw new Error('官网分集数据异常');
   }
   if (!vids.length) throw new Error('官网分集列表为空');
@@ -474,7 +475,7 @@ async function fetchPlayUrlFromWeb(vid, sid, onFailure, signal) {
         try {
           const tokens = await fetchWebPublicTokens(sid, signal);
           const token = tokens[epIndex - 1];
-          if (typeof token === 'string' && /^v\d+_[A-Za-z0-9_-]{8,128}$/.test(token)) {
+          if (isWebEpisodeToken(token)) {
             const tokenFallback = await fetchPublicFallbackPlayUrl(token, signal, vid);
             if (tokenFallback) return tokenFallback;
           }
@@ -1068,7 +1069,9 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   if (quality !== 'auto' && allowLowerQuality && order.includes('web')) {
     order = [...order.filter(item => item !== 'web'), 'web'];
   }
-  if (linuxSdkPlayback.isSdkPlaybackEnabled(String(vid))) {
+  if (isWebEpisodeToken(vid)) {
+    order = requestedOrder.filter(provider => provider === 'web');
+  } else if (linuxSdkPlayback.isSdkPlaybackEnabled(String(vid))) {
     const position = Math.max(order.indexOf('openhongguo'), order.indexOf('app')) + 1;
     order = [...order.slice(0, position), 'linux-sdk', ...order.slice(position)];
   }

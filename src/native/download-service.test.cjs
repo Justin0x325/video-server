@@ -350,6 +350,9 @@ test('only the five discovery paths reach the corresponding read methods', async
   const ep = '7609630308928867353';
   assert.equal((await request('/v1/series?seriesId=' + id)).data.seriesId, id);
   assert.equal((await request('/v1/episode?seriesId=' + id + '&episodeId=' + ep)).data.episodeId, ep);
+  const token = 'v1_AbCdEfGh1234';
+  assert.equal((await request('/v1/episode?seriesId=' + id + '&episodeId=' + token)).data.episodeId, token);
+  assert.equal((await request('/v1/episode?seriesId=' + id + '&episodeId=v1_bad')).status, 400);
   assert.equal((await request('/v1/categories?source=hongguo&category=real-drama&genre=hero&page=3')).data.page, 3);
   assert.equal((await request('/v1/categories?source=hongguo')).status, 200);
   assert.equal((await request('/v1/categories?source=xifan&category=63-abc&page=2')).data.page, 2);

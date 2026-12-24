@@ -302,3 +302,22 @@ test('concurrent WASM calls keep each HTTP request in its owning task context', 
     ['detail', 'episode-2', 'openhongguo'],
   ]);
 });
+
+test('episode list and playback share the anonymous cooldown without extending it on skips', async () => {
+  let now = 0, requests = 0;
+  const provider = createOpenhongguoSource({
+    now: () => now,
+    getClient: () => ({ getSeriesBatch() {
+      requests++;
+      throw Object.assign(new Error('limited'), { code: 'ANONYMOUS_LIMITED' });
+    } }),
+  });
+  await assert.rejects(provider.list('123456'), { code: 'ANONYMOUS_LIMITED' });
+  now = 59999;
+  await assert.rejects(provider.list('123457'), { cooldown: true });
+  await assert.rejects(provider.resolve('123458'), { cooldown: true });
+  assert.equal(requests, 1);
+  now++;
+  await assert.rejects(provider.list('123456'), { code: 'ANONYMOUS_LIMITED' });
+  assert.equal(requests, 2);
+});

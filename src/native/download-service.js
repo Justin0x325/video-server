@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const { isPlayerId } = require('./hongguo-episode-id');
 const http = require('node:http');
 const path = require('node:path');
 const { timingSafeEqual } = require('node:crypto');
@@ -127,7 +128,7 @@ function episodeRequest(params) {
   const series = seriesRequest(params.get('source') ?? undefined, params.get('seriesId'));
   const episodeId = params.get('episodeId');
   const tail = episodeId?.slice(series.seriesId.length + 1);
-  const valid = series.source === 'hongguo' ? /^\d{6,30}$/.test(episodeId)
+  const valid = series.source === 'hongguo' ? isPlayerId(episodeId)
     : episodeId?.startsWith(series.seriesId + ':') &&
       (series.source === 'hema' ? /^\d{1,30}$/.test(tail) : /^[a-zA-Z0-9_-]{1,200}$/.test(tail));
   if (!valid) throw new RequestError(400, '请提供与剧目匹配的分集 ID');
