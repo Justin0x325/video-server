@@ -206,6 +206,49 @@ class ServiceTest(unittest.TestCase):
                                                        "--query", f"seriesId={sid}"]), 0)
                     self.assertIn('"episodes": []', output.getvalue())
 
+    def test_artifact_failure_logs_distinguish_causes_without_sensitive_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "state.sqlite"
+            file = Path(directory) / "private.mp4"
+            with sqlite3.connect(database) as db:
+                db.execute("""CREATE TABLE artifacts (source TEXT, series_id TEXT, episode_id TEXT, kind TEXT,
+                            relative_path TEXT, size INTEGER, identity TEXT, status TEXT)""")
+                db.execute("INSERT INTO artifacts VALUES ('hongguo','123456','123457','media',?,1,'{}','ready')",
+                           (file.name,))
+            server = create_server(("127.0.0.1", 0), "front-secret", Worker(0, "worker-secret"),
+                                   LocalArtifacts(database, directory))
+            with running(server) as port, self.assertLogs("python_service", level="WARNING") as logs:
+                def request(kind, status=404):
+                    client = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        client.request("GET", "/v1/artifacts/file?source=hongguo&seriesId=123456&episodeId=123457&type=" + kind,
+                                       headers={"Authorization": "Bearer front-secret"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, status)
+                        return response.read()
+                    finally:
+                        client.close()
+
+                expected = request("comments")
+                self.assertEqual(request("media"), expected)
+                file.write_bytes(b"private-content")
+                self.assertEqual(request("media"), expected)
+                with patch("local_artifacts.os.open", side_effect=PermissionError("private-path")):
+                    self.assertEqual(request("media"), expected)
+                request("media&token=query-secret", 400)
+            events = [json.loads(record.getMessage()) for record in logs.records]
+            self.assertEqual([e["reason"] for e in events[:4]],
+                             ["artifact_not_ready", "file_missing", "identity_mismatch", "permission_denied"])
+            for event in events[:4]:
+                self.assertEqual(event["route"], "/v1/artifacts/file")
+                self.assertEqual(event["status"], 404)
+                self.assertTrue(event["time"].endswith("Z"))
+                self.assertEqual((event["source"], event["seriesId"], event["episodeId"]), ("hongguo", "123456", "123457"))
+            self.assertEqual(events[1]["type"], "media")
+            self.assertEqual(events[4]["status"], 400)
+            for sensitive in ("secret", "private", directory, "Authorization"):
+                self.assertNotIn(sensitive, str(logs.output))
+
     def test_artifact_list_reads_only_ready_ledger_entries_without_opening_files(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "state.sqlite"

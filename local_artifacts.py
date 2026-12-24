@@ -11,9 +11,10 @@ from urllib.parse import parse_qs
 
 
 class ArtifactError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, reason=None):
         super().__init__(message)
         self.status = status
+        self.reason = reason or message
 
 
 def source_from_id(series_id):
@@ -107,15 +108,17 @@ class LocalArtifacts:
             if source != "hongguo" and vid.rsplit(":", 1)[0] != series_id:
                 raise ArtifactError(404, "分集不属于所传剧目")
         rows = self.read_rows(source, series_id, vid, kind)
+        reason = "artifact_not_ready"
         for row in rows:
             try:
                 descriptor, row = self.open_available(row)
-            except ArtifactError:
+            except ArtifactError as error:
+                reason = error.reason
                 continue
             with os.fdopen(descriptor, "rb") as stream:
                 yield stream, row["size"], "video/mp4" if kind == "media" else "application/json"
                 return
-        raise ArtifactError(404, "成品未就绪或已下架")
+        raise ArtifactError(404, "成品未就绪或已下架", reason)
 
     def publication_backup(self, row):
         part = "base" if row["kind"] == "metadata" else row["kind"]
@@ -178,11 +181,17 @@ class LocalArtifacts:
             identity = json.loads(row["identity"])
             observed = {"device": str(info.st_dev), "inode": str(info.st_ino), "mtimeNs": str(info.st_mtime_ns)}
             if not stat.S_ISREG(info.st_mode) or info.st_size != row["size"] or observed != identity:
-                raise ValueError("identity mismatch")
+                raise ArtifactError(404, "成品文件已变化或不可读", "identity_mismatch")
             result, file = file, None
             return result
         except (OSError, ValueError) as error:
-            raise ArtifactError(404, "成品文件已变化或不可读") from error
+            if isinstance(error, FileNotFoundError):
+                reason = "file_missing"
+            elif isinstance(error, PermissionError):
+                reason = "permission_denied"
+            else:
+                reason = "invalid_identity" if isinstance(error, ValueError) else "file_unreadable"
+            raise ArtifactError(404, "成品文件已变化或不可读", reason) from error
         finally:
             if directory is not None:
                 os.close(directory)

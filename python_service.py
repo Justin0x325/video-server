@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import hmac
 import json
+import logging
 import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from selectors import DefaultSelector, EVENT_READ
@@ -12,9 +14,11 @@ from socket import MSG_PEEK
 from time import monotonic
 from urllib.parse import urlsplit
 
-from local_artifacts import ArtifactError, LocalArtifacts
+from local_artifacts import ArtifactError, LocalArtifacts, read_query
 
 
+LOGGER = logging.getLogger(__name__)
+ARTIFACT_ROUTES = {"/v1/artifacts", "/v1/artifacts/file"}
 LOOKUP_ROUTES = {"/v1/search", "/v1/categories", "/v1/rankings", "/v1/series", "/v1/episode"}
 READ_ROUTES = LOOKUP_ROUTES | {"/v1/health", "/v1/download-jobs"}
 SUBMIT_ROUTES = {"/v1/download-jobs", "/v1/update-jobs"}
@@ -100,8 +104,29 @@ def create_server(bind, token, worker, artifacts=None):
                 try:
                     while chunk := stream.read(64 * 1024):
                         self.wfile.write(chunk)
-                except OSError:
+                except OSError as error:
+                    self.log_failure(url, 200, "stream_interrupted", error)
                     self.close_connection = True
+
+        def log_failure(self, url, status, reason, error=None):
+            path = url.path if url else ""
+            route = path if path in READ_ROUTES | SUBMIT_ROUTES | ARTIFACT_ROUTES else "unknown"
+            if JOB_ROUTE.fullmatch(path):
+                route = "/v1/download-jobs/{batchId}"
+            event = {"time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                     "method": getattr(self, "command", None), "route": route,
+                     "status": status, "reason": reason}
+            if error is not None:
+                event["error"] = type(error).__name__
+            if route in ARTIFACT_ROUTES and status != 400:
+                try:
+                    fields = read_query(url.query)
+                except (ValueError, ArtifactError):
+                    fields = {}
+                for key in ("source", "seriesId", "episodeId", "type"):
+                    if re.fullmatch(r"[A-Za-z0-9_:-]{1,610}", fields.get(key, "")):
+                        event[key] = fields[key]
+            LOGGER.warning(json.dumps(event, ensure_ascii=False))
 
 
         def setup(self):
@@ -138,6 +163,7 @@ def create_server(bind, token, worker, artifacts=None):
             return body
 
         def forward(self):
+            url = None
             started = False
             try:
                 received = self.headers.get("Authorization", "").encode("latin-1")
@@ -146,7 +172,7 @@ def create_server(bind, token, worker, artifacts=None):
                 url = urlsplit(self.path)
                 if url.scheme or url.netloc or url.fragment or not url.path.startswith("/"):
                     raise ServiceError(400, "请求路径无效")
-                if self.command == "GET" and url.path in {"/v1/artifacts", "/v1/artifacts/file"}:
+                if self.command == "GET" and url.path in ARTIFACT_ROUTES:
                     return self.respond_artifact(url)
                 if self.command == "GET":
                     allowed = url.path in READ_ROUTES or JOB_ROUTE.fullmatch(url.path)
@@ -161,6 +187,8 @@ def create_server(bind, token, worker, artifacts=None):
                 with request as response:
                     if response.status == 401:
                         raise ServiceError(502, "下载进程鉴权失败")
+                    if response.status >= 400:
+                        self.log_failure(url, response.status, "worker_response")
                     self.send_response(response.status)
                     for name in RESPONSE_HEADERS:
                         value = response.getheader(name)
@@ -171,13 +199,17 @@ def create_server(bind, token, worker, artifacts=None):
                     while chunk := response.read1(64 * 1024):
                         self.wfile.write(chunk)
             except ClientDisconnected:
+                self.log_failure(url, None, "client_disconnected")
                 self.close_connection = True
             except (ServiceError, ArtifactError) as error:
+                self.log_failure(url, error.status, getattr(error, "reason", str(error)))
                 self.send_json(error.status, str(error))
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError) as error:
+                self.log_failure(url, None if started else 400, "invalid_request", error)
                 if not started:
                     self.send_json(400, "请求格式无效")
-            except (OSError, HTTPException):
+            except (OSError, HTTPException) as error:
+                self.log_failure(url, None if started else 502, "stream_interrupted" if started else "request_io_error", error)
                 if not started:
                     self.send_json(502, "下载进程暂时不可用")
 
