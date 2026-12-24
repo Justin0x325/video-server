@@ -101,6 +101,10 @@ function novelInfo(series) {
   return novel;
 }
 
+function isGenericRecommendation(label) {
+  return /猜你喜欢|更多好剧/.test(String(label || '').replace(/\s/g, ''));
+}
+
 // The SDK returns only the first matching cell. Read every work in the
 // recommendation response, keeping the upstream order and original labels.
 function recommendationItems(cells) {
@@ -109,7 +113,7 @@ function recommendationItems(cells) {
   for (const cell of cells) {
     const cell_title = typeof cell?.cell_name === 'string' ? cell.cell_name.trim() : '';
     // Series seasons are already delivered separately.
-    if (!cell || Number(cell.show_type) === 547 || cell_title.replace(/\s/g, '').includes('猜你喜欢')) continue;
+    if (!cell || Number(cell.show_type) === 547 || isGenericRecommendation(cell_title)) continue;
     for (const rows of [cell.video_data, cell.cell_data]) {
       if (!Array.isArray(rows)) continue;
       for (const row of rows) {
@@ -465,6 +469,7 @@ function createOpenhongguoSource({
 const provider = createOpenhongguoSource();
 module.exports = {
   profilePath,
+  isGenericRecommendation,
   axiosTransport,
   createLazyClient,
   selectStreams,

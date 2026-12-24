@@ -6,6 +6,7 @@ const { constants, lstatSync, linkSync, renameSync } = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { fetchPublicDetails } = require('./public-details');
+const { isGenericRecommendation } = require('./openhongguo-source');
 const { fetchAppEpisodeDetails } = require('./hongguo');
 const { fetchDanmaku, fetchEpisodeComments } = require('./danmaku');
 const { downloadIdName, isIdNamedEpisode } = require('./download-names');
@@ -338,9 +339,12 @@ async function buildSeriesMetadata(options, previous) {
     const novel = Object.assign({}, ...[prior?.novel, series?.novel, result.novel].filter(book => bookId && book?.book_id === bookId));
     document.novel = bookId ? { ...novel, cover_url: coverUrl(novel.cover_url) } : null;
     const saved = prior?.recommendations;
-    const reusable = Array.isArray(saved?.items) && saved.items.length &&
-      saved.items.every(item => !String(item?.cell_title || saved.cell_title).replace(/\s/g, '').includes('猜你喜欢'));
-    document.recommendations = fresh.recommendations ?? (reusable ? saved : null);
+    const retained = Array.isArray(saved?.items) ? saved.items.filter(item =>
+      item?.id && !isGenericRecommendation(item.cell_title || saved.cell_title)) : [];
+    document.recommendations = fresh.recommendations ?? (retained.length ? {
+      cell_title: retained[0].cell_title || saved.cell_title,
+      show_type: retained[0].show_type ?? saved.show_type, items: retained,
+    } : null);
     for (const key of ['related_works', 'album']) {
       const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
       document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);

@@ -92,7 +92,16 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     recommendations: { show_type: 160, cell_title: '猜你喜欢', items: [{ id: next }] } } });
   assert.equal(generic.recommendations, null);
   assert.equal(generic.novel.title, '原著');
+  label = '更多好剧';
+  const cleaned = await readSeriesMetadata({ ...request, previousRelations: {
+    recommendations: { cell_title: '更多好剧', show_type: 401, items: [
+      { id: '111', cell_title: '更多好剧' }, { id: '222', cell_title: '相关作品', show_type: 160 },
+    ] } } });
+  assert.equal(cleaned.recommendations.cell_title, '相关作品');
+  assert.equal(cleaned.recommendations.show_type, 160);
+  assert.deepEqual(cleaned.recommendations.items.map(row => row.id), ['222']);
   extra = [
+    { show_type: 401, cell_name: '更多 好剧', video_data: [{ series_id: next, title: '通用推荐' }] },
     { show_type: 401, cell_name: '相关作品', cell_data: [
       { series_id: next, title: '完全不同的名字' }, { series_id: '999', title: '同名剧' },
     ] },
