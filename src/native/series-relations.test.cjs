@@ -25,7 +25,7 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     await fs.rm(root, { recursive: true, force: true });
   });
   const calls = [];
-  let showSeasons = true, showAlbum = true;
+  let showSeasons = true, showAlbum = true, showType = 160;
   axios.defaults.adapter = async config => {
     const url = new URL(config.url);
     const route = url.pathname;
@@ -34,7 +34,8 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     if (route.includes('device_register')) payload = { new_user: 1, device_id_str: '7100000000000001', install_id_str: '7100000000000002' };
     else if (route.includes('/video_detail/')) payload = { code: 0, data: { video_data: {
       series_id: sid, series_title: '第一季', related_album_id: albumId, is_multi_season: true,
-    } } };
+    }, video_relate_book: { ShowInEpisodeIndex: [3], book_info: { book_id: '7612345678901235', book_name: '原著',
+      creation_status: '0', read_count: '123', tags: '悬疑, 都市', thumb_url: 'https://img.example/book.jpg?secret=1' } } } };
     else if (route.includes('/album_detail/')) payload = showAlbum ? { code: 0, data: { album_data: {
       album_id_str: albumId, album_title: '合集', album_intro: '简介',
       series_list: [{ series_id: sid, season_index: 1 }, { series_id: next, season_index: 2 }],
@@ -43,11 +44,12 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
       ...(showSeasons ? [{ show_type: 547, video_data: [
         { series_id: next, season_index: 2, title: '第二季' }, { series_id: sid, season_index: 1, title: '第一季' },
       ] }] : []),
-      { show_type: 160, cell_name: '相关作品', session_id: 'private-session',
+      { show_type: showType, cell_name: '相关作品', session_id: 'private-session',
         video_data: [{ series_id: '7612345678901234', series_title: '推荐作品', series_cover: 'https://img.example/a.jpg?secret=1' }] },
     ] };
     else payload = { code: 0, data: {} };
-    return { status: 200, headers: {}, data: Buffer.from(JSON.stringify(payload)), config };
+    const json = JSON.stringify(payload).replace('"7612345678901235"', '7612345678901235');
+    return { status: 200, headers: { 'content-encoding': 'gzip' }, data: require('node:zlib').gzipSync(json), config };
   };
   t.mock.method(axios, 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({ loaderData: {
     detail_page: { seriesDetail: { series_id: sid, series_name: '第一季' } },
@@ -55,6 +57,9 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   const request = { source: 'hongguo', seriesId: sid, directory };
   const doc = await readSeriesMetadata(request);
   assert.deepEqual(doc.related_works?.seasons.map(row => row.series_id), [sid, next], JSON.stringify(calls));
+  assert.deepEqual(JSON.parse(JSON.stringify(doc.novel)), { book_id: '7612345678901235', title: '原著',
+    status: 0, reads: 123, tags: ['悬疑', '都市'], show_at_episode: 3, cover_url: 'https://img.example/book.jpg' });
+  assert.equal(doc.recommendations.show_type, 160);
   assert.equal(doc.album.id, albumId);
   assert.equal(doc.album.description, '简介');
   assert.equal(doc.recommendations.items[0].title, '推荐作品');
@@ -77,6 +82,11 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   assert.equal(changed.album, null);
   assert.equal(changed.related_works, null);
   assert.ok(missing.recommendations);
+  showType = 401;
+  const generic = await readSeriesMetadata({ ...request, previousRelations: {
+    recommendations: { cell_title: '更多好剧', items: [{ id: next }] } } });
+  assert.equal(generic.recommendations, null);
+  assert.equal(generic.novel.title, '原著');
   assert.ok(!calls.some(([route]) => route.includes('/search/')));
 });
 
@@ -90,7 +100,7 @@ test('optional SDK failures are isolated and cancellation is propagated', async 
   const result = await provider.relations(sid, { albumId });
   assert.equal(result.seasons, null);
   assert.equal(result.album.id, albumId);
-  assert.deepEqual(result.recommendations.items, []);
+  assert.equal(result.recommendations, null);
   await provider.relations(sid);
   await provider.relations(sid, { albumId: '0' });
   assert.deepEqual(calls, [albumId]);

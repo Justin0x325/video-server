@@ -39,7 +39,7 @@ test('openhongguo returns every episode with numeric playback IDs', async () => 
     async getSeriesBatch([sid]) {
       assert.equal(sid, '7700000000000000001');
       return [{
-        series: { id: sid, title: '完整剧', cover_url: 'https://img.example/cover.jpg', episode_count: 7 },
+        series: { id: sid, title: '完整剧', novel: { book_id: '123456', title: '原著', reads: 0, private: true }, cover_url: 'https://img.example/cover.jpg', episode_count: 7 },
         episodes: Array.from({ length: 7 }, (_, index) => ({
           id: String(7700000000000000100n + BigInt(index)),
           series_id: sid,
@@ -52,6 +52,7 @@ test('openhongguo returns every episode with numeric playback IDs', async () => 
   }) });
   const result = await provider.list('7700000000000000001');
   assert.equal(result.total, 7);
+  assert.deepEqual(result.novel, { book_id: '123456', title: '原著', reads: 0 });
   assert.equal(result.source, 'openhongguo');
   assert.deepEqual(result.episodes.map(item => item.vid_index), [1, 2, 3, 4, 5, 6, 7]);
   assert.ok(result.episodes.every(item => /^\d+$/.test(item.vid) && item.content_type === '1004'));

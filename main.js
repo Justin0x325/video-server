@@ -2079,7 +2079,7 @@ function batchDetail(detail, classification) {
   return {
     series_id: String(detail.series_id), series_title: detail.series_title, cover: detail.cover, total: detail.total,
     episode_count: detail.episode_count, content_type: detail.content_type, web_accessible_episodes: detail.web_accessible_episodes,
-    tags: detail.tags, completion_status: detail.completion_status, related_album_id: detail.related_album_id,
+    tags: detail.tags, completion_status: detail.completion_status, related_album_id: detail.related_album_id, novel: detail.novel,
     classification,
     ...(detail.metadataOnly && { metadataOnly: true }),
     episodes: (detail.episodes || []).map(ep => ({

@@ -151,7 +151,8 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 实时 `/v1/series` 和整剧 `_metadata.json` 共用以下顶层字段。分集 JSON 不变，不会自动采集关联作品。
 
-- `recommendations` 来自 OpenHongguo 的 `seriesRecommend`，保留栏目名 `cell_title` 和上游顺序的 `items`，每项用字符串 `id` 标识节目。栏目可能是“更多好剧”，不能据此判定续作。
+- `novel` 复用 OpenHongguo 目录及系列查询中的原著信息，不另发请求。只公开关联书号时提供字符串 `book_id`，上游有详情时可含 `title`、`short_title`、`status`（0 完结、1 连载、3 今日更新）、`tags`、`reads`、`cover_url` 和 `show_at_episode`。同一书号可保留已有字段，书号变化时不沿用旧书资料。
+- `recommendations` 来自 OpenHongguo 的 `seriesRecommend`，仅接受可核对到 `show_type=160` 的作品。保留栏目名 `cell_title` 和上游顺序的 `items`，每项用字符串 `id` 标识节目。仅返回首批，无法保证与官网加载更多后的结果一致。过滤类型 401 等通用推荐，刷新时不再沿用缺少栏目类型的旧推荐。
 - `related_works.seasons` 来自 `seasons` 的官方系列列表或合集，包含本季。按 `series_id` 区分节目，`index` 为季序号。取其他季时排除当前节目 ID。禁止按标题搜索推断系列关系。
 - `album` 来自 `getAlbum`，包含合集 ID、标题、简介、封面、季数和 `seasons`。仅在有合集 ID 时查询，已由系列查询取得的合集直接复用。
 

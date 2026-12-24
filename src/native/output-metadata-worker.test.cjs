@@ -640,7 +640,7 @@ test('web token metadata verifies the player page and never submits tokens to nu
 test('programme JSON includes independent relations and retains valid sections across partial refresh', async t => {
   const runtime = await setup(t, { comments: assert.fail, danmaku: assert.fail });
   const albumId = '7123456789012345';
-  const detail = { series_id: sid, related_album_id: albumId, episodes: [{ vid, vid_index: 1 }] };
+  const detail = { series_id: sid, related_album_id: albumId, novel: { book_id: '123456' }, episodes: [{ vid, vid_index: 1 }] };
   const series = { source: 'hongguo', episodeId: '', detail };
   const collection = { id: albumId, seasons: [{ series_id: sid, index: 1 }, { series_id: secondVid, index: 2 }] };
   const requests = [];
@@ -648,8 +648,8 @@ test('programme JSON includes independent relations and retains valid sections a
     requests.push([id, options.albumId]);
     return requests.length === 1
       ? { albumId, seasons: collection, album: { ...collection, description: '合集简介' },
-        recommendations: { cell_title: '更多好剧', items: [{ id: '123456', title: '推荐' }] } }
-      : { albumId, seasons: null, album: null, recommendations: { items: [{ id: '654321', title: '新推荐' }] } };
+        recommendations: { show_type: 160, cell_title: '相关作品', items: [{ id: '123456', title: '推荐' }] } }
+      : { albumId, seasons: null, album: null, recommendations: { show_type: 160, items: [{ id: '654321', title: '新推荐' }] } };
   });
   t.mock.method(require('axios'), 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
     loaderData: { detail_page: { seriesDetail: { series_id: sid, series_name: '第一季' } } },
@@ -660,7 +660,8 @@ test('programme JSON includes independent relations and retains valid sections a
   const first = JSON.parse(await fs.readFile(file));
   assert.equal(first.related_works.seasons[1].series_id, secondVid);
   assert.equal(first.album.description, '合集简介');
-  assert.equal(first.recommendations.cell_title, '更多好剧');
+  assert.equal(first.recommendations.cell_title, '相关作品');
+  assert.equal(first.novel.book_id, '123456');
   assert.deepEqual(requests, [[sid, albumId]]);
   runtime.plan('reuse', ['base'], [series]);
   await until(() => runtime.tasks('reuse').metadata.completed === 1);

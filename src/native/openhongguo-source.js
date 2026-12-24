@@ -2,6 +2,7 @@
 'use strict';
 
 const os = require('node:os');
+const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const axios = require('axios');
@@ -82,11 +83,65 @@ function runSdkCall(operation, signal, relations) {
   return withAbort(pending, signal);
 }
 
+function novelInfo(series) {
+  const value = series.novel;
+  const valid = id => typeof id === 'string' && /^[1-9]\d{0,29}$/.test(id);
+  const id = valid(series.related_novel_book_id) ? series.related_novel_book_id : value?.book_id;
+  if (!valid(id)) return null;
+  if (value?.book_id !== id) return { book_id: id };
+  const { title, short_title, status, tags, reads, show_at_episode, cover_url } = value;
+  const novel = { book_id: id };
+  if (typeof title === 'string' && title.trim()) novel.title = title.trim();
+  if (typeof short_title === 'string' && short_title.trim()) novel.short_title = short_title.trim();
+  if (Number.isInteger(status) && status >= 0) novel.status = status;
+  if (Array.isArray(tags)) novel.tags = tags.filter(tag => typeof tag === 'string');
+  if (Number.isSafeInteger(reads) && reads >= 0) novel.reads = reads;
+  if (Number.isSafeInteger(show_at_episode) && show_at_episode > 0) novel.show_at_episode = show_at_episode;
+  if (typeof cover_url === 'string') novel.cover_url = cover_url;
+  return novel;
+}
+
+// seasons() hides the detail it fetched, and seriesRecommend() drops show_type.
+// Read these fields from the same responses without changing the SDK's input.
+function inspectRelation(trace, route, body) {
+  const detail = route === '/novel/player/video_detail/v1/';
+  if (!detail && !(trace.recommending && route === '/reading/bookapi/plan/v1/')) return;
+  try {
+    const bytes = body[0] === 31 && body[1] === 139 ? gunzipSync(body, { maxOutputLength: 8 * 1024 * 1024 }) : body;
+    const { code, data } = JSON.parse(bytes.toString(), (_, value, context) =>
+      typeof value === 'number' && !Number.isSafeInteger(value) ? context.source : value);
+    if (Number(code ?? 0) !== 0) return;
+    if (!detail) {
+      trace.relatedIds = new Set();
+      for (const cell of data) {
+        if (cell?.show_type !== 160) continue;
+        for (const rows of [cell.video_data, cell.cell_data]) {
+          if (!Array.isArray(rows)) continue;
+          for (const row of rows) trace.relatedIds.add(String(row?.series_id_str || row?.series_id || row?.vid));
+        }
+      }
+      return;
+    }
+    const video = data.video_data;
+    if (String(video.series_id_str || video.series_id) !== trace.seriesId) return;
+    const book = data.video_relate_book?.book_info;
+    trace.novel = novelInfo({
+      related_novel_book_id: String(video.related_novel_book_id ?? ''),
+      novel: book && {
+        book_id: String(book.book_id), title: book.book_name, short_title: book.book_short_name,
+        status: Number(book.creation_status ?? -1), reads: book.read_count == null ? undefined : Number(book.read_count),
+        tags: book.tags?.split(',').map(tag => tag.trim()).filter(Boolean),
+        cover_url: book.thumb_url, show_at_episode: data.video_relate_book.ShowInEpisodeIndex?.[0],
+      },
+    });
+  } catch { /* Optional fields must not break the SDK's own response handling. */ }
+}
+
 function axiosTransport({ request = axios, timeout = 15000 } = {}) {
   return async req => {
+    const route = req.relations && new URL(req.url).pathname;
     let metadata = false;
-    if (req.relations) {
-      const route = new URL(req.url).pathname;
+    if (route) {
       // seasons() can silently fall back to matching titles. Only accept explicit upstream links.
       if (route.startsWith('/reading/bookapi/search/')) {
         req.relations.searchBlocked = true;
@@ -136,11 +191,13 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
         headers[name] = Array.isArray(raw) ? String(raw[0]) : String(raw);
       }
     }
+    const body = Buffer.from(response.data || []);
+    if (metadata && response.status === 200) inspectRelation(req.relations, route, body);
     return {
       status: Number(response.status) || 0,
       headers,
       cookies,
-      body: new Uint8Array(Buffer.from(response.data || [])),
+      body: new Uint8Array(body),
     };
   };
 }
@@ -341,6 +398,7 @@ function createOpenhongguoSource({
       series_id: sid,
       series_title: series.title || '未命名短剧',
       cover: seriesCover || (episodes[0] && episodes[0].cover) || '',
+      novel: novelInfo(series),
       description: series.description || '',
       content_type: topContentType,
       ...(/^[1-9]\d{0,29}$/.test(series.related_album_id) && { related_album_id: series.related_album_id }),
@@ -352,7 +410,7 @@ function createOpenhongguoSource({
   }
 
   async function relations(seriesId, { albumId, signal = requestContext()?.signal } = {}) {
-    const trace = {};
+    const trace = { seriesId };
     async function optional(query) {
       const budget = boundedSignal(signal, 5000);
       try {
@@ -376,9 +434,12 @@ function createOpenhongguoSource({
     } else if (id) {
       album = await optional(client => client.getAlbum(id));
     }
-    const recommendations = await optional(client => client.seriesRecommend(seriesId));
+    trace.recommending = true;
+    const cell = await optional(client => client.seriesRecommend(seriesId));
+    const items = cell?.items?.filter(item => trace.relatedIds?.has(item.id));
+    const recommendations = items?.length ? { show_type: 160, cell_title: cell.cell_title, items } : null;
     throwIfAborted(signal);
-    return { recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };
+    return { novel: trace.novel, recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };
   }
 
   return { resolve, list, relations };

@@ -167,7 +167,8 @@ class ServiceTest(unittest.TestCase):
                 series_file = root / "series.json"
                 series_file.write_text(json.dumps({"kind": "series", "source": "hongguo", "series_id": sid,
                                                    "schema_version": 2, "public": {"status": "available"},
-                                                   "recommendations": {"items": [{"id": "123456"}]},
+                                                   "novel": {"book_id": "7621200213801176126", "title": "测试原著"},
+                                                   "recommendations": {"show_type": 160, "items": [{"id": "123456"}]},
                                                    "related_works": {"seasons": [{"series_id": sid, "index": 1}]},
                                                    "album": {"id": "456789", "seasons": [{"series_id": sid}]},
                                                    "episodes": [{"episode_id": episode_id, "index": 1}]}))

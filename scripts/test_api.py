@@ -166,6 +166,10 @@ def json_checks(endpoint, data, query, submitted):
         require(type(data.get("schema_version")) is int, "缺少 JSON 版本")
         if kind == "series":
             require(isinstance(data.get("episodes"), list), "缺少分集列表")
+            novel = data.get("novel")
+            if novel is not None:
+                require(isinstance(novel, dict) and isinstance(novel.get("book_id"), str)
+                        and novel["book_id"].isdigit(), "原著 ID 无效")
             for section, key, identity in (("recommendations", "items", "id"), ("related_works", "seasons", "series_id"),
                                            ("album", "seasons", "series_id")):
                 value = data.get(section)

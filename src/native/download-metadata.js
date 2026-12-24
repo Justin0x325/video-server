@@ -251,7 +251,8 @@ function seriesRelations(seriesId, result, coverUrl) {
   const validId = id => typeof id === 'string' && /^\d{1,30}$/.test(id);
   const { recommendations, seasons, album, albumId } = result;
   const items = recommendations?.items;
-  const recommended = Array.isArray(items) ? {
+  const recommended = recommendations?.show_type === 160 && Array.isArray(items) ? {
+    show_type: 160,
     cell_title: recommendations.cell_title,
     items: items.filter(item => validId(item?.id)).map(item => ({
       id: item.id, title: item.title, description: item.description, cover_url: coverUrl(item.cover_url),
@@ -332,8 +333,13 @@ async function buildSeriesMetadata(options, previous) {
       albumId: series?.related_album_id, signal: options.signal,
     });
     const fresh = seriesRelations(seriesId, result, coverUrl);
-    for (const key of ['recommendations', 'related_works', 'album']) {
-      const changedAlbum = key !== 'recommendations' && result.albumId && prior?.[key]?.id !== result.albumId;
+    const bookId = result.novel?.book_id || series?.novel?.book_id || prior?.novel?.book_id;
+    const novel = Object.assign({}, ...[prior?.novel, series?.novel, result.novel].filter(book => bookId && book?.book_id === bookId));
+    document.novel = bookId ? { ...novel, cover_url: coverUrl(novel.cover_url) } : null;
+    document.recommendations = fresh.recommendations ??
+      (prior?.recommendations?.show_type === 160 ? prior.recommendations : null);
+    for (const key of ['related_works', 'album']) {
+      const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
       document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);
     }
   }
