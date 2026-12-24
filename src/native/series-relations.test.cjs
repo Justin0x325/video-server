@@ -25,7 +25,7 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     await fs.rm(root, { recursive: true, force: true });
   });
   const calls = [];
-  let showSeasons = true, showAlbum = true, showType = 160;
+  let showSeasons = true, showAlbum = true, showType = 160, label = '相关作品', extra = [];
   axios.defaults.adapter = async config => {
     const url = new URL(config.url);
     const route = url.pathname;
@@ -44,8 +44,9 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
       ...(showSeasons ? [{ show_type: 547, video_data: [
         { series_id: next, season_index: 2, title: '第二季' }, { series_id: sid, season_index: 1, title: '第一季' },
       ] }] : []),
-      { show_type: showType, cell_name: '相关作品', session_id: 'private-session',
+      { show_type: showType, cell_name: label, session_id: 'private-session',
         video_data: [{ series_id: '7612345678901234', series_title: '推荐作品', series_cover: 'https://img.example/a.jpg?secret=1' }] },
+      ...extra,
     ] };
     else payload = { code: 0, data: {} };
     const json = JSON.stringify(payload).replace('"7612345678901235"', '7612345678901235');
@@ -83,10 +84,28 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   assert.equal(changed.related_works, null);
   assert.ok(missing.recommendations);
   showType = 401;
+  const related = await readSeriesMetadata(request);
+  assert.equal(related.recommendations.show_type, 401);
+  assert.equal(related.recommendations.items[0].title, '推荐作品');
+  label = '猜 你 喜 欢';
   const generic = await readSeriesMetadata({ ...request, previousRelations: {
-    recommendations: { cell_title: '更多好剧', items: [{ id: next }] } } });
+    recommendations: { show_type: 160, cell_title: '猜你喜欢', items: [{ id: next }] } } });
   assert.equal(generic.recommendations, null);
   assert.equal(generic.novel.title, '原著');
+  extra = [
+    { show_type: 401, cell_name: '相关作品', cell_data: [
+      { series_id: next, title: '完全不同的名字' }, { series_id: '999', title: '同名剧' },
+    ] },
+    { show_type: 160, cell_name: '猜你喜欢', video_data: [{ series_id: '123', title: '第一季' }] },
+    { show_type: 160, cell_name: '相似 IP', video_data: [
+      { series_id: next, title: '重复出现' }, { series_id_str: '888', title: '同名剧' },
+    ], cell_data: [{ series_id: '777', title: '番外' }] },
+  ];
+  const multiple = await readSeriesMetadata(request);
+  assert.deepEqual(multiple.recommendations.items.map(row => [row.id, row.title, row.cell_title]), [
+    [next, '完全不同的名字', '相关作品'], ['999', '同名剧', '相关作品'],
+    ['888', '同名剧', '相似 IP'], ['777', '番外', '相似 IP'],
+  ]);
   assert.ok(!calls.some(([route]) => route.includes('/search/')));
 });
 

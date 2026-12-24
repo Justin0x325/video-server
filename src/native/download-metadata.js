@@ -251,10 +251,11 @@ function seriesRelations(seriesId, result, coverUrl) {
   const validId = id => typeof id === 'string' && /^\d{1,30}$/.test(id);
   const { recommendations, seasons, album, albumId } = result;
   const items = recommendations?.items;
-  const recommended = recommendations?.show_type === 160 && Array.isArray(items) ? {
-    show_type: 160,
+  const recommended = Array.isArray(items) ? {
+    show_type: recommendations.show_type,
     cell_title: recommendations.cell_title,
     items: items.filter(item => validId(item?.id)).map(item => ({
+      show_type: item.show_type, cell_title: item.cell_title,
       id: item.id, title: item.title, description: item.description, cover_url: coverUrl(item.cover_url),
       episode_count: item.episode_count, author: item.author, category: item.category, words: item.words,
     })),
@@ -336,8 +337,10 @@ async function buildSeriesMetadata(options, previous) {
     const bookId = result.novel?.book_id || series?.novel?.book_id || prior?.novel?.book_id;
     const novel = Object.assign({}, ...[prior?.novel, series?.novel, result.novel].filter(book => bookId && book?.book_id === bookId));
     document.novel = bookId ? { ...novel, cover_url: coverUrl(novel.cover_url) } : null;
-    document.recommendations = fresh.recommendations ??
-      (prior?.recommendations?.show_type === 160 ? prior.recommendations : null);
+    const saved = prior?.recommendations;
+    const reusable = Array.isArray(saved?.items) && saved.items.length &&
+      saved.items.every(item => !String(item?.cell_title || saved.cell_title).replace(/\s/g, '').includes('猜你喜欢'));
+    document.recommendations = fresh.recommendations ?? (reusable ? saved : null);
     for (const key of ['related_works', 'album']) {
       const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
       document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);

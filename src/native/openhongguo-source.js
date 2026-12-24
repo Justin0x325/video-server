@@ -101,6 +101,31 @@ function novelInfo(series) {
   return novel;
 }
 
+// The SDK returns only the first matching cell. Read every work in the
+// recommendation response, keeping the upstream order and original labels.
+function recommendationItems(cells) {
+  const items = [];
+  const seen = new Set();
+  for (const cell of cells) {
+    const cell_title = typeof cell?.cell_name === 'string' ? cell.cell_name.trim() : '';
+    // Series seasons are already delivered separately.
+    if (!cell || Number(cell.show_type) === 547 || cell_title.replace(/\s/g, '').includes('猜你喜欢')) continue;
+    for (const rows of [cell.video_data, cell.cell_data]) {
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const id = String(row?.series_id_str || row?.series_id || row?.vid || '');
+        const title = row?.series_title || row?.title;
+        if (!/^[1-9]\d{0,29}$/.test(id) || seen.has(id) || typeof title !== 'string' || !title.trim()) continue;
+        seen.add(id);
+        items.push({ id, title, show_type: cell.show_type, cell_title, description: row.series_intro,
+          cover_url: row.series_cover || row.cover, episode_count: row.episode_cnt });
+      }
+    }
+  }
+  if (!items.length) return null;
+  return { show_type: items[0].show_type, cell_title: items[0].cell_title, items };
+}
+
 // seasons() hides the detail it fetched, and seriesRecommend() drops show_type.
 // Read these fields from the same responses without changing the SDK's input.
 function inspectRelation(trace, route, body) {
@@ -112,14 +137,7 @@ function inspectRelation(trace, route, body) {
       typeof value === 'number' && !Number.isSafeInteger(value) ? context.source : value);
     if (Number(code ?? 0) !== 0) return;
     if (!detail) {
-      trace.relatedIds = new Set();
-      for (const cell of data) {
-        if (cell?.show_type !== 160) continue;
-        for (const rows of [cell.video_data, cell.cell_data]) {
-          if (!Array.isArray(rows)) continue;
-          for (const row of rows) trace.relatedIds.add(String(row?.series_id_str || row?.series_id || row?.vid));
-        }
-      }
+      trace.recommendations = recommendationItems(data);
       return;
     }
     const video = data.video_data;
@@ -436,8 +454,7 @@ function createOpenhongguoSource({
     }
     trace.recommending = true;
     const cell = await optional(client => client.seriesRecommend(seriesId));
-    const items = cell?.items?.filter(item => trace.relatedIds?.has(item.id));
-    const recommendations = items?.length ? { show_type: 160, cell_title: cell.cell_title, items } : null;
+    const recommendations = cell ? trace.recommendations ?? null : null;
     throwIfAborted(signal);
     return { novel: trace.novel, recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };
   }
