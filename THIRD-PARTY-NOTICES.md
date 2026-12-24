@@ -5,7 +5,7 @@
 | 组件 | 许可证 | 来源 |
 | --- | --- | --- |
 | axios 1.20.0 | MIT | [axios](https://github.com/axios/axios) |
-| openhongguo 0.4.1 | Apache-2.0 | [beilunyang/openhongguo](https://github.com/beilunyang/openhongguo) |
+| openhongguo 0.4.2 | Apache-2.0 | [beilunyang/openhongguo](https://github.com/beilunyang/openhongguo) |
 
 依赖树和完整性摘要见 [package-lock.json](package-lock.json)。各依赖随 npm 包提供各自的版权和许可文本。openhongguo 的 npm 包包含 WASM 版 Go SDK，相关 Apache-2.0 和 Go 许可证随包提供。
 
