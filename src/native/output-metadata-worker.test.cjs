@@ -675,7 +675,8 @@ test('programme JSON includes independent relations and retains valid sections a
     requests.push([id, options.albumId]);
     return requests.length === 1
       ? { albumId, seasons: collection, album: { ...collection, description: '合集简介' },
-        recommendations: { show_type: 160, cell_title: '相关作品', items: [{ id: '123456', title: '推荐' }] } }
+        recommendations: { show_type: 160, cell_title: '相关作品', items: [
+          { id: secondVid, title: '同系列' }, { id: '123456', title: '推荐' }] } }
       : { albumId, seasons: null, album: null, recommendations: { show_type: 160, items: [{ id: '654321', title: '新推荐' }] } };
   });
   t.mock.method(require('axios'), 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
@@ -689,6 +690,7 @@ test('programme JSON includes independent relations and retains valid sections a
   assert.equal(first.related_works.description, '合集简介');
   assert.ok(!Object.hasOwn(first, 'album'));
   assert.equal(first.recommendations.cell_title, '相关作品');
+  assert.deepEqual(first.recommendations.items.map(row => row.id), ['123456']);
   assert.equal(first.novel.book_id, '123456');
   assert.deepEqual(requests, [[sid, albumId]]);
   runtime.plan('reuse', ['base'], [series]);

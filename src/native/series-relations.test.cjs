@@ -227,6 +227,34 @@ test('official works merge by programme ID, including legacy snapshots and separ
   assert.equal((await read()).related_works, null);
 });
 
+test('official membership takes precedence over web, SDK and saved recommendations by ID alone', async t => {
+  const extra = '7609630308928867355';
+  const group = id => ({ id: albumId, seasons: [{ series_id: sid }, { series_id: id }] });
+  const works = { seasons: group(next), album: group(extra), albumId };
+  let result = works;
+  let ids = ['333', next, extra, '111'];
+  let complete = true;
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => result);
+  t.mock.method(axios, 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
+    loaderData: { detail_page: { seriesDetail: { series_id: sid }, recommendations: {
+      relatedDramas: ids.map(series_id => ({ series_id, series_name: '同名剧' })),
+      hasMoreRelatedDramas: complete ? false : undefined,
+    } } },
+  }) }));
+  const read = previousRelations => readSeriesMetadata({ source: 'hongguo', seriesId: sid, directory, refresh: true, previousRelations });
+  const doc = await read();
+  assert.deepEqual(doc.related_works.seasons.map(row => row.series_id), [sid, next, extra]);
+  assert.deepEqual(doc.recommendations.items.map(row => row.id), ['333', '111']);
+  ids = [next, extra];
+  assert.deepEqual((await read(doc)).recommendations.items, []);
+  complete = false;
+  result = { recommendations: { items: [{ id: extra }, { id: '444' }] } };
+  const prior = { ...doc, recommendations: { ...doc.recommendations, items: [{ id: next }, ...doc.recommendations.items] } };
+  assert.deepEqual((await read(prior)).recommendations.items.map(row => row.id), ['333', '111', '444']);
+  assert.equal(prior.recommendations.items.length, 3);
+  assert.deepEqual((await read()).recommendations.items.map(row => row.id), [next, extra, '444']);
+});
+
 test('only explicit end suppresses SDK recommendations, including a confirmed empty list', async t => {
   const flags = [], exclude = [];
   const card = series_id => ({ series_id, series_name: '作品' });

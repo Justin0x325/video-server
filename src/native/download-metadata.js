@@ -441,6 +441,15 @@ async function buildSeriesMetadata(options, previous) {
       }
       document.recommendations = { ...preferred, items };
     } else document.recommendations = sdkRecommendations ?? preserved;
+    // Filter after all fallbacks so saved or supplemental cards cannot reintroduce official works.
+    if (document.recommendations && document.related_works) {
+      const official = new Set(document.related_works.seasons.map(row => row.series_id));
+      const recommendations = document.recommendations;
+      const items = recommendations.items.filter(row => !official.has(row.id));
+      document.recommendations = { ...recommendations, items,
+        cell_title: items[0]?.cell_title ?? recommendations.cell_title,
+        show_type: items[0]?.show_type ?? recommendations.show_type };
+    }
   }
   const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
   const unchanged = publicCurrent && Object.entries(document).every(([key, value]) =>
