@@ -433,6 +433,22 @@ class ServiceTest(unittest.TestCase):
 
 
 class ApiConsoleTest(unittest.TestCase):
+    def test_series_groups_reference_unique_programmes(self):
+        endpoint = test_api.BY_NAME["series"]
+        members = [{"series_id": "123456", "index": 1}]
+        rows = [{"series_id": "123456"}, {"series_id": "234567"}]
+        data = {"kind": "series", "series_id": "123456", "schema_version": 2, "episodes": [],
+                "related_works": {"seasons": rows, "groups": [{"id": "111", "members": members}]}}
+        query = {"seriesId": "123456"}
+        test_api.json_checks(endpoint, data, query, None)
+        members.append({"series_id": "999999"})
+        with self.assertRaisesRegex(ValueError, "分组成员无效"):
+            test_api.json_checks(endpoint, data, query, None)
+        members.pop()
+        rows.append(rows[0])
+        with self.assertRaisesRegex(ValueError, "重复节目"):
+            test_api.json_checks(endpoint, data, query, None)
+
     def test_single_command_shows_proxy_route_and_expected_auth_failure(self):
         with running(create_server(("127.0.0.1", 0), "front-test", Worker(0, "worker-test"))) as port:
             with redirect_stdout(StringIO()) as output:

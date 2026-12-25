@@ -686,7 +686,8 @@ test('programme JSON includes independent relations and retains valid sections a
   const file = path.join(runtime.root, runtime.key('metadata', '').relative_path);
   const first = JSON.parse(await fs.readFile(file));
   assert.equal(first.related_works.seasons[1].series_id, secondVid);
-  assert.equal(first.album.description, '合集简介');
+  assert.equal(first.related_works.description, '合集简介');
+  assert.ok(!Object.hasOwn(first, 'album'));
   assert.equal(first.recommendations.cell_title, '相关作品');
   assert.equal(first.novel.book_id, '123456');
   assert.deepEqual(requests, [[sid, albumId]]);
@@ -699,6 +700,6 @@ test('programme JSON includes independent relations and retains valid sections a
   const second = JSON.parse(await fs.readFile(file));
   assert.equal(second.recommendations.items[0].id, '654321');
   assert.deepEqual(second.related_works, first.related_works);
-  assert.deepEqual(second.album, first.album);
+  assert.ok(!Object.hasOwn(second, 'album'));
   assert.equal(requests.length, 2);
 });

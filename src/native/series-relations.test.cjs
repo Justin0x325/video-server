@@ -61,8 +61,9 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   assert.deepEqual(JSON.parse(JSON.stringify(doc.novel)), { book_id: '7612345678901235', title: '原著',
     status: 0, reads: 123, tags: ['悬疑', '都市'], show_at_episode: 3, cover_url: 'https://img.example/book.jpg' });
   assert.equal(doc.recommendations.show_type, 160);
-  assert.equal(doc.album.id, albumId);
-  assert.equal(doc.album.description, '简介');
+  assert.equal(doc.related_works.id, albumId);
+  assert.ok(!Object.hasOwn(doc, 'album'));
+  assert.equal(doc.related_works.description, '简介');
   assert.equal(doc.recommendations.items[0].title, '推荐作品');
   assert.doesNotMatch(JSON.stringify(doc), /private-session|secret=/);
   assert.deepEqual(calls.filter(([route]) => !route.includes('device_register')).map(([, q]) => q),
@@ -72,15 +73,15 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   showSeasons = false;
   const fallback = await readSeriesMetadata(request);
   assert.equal(fallback.related_works.seasons[1].series_id, next);
-  assert.equal(fallback.album.description, '简介');
+  assert.equal(fallback.related_works.description, '简介');
   assert.equal(calls.filter(([route]) => route.includes('/album_detail/')).length, 1);
   showAlbum = false;
   const missing = await readSeriesMetadata(request);
   assert.equal(missing.related_works, null);
-  assert.equal(missing.album, null);
+  assert.ok(!Object.hasOwn(missing, 'album'));
   const changed = await readSeriesMetadata({ ...request, previousRelations: doc,
     directory: { ...directory, related_album_id: '7711111111111111' } });
-  assert.equal(changed.album, null);
+  assert.ok(!Object.hasOwn(changed, 'album'));
   assert.equal(changed.related_works, null);
   assert.ok(missing.recommendations);
   showType = 401;
@@ -103,7 +104,7 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   extra = [
     { show_type: 401, cell_name: '更多 好剧', video_data: [{ series_id: next, title: '通用推荐' }] },
     { show_type: 401, cell_name: '相关作品', cell_data: [
-      { series_id: next, title: '完全不同的名字' }, { series_id: '999', title: '同名剧' },
+      { series_id: sid, title: '本剧' }, { series_id: next, title: '完全不同的名字' }, { series_id: '999', title: '同名剧' },
     ] },
     { show_type: 160, cell_name: '猜你喜欢', video_data: [{ series_id: '123', title: '第一季' }] },
     { show_type: 160, cell_name: '相似 IP', video_data: [
@@ -120,16 +121,18 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
 
 test('optional SDK failures are isolated and cancellation is propagated', async () => {
   const calls = [];
+  let recommended = 0;
   const provider = createOpenhongguoSource({ getClient: async () => ({
     seasons: async () => { throw new Error('not available'); },
     getAlbum: async id => { calls.push(id); return { id }; },
-    seriesRecommend: async () => ({ items: [] }),
+    seriesRecommend: async () => { recommended++; return { items: [] }; },
   }) });
   const result = await provider.relations(sid, { albumId });
   assert.equal(result.seasons, null);
   assert.equal(result.album.id, albumId);
   assert.equal(result.recommendations, null);
-  await provider.relations(sid);
+  await provider.relations(sid, { includeRecommendations: false });
+  assert.equal(recommended, 1);
   await provider.relations(sid, { albumId: '0' });
   assert.deepEqual(calls, [albumId]);
   await assert.rejects(provider.relations(sid, { signal: AbortSignal.abort() }), { code: 'ERR_CANCELED' });
@@ -157,7 +160,7 @@ test('programme recommendations follow the official related works order and reta
       assert.equal(options.hgQueue, 'metadata');
       assert.equal(options.maxRedirects, 0);
       if (fail) throw new Error('fixture secondary response unavailable');
-      return { data: JSON.stringify({ relatedDramas: [initial[0], additional, { series_id: id, series_name: '本剧' }] }) };
+      return { data: JSON.stringify({ hasMoreRelatedDramas: false, relatedDramas: [initial[0], additional, { series_id: id, series_name: '本剧' }] }) };
     }
     assert.equal(route.pathname, '/detail');
     const encode = value => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
@@ -182,4 +185,79 @@ test('programme recommendations follow the official related works order and reta
   const short = await readSeriesMetadata({ ...request, previousRelations: doc });
   assert.deepEqual(short.recommendations.items.map(row => row.id), initial.map(row => row.series_id));
   assert.equal(requests.length, 2);
+});
+
+test('official works merge by programme ID, including legacy snapshots and separate official groups', async t => {
+  const extra = '7609630308928867355';
+  const season = { id: albumId, title: '系列', seasons: [
+    { series_id: sid, index: 1, title: '第一季', episode_count: 0 }, { series_id: next, index: 2 },
+  ] };
+  const album = { id: albumId, description: '简介', cover_url: 'https://img.example/cover.jpg?tracking=1',
+    seasons: [{ series_id: sid, index: 3, episode_count: 4 }, { series_id: extra, index: 4 }] };
+  let result = { seasons: season, album, albumId };
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async () => result);
+  t.mock.method(axios, 'get', async () => ({ data: 'window._ROUTER_DATA=' + JSON.stringify({
+    loaderData: { detail_page: { seriesDetail: { series_id: sid } } },
+  }) }));
+  const read = previousRelations => readSeriesMetadata({ source: 'hongguo', seriesId: sid, directory, refresh: true, previousRelations });
+  const doc = await read();
+  assert.equal(doc.related_works.description, '简介');
+  assert.equal(doc.related_works.cover_url, 'https://img.example/cover.jpg');
+  assert.equal(doc.related_works.season_count, 3);
+  assert.equal(doc.related_works.seasons[0].episode_count, 0);
+  assert.deepEqual(doc.related_works.seasons.map(x => x.series_id), [sid, next, extra]);
+  assert.ok(!Object.hasOwn(doc, 'album'));
+  result = { albumId };
+  const old = await read({ related_works: season, album });
+  assert.deepEqual(old.related_works, doc.related_works);
+  result = { seasons: season, albumId };
+  assert.deepEqual((await read(doc)).related_works, doc.related_works);
+  result = { seasons: { ...season, id: '888' }, albumId, album };
+  const separate = await read();
+  assert.deepEqual(separate.related_works.groups.map(g => g.id), ['888', albumId]);
+  assert.deepEqual(separate.related_works.groups.map(g => g.members[0].index), [1, 3]);
+  assert.equal(separate.related_works.seasons.length, 3);
+  result = { albumId };
+  assert.deepEqual((await read(separate)).related_works, separate.related_works);
+  result = { albumId: '999' };
+  assert.equal((await read(separate)).related_works, null);
+  result = { albumId, album: { ...album, id: '777' } };
+  assert.equal((await read()).related_works, null);
+  result = { albumId, album: { ...album, seasons: [{ series_id: extra }] } };
+  assert.equal((await read()).related_works, null);
+});
+
+test('only explicit end suppresses SDK recommendations, including a confirmed empty list', async t => {
+  const flags = [], exclude = [];
+  const card = series_id => ({ series_id, series_name: '作品' });
+  let first, pages;
+  t.mock.method(require('./openhongguo-source'), 'fetchSeriesRelations', async (_, options) => {
+    flags.push(options.includeRecommendations);
+    return { recommendations: { items: [{ id: '999', title: '推荐' }] } };
+  });
+  t.mock.method(axios, 'get', async url => {
+    const link = new URL(url);
+    if (link.pathname === '/api/detail/related-works') {
+      exclude.push(link.searchParams.get('exclude_ids'));
+      return { data: pages.shift() };
+    }
+    return { data: 'window._ROUTER_DATA=' + JSON.stringify({
+      loaderData: { detail_page: { seriesDetail: { series_id: sid }, recommendations: first } },
+    }) };
+  });
+  async function read(rows, more, ...rest) {
+    first = { relatedDramas: rows.map(card), hasMoreRelatedDramas: more };
+    pages = rest;
+    const doc = await readSeriesMetadata({ source: 'hongguo', seriesId: sid, directory, refresh: true });
+    return doc.recommendations.items.map(row => row.id);
+  }
+  assert.deepEqual(await read([], false), []);
+  assert.deepEqual(await read(['1'], true, { relatedDramas: [card('2')], hasMoreRelatedDramas: true },
+    { relatedDramas: [card('3')], hasMoreRelatedDramas: false }), ['1', '2', '3']);
+  assert.deepEqual(exclude, ['1', '1,2']);
+  assert.deepEqual(await read(['1'], true, { relatedDramas: [card('2')] }), ['1', '2', '999']);
+  assert.deepEqual(await read(['1'], true, { relatedDramas: [card('1')], hasMoreRelatedDramas: true }), ['1', '999']);
+  assert.deepEqual(await read(['1', 'bad'], false), ['1', '999']);
+  assert.deepEqual(flags, [false, false, true, true, true]);
+  assert.equal(exclude.length, 4);
 });

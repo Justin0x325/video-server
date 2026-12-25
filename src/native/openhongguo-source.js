@@ -107,9 +107,9 @@ function isGenericRecommendation(label) {
 
 // The SDK returns only the first matching cell. Read every work in the
 // recommendation response, keeping the upstream order and original labels.
-function recommendationItems(cells) {
+function recommendationItems(cells, seriesId) {
   const items = [];
-  const seen = new Set();
+  const seen = new Set([seriesId]);
   for (const cell of cells) {
     const cell_title = typeof cell?.cell_name === 'string' ? cell.cell_name.trim() : '';
     // Series seasons are already delivered separately.
@@ -141,7 +141,7 @@ function inspectRelation(trace, route, body) {
       typeof value === 'number' && !Number.isSafeInteger(value) ? context.source : value);
     if (Number(code ?? 0) !== 0) return;
     if (!detail) {
-      trace.recommendations = recommendationItems(data);
+      trace.recommendations = recommendationItems(data, trace.seriesId);
       return;
     }
     const video = data.video_data;
@@ -462,7 +462,7 @@ function createOpenhongguoSource({
     }
   }
 
-  async function relations(seriesId, { albumId, signal = requestContext()?.signal } = {}) {
+  async function relations(seriesId, { albumId, includeRecommendations = true, signal = requestContext()?.signal } = {}) {
     const trace = { seriesId };
     async function optional(query) {
       const budget = boundedSignal(signal, 5000);
@@ -482,13 +482,13 @@ function createOpenhongguoSource({
     // SDK may already have fetched the album as the authoritative season list.
     const id = [albumId, seasons?.id].find(value => typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value));
     let album = null;
-    if (trace.albumRequested) {
+    if (trace.albumRequested && seasons?.id === id) {
       if (!trace.searchBlocked) album = seasons;
-    } else if (id) {
+    } else if (id && (!trace.albumRequested || (seasons?.id && seasons.id !== id))) {
       album = await optional(client => client.getAlbum(id));
     }
     trace.recommending = true;
-    const cell = await optional(client => client.seriesRecommend(seriesId));
+    const cell = includeRecommendations && await optional(client => client.seriesRecommend(seriesId));
     const recommendations = cell ? trace.recommendations ?? null : null;
     throwIfAborted(signal);
     return { novel: trace.novel, recommendations, seasons: trace.searchBlocked ? null : seasons, album, albumId: id };

@@ -180,7 +180,19 @@ def json_checks(endpoint, data, query, submitted):
                 require(all(isinstance(row, dict) and isinstance(row.get(identity), str) for row in rows),
                         f"{section} 节目 ID 无效")
                 if key == "seasons":
-                    require(any(row[identity] == data["series_id"] for row in rows), f"{section} 未包含本剧")
+                    ids = {row[identity] for row in rows}
+                    require(data["series_id"] in ids, f"{section} 未包含本剧")
+                    require(len(ids) == len(rows), f"{section} 含重复节目")
+                    groups = value.get("groups", [])
+                    require(isinstance(groups, list), f"{section} 分组无效")
+                    for group in groups:
+                        require(isinstance(group, dict), f"{section} 分组无效")
+                        members = group.get("members")
+                        require(isinstance(members, list) and all(isinstance(m, dict) and
+                                isinstance(m.get("series_id"), str) for m in members), f"{section} 分组成员无效")
+                        refs = {member.get("series_id") for member in members}
+                        require(data["series_id"] in refs and refs <= ids and len(refs) == len(members),
+                                f"{section} 分组成员无效")
         else:
             require(data.get("episode_id") == params.get("episodeId"), "分集 ID 不匹配")
             if kind == "episode":

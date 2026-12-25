@@ -276,24 +276,79 @@ function projectRecommendations(recommendations, coverUrl) {
   } : null;
 }
 
-function seriesRelations(seriesId, result, coverUrl) {
-  const { recommendations, seasons, album, albumId } = result;
-  function collection(data, requireId) {
-    if (!data || (requireId && (!validRelatedId(albumId) || data.id !== albumId)) ||
-        (data.id && (!validRelatedId(data.id) || (albumId && data.id !== albumId)))) return null;
+// Preserve source order and explicit zero values. Fill gaps only from the same programme.
+function supplement(primary, fallback) {
+  const merged = { ...primary };
+  for (const [key, value] of Object.entries(fallback)) {
+    if (merged[key] == null || merged[key] === '') merged[key] = value;
+  }
+  return merged;
+}
+
+function mergeWorks(series, album) {
+  if (!series || !album) return series || album || null;
+  const rows = new Map(series.seasons.map(row => [row.series_id, row]));
+  for (const row of album.seasons) {
+    const existing = rows.get(row.series_id);
+    rows.set(row.series_id, existing ? supplement(existing, row) : row);
+  }
+  const seasons = [...rows.values()];
+  if (series.id && album.id && series.id !== album.id) {
+    // Different official groups may order the same title differently. Store each card once.
+    const groups = [series, album].map(({ seasons, ...info }) => ({
+      ...info, members: seasons.map(({ series_id, index }) => ({ series_id, index })),
+    }));
+    return { ...series, seasons, season_count: seasons.length, groups };
+  }
+  const info = supplement(series, album);
+  return { ...info, seasons, season_count: Math.max(seasons.length, series.season_count, album.season_count) };
+}
+
+function relatedWorks(seriesId, result, prior, coverUrl) {
+  function collection(data) {
+    if (!data || (data.id && !validRelatedId(data.id))) return null;
     const rows = data.seasons;
     if (!Array.isArray(rows) || !rows.some(row => row?.series_id === seriesId) ||
         rows.some(row => !validRelatedId(row?.series_id)) || new Set(rows.map(row => row.series_id)).size !== rows.length) return null;
     return {
       id: data.id || null, title: data.title, description: data.description, cover_url: coverUrl(data.cover_url),
-      season_count: data.season_count ?? rows.length,
+      season_count: Number.isSafeInteger(data.season_count) ? Math.max(rows.length, data.season_count) : rows.length,
       seasons: rows.map(row => ({ series_id: row.series_id, title: row.title, index: row.index,
         episode_count: row.episode_count, status: row.status, cover_url: coverUrl(row.cover_url) })),
     };
   }
-  const verifiedAlbum = collection(album, true);
-  return { recommendations: projectRecommendations(recommendations, coverUrl),
-    related_works: collection(seasons, false) || verifiedAlbum, album: verifiedAlbum };
+  const id = result.albumId;
+  const series = collection(result.seasons);
+  const album = validRelatedId(id) && result.album?.id === id ? collection(result.album) : null;
+  const saved = prior?.related_works;
+  let oldSeries = collection(saved);
+  let oldAlbum = collection(prior?.album);
+  if (oldSeries && Array.isArray(saved.groups) && saved.groups.length === 2) {
+    const cards = new Map(oldSeries.seasons.map(row => [row.series_id, row]));
+    [oldSeries, oldAlbum] = saved.groups.slice(0, 2).map(group => collection({
+      ...group, seasons: Array.isArray(group?.members) ? group.members.map(member => {
+        const row = cards.get(member?.series_id);
+        return row && { ...row, index: member.index };
+      }) : null,
+    }));
+  }
+  // Match old groups by their official IDs. A changed ID invalidates the corresponding snapshot.
+  if (id && oldAlbum?.id !== id) oldAlbum = null;
+  const seriesIdHint = series?.id || (oldAlbum ? null : id);
+  if (seriesIdHint && oldSeries?.id !== seriesIdHint) oldSeries = null;
+
+  function refresh(current, saved) {
+    if (!current) return saved;
+    if (!saved || current.id !== saved.id) return current;
+    return current.season_count > current.seasons.length ? mergeWorks(current, saved) : current;
+  }
+  // A previously merged list has no per-source membership. Keep its verified
+  // cards when only one half of that group could be refreshed.
+  if (oldSeries?.id && oldSeries.id === id && !oldAlbum && (!series || !album)) {
+    const current = series || album;
+    if (!current || current.id === id) return mergeWorks(current, oldSeries);
+  }
+  return mergeWorks(refresh(series, oldSeries), refresh(album, oldAlbum));
 }
 
 async function buildSeriesMetadata(options, previous) {
@@ -354,24 +409,27 @@ async function buildSeriesMetadata(options, previous) {
   }
   if (source === 'hongguo' && fetchers.relations && metadataComplete(document, { source, series_id: seriesId }, 'series')) {
     const prior = options.previousRelations || previous;
+    const website = PRIORITY.recommendations.includes('web') && projectRecommendations(details?.webRecommendations, coverUrl);
+    const webComplete = website && details.webRecommendations.complete;
+    const sdkFirst = PRIORITY.recommendations[0] === 'openhongguo';
     const result = publicCurrent ? {} : await fetchers.relations(seriesId, {
       albumId: series?.related_album_id, signal: options.signal,
+      includeRecommendations: PRIORITY.recommendations.includes('openhongguo') && (sdkFirst || !webComplete),
     });
-    const fresh = seriesRelations(seriesId, result, coverUrl);
+    document.related_works = relatedWorks(seriesId, result, prior, coverUrl);
     const bookId = result.novel?.book_id || series?.novel?.book_id || prior?.novel?.book_id;
     const novel = Object.assign({}, ...[prior?.novel, series?.novel, result.novel].filter(book => bookId && book?.book_id === bookId));
     document.novel = bookId ? { ...novel, cover_url: coverUrl(novel.cover_url) } : null;
     const saved = prior?.recommendations;
     const retained = Array.isArray(saved?.items) ? saved.items.filter(item =>
-      item?.id && !isGenericRecommendation(item.cell_title || saved.cell_title)) : [];
+      item?.id && item.id !== seriesId && !isGenericRecommendation(item.cell_title || saved.cell_title)) : [];
     const preserved = retained.length ? {
       cell_title: retained[0].cell_title || saved.cell_title,
       show_type: retained[0].show_type ?? saved.show_type, items: retained,
     } : null;
-    const website = PRIORITY.recommendations.includes('web') && projectRecommendations(details?.webRecommendations, coverUrl);
-    const sdkRecommendations = PRIORITY.recommendations.includes('openhongguo') ? fresh.recommendations : null;
-    if (PRIORITY.recommendations[0] === 'openhongguo' && sdkRecommendations) document.recommendations = sdkRecommendations;
-    else if (website?.items.length && details.webRecommendations.complete) document.recommendations = website;
+    const sdkRecommendations = projectRecommendations(result.recommendations, coverUrl);
+    if (sdkFirst && sdkRecommendations) document.recommendations = sdkRecommendations;
+    else if (webComplete) document.recommendations = website;
     else if (website?.items.length || (preserved?.cell_title === '相关作品' && preserved.show_type === null)) {
       const preferred = website || preserved;
       const seen = new Set();
@@ -383,10 +441,6 @@ async function buildSeriesMetadata(options, previous) {
       }
       document.recommendations = { ...preferred, items };
     } else document.recommendations = sdkRecommendations ?? preserved;
-    for (const key of ['related_works', 'album']) {
-      const changedAlbum = result.albumId && prior?.[key]?.id !== result.albumId;
-      document[key] = fresh[key] ?? (changedAlbum ? null : prior?.[key] ?? null);
-    }
   }
   const report = { public: refreshed.status, ...(catalogStatus && { catalog: catalogStatus }) };
   const unchanged = publicCurrent && Object.entries(document).every(([key, value]) =>

@@ -93,11 +93,13 @@ async function readRelatedWorks(html, seriesId, queue, referer) {
   if (!Array.isArray(initial?.relatedDramas) || initial.isSuccess === false) return null;
   const seen = new Set([seriesId]);
   const items = [];
+  let valid = true;
   const append = rows => {
     for (const row of rows) {
       const id = row?.series_id;
       const title = text(row?.series_name);
-      if (typeof id !== 'string' || !/^[1-9]\d{0,29}$/.test(id) || seen.has(id) || !title) continue;
+      if (seen.has(id)) continue;
+      if (typeof id !== 'string' || !/^[1-9]\d{0,29}$/.test(id) || !title) { valid = false; continue; }
       seen.add(id);
       const episodeCount = Number(/^(?:共|全|更新至)\s*(\d+)\s*集$/.exec(text(row.episode_right_text))?.[1]);
       items.push({ id, title, show_type: null, cell_title: '相关作品', cover_url: row.series_cover,
@@ -106,20 +108,24 @@ async function readRelatedWorks(html, seriesId, queue, referer) {
     }
   };
   append(initial.relatedDramas);
-  if (!items.length) return null;
-  let complete = initial.hasMoreRelatedDramas === false;
-  if (initial.hasMoreRelatedDramas === true) {
+  let more = initial.hasMoreRelatedDramas;
+  // No end flag means the page is usable, but cannot suppress SDK supplementation.
+  for (let page = 1; more === true && items.length && page < 10; page++) {
+    const before = items.length;
     const url = new URL('/api/detail/related-works', SITE);
     url.search = new URLSearchParams({ series_id: seriesId, exclude_ids: items.map(row => row.id).join(',') });
+    if (url.href.length > 8192) break;
     try {
       const { data } = await fetchPage(url.href, queue, { timeout: 5000, referer });
       const result = typeof data === 'string' ? JSON.parse(data) : data;
-      if (Array.isArray(result?.relatedDramas)) {
-        append(result.relatedDramas);
-        complete = true;
-      }
-    } catch { /* Base metadata and verified first-page works are still useful. */ }
+      if (!Array.isArray(result?.relatedDramas) || result.isSuccess === false) break;
+      append(result.relatedDramas);
+      if (before === items.length && result.relatedDramas.length) break;
+      more = result.hasMoreRelatedDramas;
+    } catch { break; }
   }
+  const complete = valid && more === false;
+  if (!items.length && !complete) return null;
   return { show_type: null, cell_title: '相关作品', items, complete };
 }
 

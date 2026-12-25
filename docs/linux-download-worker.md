@@ -154,9 +154,10 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 实时 `/v1/series` 和整剧 `_metadata.json` 共用以下顶层字段。分集 JSON 不变，不会自动采集关联作品。
 
 - `novel` 复用 OpenHongguo 目录及系列查询中的原著信息，不另发请求。只公开关联书号时提供字符串 `book_id`，上游有详情时可含 `title`、`short_title`、`status`（0 完结、1 连载、3 今日更新）、`tags`、`reads`、`cover_url` 和 `show_at_episode`。同一书号可保留已有字段，书号变化时不沿用旧书资料。
-- `recommendations.items` 优先按红果官网「相关作品」栏目的顺序返回。先读详情页内嵌的首屏作品，有后续数据时再用首屏节目 ID 调用同源 `/api/detail/related-works` 补齐。按节目字符串 `id` 去重，保留官网提供的集数和题材标签，官网未提供 `show_type` 时返回 `null`。官网列表暂不可用时沿用 OpenHongGuo 推荐，过滤「猜你喜欢」和「更多好剧」。官网后续请求失败时保留已验证的首屏和此前已登记的作品。
-- `related_works.seasons` 来自 `seasons` 的官方系列列表或合集，包含本季。按 `series_id` 区分节目，`index` 为季序号。取其他季时排除当前节目 ID。禁止按标题搜索推断系列关系。
-- `album` 来自 `getAlbum`，包含合集 ID、标题、简介、封面、季数和 `seasons`。仅在有合集 ID 时查询，已由系列查询取得的合集直接复用。
+- `recommendations.items` 保留官网「相关作品」的顺序。首屏或后续页明确返回 `hasMoreRelatedDramas=true` 时，携带所有已取节目 ID 调用同源 `/api/detail/related-works`。最多读 10 页（含首屏），请求 URL 上限 8192 字符。只有有效列表明确返回结束才跳过 SDK 推荐，包括明确为空的列表。缺少结束标记、重复页、异常或达到保护上限时，优先保留官网已取得的作品，再用历史和 SDK 补充。按节目字符串 `id` 去重，排除本剧、「猜你喜欢」和「更多好剧」。
+- `related_works.seasons` 保存官方系列与合集的节目卡片，包含本剧。按字符串 `series_id` 去重，先保留系列顺序，再追加合集独有作品。缺失属性由合集补充，零值保留。列表必须包含本剧，合集编号必须与查询目标一致。不按标题推测系列关系。推荐列表与官方关系列表之间允许重叠。
+- 不同官方分组有各自编号时，`related_works.groups` 分别保存系列与合集的编号、名称、简介、封面、季数和 `members`。成员只引用 `series_id` 和本组的 `index`，从 `related_works.seasons` 取节目详情。此时顶层 `season_count` 是去重后的节目数，季序按各分组读取。单组时沿用原字段，若声明季数大于列表长度，不应视为采全。
+- **兼容变更**：新生成的 `/v1/series` 响应和整剧 JSON 不再提供顶层 `album`。旧文件可以原样读取。原来读取 `album.seasons` 的调用方应改读 `related_works.seasons`，同时兼容旧文件中的独立 `album`。更新会合并已验证的历史关系，不需要重新下载视频。
 
 上述请求使用 Metadata 配额。系列查询使用 `/novel/player/video_detail/v1/` 和 `/reading/bookapi/plan/v1/`，推荐以不同参数请求同一 plan 路径，合集使用 `/novel/player/album_detail/v1/`。各部分独立获取，缺失时为 `null`。刷新时未取到的部分保留旧值，已知合集 ID 变化时不沿用原合集及其系列。已有完整文件按下载补缺策略复用，需补齐这些字段时提交 `/v1/update-jobs` 并选择 `["metadata"]`，会同时刷新该剧的分集基础信息。
 
