@@ -26,4 +26,12 @@ __pycache__/
 *.mkv
 *.webm
 .DS_Store
+/series_metadata_batch/input/*
+!/series_metadata_batch/input/.gitkeep
+/series_metadata_batch/download/
+/series_metadata_batch/state/
+/series_metadata_batch/reports/
+/series_metadata_batch/log/
+/series_metadata_batch/.venv/
+/series_metadata_batch/*.xlsx
 Thumbs.db
