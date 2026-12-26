@@ -308,7 +308,7 @@ def reports(root, db, titles, searches, outputs, counters, seconds):
     return summary
 
 
-def run(root, url, token):
+def run(root, url, token, *, retry_unmatched=False):
     titles = read_input(root / "input/titles.xlsx")
     for folder in ("download", "reports", "state", "log"):
         (root / folder).mkdir(parents=True, exist_ok=True)
@@ -328,15 +328,21 @@ def run(root, url, token):
                 cache_key = "raw-v2:" + key
                 cached = db.execute("SELECT status, rows FROM searches WHERE key=?", (cache_key,)).fetchone()
                 try:
-                    if cached:
+                    if cached and not (retry_unmatched and cached[0] == "unmatched"):
                         status, rows = cached[0], json.loads(cached[1])
                     else:
+                        if cached:
+                            LOG.info("重新搜索未匹配剧名 %s", key)
                         response, _ = client.get("search", key)
                         status, rows = match(key, response)
                         db.execute("INSERT OR REPLACE INTO searches VALUES (?,?,?)",
                                    (cache_key, status, json.dumps(rows, ensure_ascii=False)))
                         db.commit()
                 except RequestFailed as exc:
+                    if cached:
+                        # Let a normal resume retry this failure instead of reusing a stale miss.
+                        db.execute("DELETE FROM searches WHERE key=? AND status='unmatched'", (cache_key,))
+                        db.commit()
                     status, rows = "failed", str(exc)
                     LOG.warning("搜索失败 %s %s", key, exc)
                 searches[key] = status, rows
@@ -373,6 +379,7 @@ def run(root, url, token):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
+    parser.add_argument("--retry-unmatched", action="store_true", help="正常续跑，并重新搜索上次未匹配的剧名，保留人工待审")
     args = parser.parse_args()
     (ROOT / "log").mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -384,7 +391,7 @@ def main():
             token = local.read_text(encoding="utf-8").strip()
         if not token or not re.fullmatch(r"[!-~]+", token):
             raise ValueError("请设置 HG_PYTHON_SERVICE_TOKEN")
-        summary = run(ROOT, args.url, token)
+        summary = run(ROOT, args.url, token, retry_unmatched=args.retry_unmatched)
         return int(bool(summary["搜索失败"] or summary["详情失败"]))
     except KeyboardInterrupt:
         LOG.warning("已中断，重新运行可继续")

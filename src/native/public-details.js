@@ -150,6 +150,20 @@ function publicDetailsFailure(error, sourceUrl, stage) {
   return { ...base, code: 'PUBLIC_DETAILS_INVALID', retryable: error?.code === 'ROUTER_DATA_MISSING', error: '官网响应缺少可验证的剧集资料' };
 }
 
+function seriesPlayerRedirect(response, seriesId) {
+  if (![301, 302, 303, 307, 308].includes(response?.status)) return null;
+  try {
+    const target = new URL(response.headers.location, SITE);
+    if (target.origin !== SITE || target.username || target.password || target.searchParams.has('pc_locked_episode')) return null;
+    const path = target.pathname.replace(/\/$/, '');
+    const base = `/player/${seriesId}`;
+    if (path === base) return { playerId: '' };
+    const id = path.slice(base.length + 1);
+    if (path.startsWith(base + '/') && isPlayerId(id)) return { playerId: id };
+  } catch { /* Reject malformed locations. */ }
+  return null;
+}
+
 async function fetchPublicDetails(seriesId, vid = '', options = {}) {
   seriesId = String(seriesId || '');
   vid = String(vid || '');
@@ -180,10 +194,12 @@ async function fetchPublicDetails(seriesId, vid = '', options = {}) {
       try {
         data = await load();
       } catch (error) {
-        if (!vid && !seriesEpisode && (error.code === 'ROUTER_DATA_MISSING' || error.response?.status === 404)) {
-          // The detail route sometimes serves a 404 shell with HTTP 200. The same-series player page carries the verified data.
-          sourceUrl = `${SITE}/player/${seriesId}`;
-          stage = 'series_player';
+        const redirect = !vid && !seriesEpisode && seriesPlayerRedirect(error.response, seriesId);
+        if (!vid && !seriesEpisode && (redirect || error.code === 'ROUTER_DATA_MISSING' || error.response?.status === 404)) {
+          // Build a single same-series request without forwarding redirect parameters.
+          playerId = redirect?.playerId || '';
+          sourceUrl = `${SITE}/player/${seriesId}` + (playerId ? '/' + playerId : '');
+          stage = playerId ? 'series_player_episode' : 'series_player';
         } else if (vid && !isWebEpisodeToken(vid) && error.response?.status === 404) {
           const { resolvePublicPlayerEpisodeId } = require('./hongguo');
           stage = 'episode_directory';

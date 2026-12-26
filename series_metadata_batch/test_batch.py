@@ -136,6 +136,37 @@ class BatchTest(unittest.TestCase):
                 self.assertEqual(execute()["本次新下载"], 1)
                 self.assertEqual(len(requests), 7)
 
+    def test_retry_unmatched_preserves_review_and_success_and_resumes_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "input").mkdir()
+            wb = Workbook()
+            for row in enumerate(["成功", "初见玫瑰", "未命中", "未命中", "暂时空"], 1):
+                wb.active.append(row)
+            wb.save(root / "input/titles.xlsx")
+            args = root, "http://127.0.0.1", "fixture"
+            sid = results("成功")["results"][0]["seriesId"]
+            new = results("不相关", "未命中")
+            other = new["results"][1]["seriesId"]
+            def reply(data):
+                return data, json.dumps(data).encode()
+            with patch.object(batch.Client, "get", side_effect=[
+                    reply(results("成功")), reply(doc(sid)), reply(results("再见玫瑰")),
+                    reply(results()), reply(results())]):
+                self.assertEqual(batch.run(*args)["前10条未匹配"], 2)
+            with patch.object(batch.Client, "get", side_effect=[
+                    reply(new), reply(doc(other)), batch.RequestFailed("HTTP 502")]) as get:
+                report = batch.run(*args, retry_unmatched=True)
+                self.assertEqual([c.args for c in get.call_args_list],
+                                 [("search", "未命中"), ("series", other), ("search", "暂时空")])
+                self.assertEqual([report[k] for k in ("匹配成功", "人工待审", "搜索失败", "已存在跳过")], [2, 1, 1, 1])
+            with patch.object(batch.Client, "get", return_value=reply(results())) as get:
+                self.assertEqual(batch.run(*args)["前10条未匹配"], 1)
+                get.assert_called_once_with("search", "暂时空")
+            with patch.object(batch.Client, "get") as get:
+                batch.run(*args)
+                get.assert_not_called()
+
     def test_foreign_file_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "series.json"

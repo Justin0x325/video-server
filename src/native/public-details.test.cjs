@@ -103,6 +103,44 @@ test('HTTP 200 with a soft 404 uses only the same series player and validates it
   assert.deepEqual(calls, ['/detail', `/player/${seriesId}`, '/detail', `/player/${seriesId}`, '/detail']);
 });
 
+test('series redirects only follow a verified same-programme player once', async t => {
+  const origin = 'https://hongguoduanju.com', base = `/player/${SID}`;
+  const calls = [];
+  let status = 301, location = origin + base, page = html(), loop = false;
+  t.mock.method(axios, 'get', async (url, options) => {
+    calls.push(url);
+    assert.equal(options.maxRedirects, 0);
+    assert.equal(options.hgQueue, 'metadata');
+    if (url.includes('/detail?') || loop) throw { response: { status, headers: { location } } };
+    return { data: page };
+  });
+  const read = () => fetchPublicDetails(SID, '', { fresh: true, reviewsLimit: 2 });
+  const result = await read();
+  assert.equal(result.sourceUrl, origin + base);
+  assert.equal(result.reviews.items.length, 2);
+  assert.equal(result.episode_id, null);
+  status = 302;
+  location = base + '/' + VID + '?tracking=ignore';
+  page = html(SID, VID);
+  assert.equal((await read()).success, true);
+  assert.equal(calls.at(-1), origin + base + '/' + VID);
+  page = html(SID, '123456');
+  assert.equal((await read()).retryable, false);
+  page = html('123456', VID);
+  assert.equal((await read()).code, 'PUBLIC_DETAILS_INVALID');
+  for (location of [undefined, '//example.org' + base, 'https://user@hongguoduanju.com' + base,
+    '/player/123456', base + '/bad', base + '/' + VID + '/more', base + '?pc_locked_episode=' + VID]) {
+    calls.length = 0;
+    assert.equal((await read()).http_status, 302);
+    assert.equal(calls.length, 1);
+  }
+  calls.length = 0;
+  loop = true;
+  location = base;
+  assert.equal((await read()).http_status, 302);
+  assert.equal(calls.length, 2);
+});
+
 test('router data lacking valid programme details uses the player, but a wrong programme does not', async t => {
   const seriesId = '7710227108533898266';
   const routerPage = detail => `window._ROUTER_DATA=${JSON.stringify({ loaderData: { detail } })}`;
