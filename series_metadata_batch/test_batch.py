@@ -26,6 +26,22 @@ def doc(sid):
 
 
 class BatchTest(unittest.TestCase):
+    def test_atomic_cleanup_without_missing_ok(self):
+        unlink = Path.unlink
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "summary.json"
+            with patch.object(Path, "unlink", lambda path: unlink(path)):
+                batch.atomic(dest, lambda path: path.write_bytes(b"{}"))
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    batch.atomic(dest, lambda path: self.fail_write(path))
+            self.assertEqual(dest.read_bytes(), b"{}")
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    @staticmethod
+    def fail_write(path):
+        path.write_bytes(b"{")
+        raise OSError("write failed")
+
     def test_matching(self):
         self.assertEqual(batch.normalize(" 《Ａb，剧！第一季》 "), "ab剧第一季")
         status, rows = batch.match("初见玫瑰", results("初见玫瑰第一季", "再见玫瑰", "初见玫瑰2", "初见玫瑰3"))

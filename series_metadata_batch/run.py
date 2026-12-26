@@ -1,7 +1,7 @@
 """Collect programme JSON through the existing authenticated API, one title at a time."""
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, suppress
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
@@ -119,7 +119,8 @@ def atomic(path, writer):
         writer(tmp)
         tmp.replace(path)
     finally:
-        tmp.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            tmp.unlink()
 
 
 def retry_delay(header, fallback):
