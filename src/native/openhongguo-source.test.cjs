@@ -34,6 +34,26 @@ test('openhongguo provider maps compatible streams and uses the highest quality 
   assert.ok(result.candidates.every(item => !/127\.0\.0\.1|bytevc2/.test(item.url)));
 });
 
+test('listEpisodes stops on identity mismatches or restrictions and falls back on incomplete pages', async () => {
+  const sid = '7700000000000000001';
+  const row = { id: '7700000000000000002', series_id: sid, number: 1 };
+  for (const code of ['RATE_LIMITED', 'ANONYMOUS_LIMITED', 'HTTP_403', 'VIDEO_DETAIL_EPISODE_MISMATCH']) {
+    const provider = createOpenhongguoSource({ getClient: async () => ({
+      async listEpisodes() {
+        if (code === 'VIDEO_DETAIL_EPISODE_MISMATCH') return { items: [{ ...row, series_id: '123' }], has_more: false };
+        throw Object.assign(new Error(code), { code });
+      },
+      getSeriesBatch: assert.fail,
+    }) });
+    await assert.rejects(provider.list(sid), { code });
+  }
+  const provider = createOpenhongguoSource({ getClient: async () => ({
+    listEpisodes: async () => ({ items: [row], has_more: true }),
+    getSeriesBatch: async () => [{ series: { id: sid, title: '完整目录', episode_count: 1 }, episodes: [row] }],
+  }) });
+  assert.equal((await provider.list(sid)).series_title, '完整目录');
+});
+
 test('openhongguo returns every episode with numeric playback IDs', async () => {
   const provider = createOpenhongguoSource({ getClient: async () => ({
     async getSeriesBatch([sid]) {

@@ -139,7 +139,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 ### 内容发现
 
 - 搜索传 `source`、`q` 和可选的 `limit`。默认 100，上限 100。参数 `source` 可取 `hongguo`、`xifan`、`hema`，省略时使用红果。
-- 红果搜索默认依次尝试 OpenHongGuo、Native App、官网。一个渠道完整返回空列表时继续下一渠道，取得非空结果即返回，不合并渠道。全部正常返回空列表才判定无结果。若有渠道请求失败且其余渠道均为空，返回错误。限流、拒绝访问及部分结果沿用原处理规则。
+- 红果搜索默认依次尝试 OpenHongGuo 综合、OpenHongGuo 剧集、Native App、官网。每个页签独立翻页，按节目 ID 去重并保留首次出现的顺序。一个渠道完整返回空列表时继续下一渠道，取得非空结果即返回，不合并渠道。全部正常返回空列表才判定无结果。若有渠道请求失败且其余渠道均为空，返回错误。限流、拒绝访问及部分结果沿用原处理规则。
 - 分类先传 `source` 查询列表。浏览时加 `category` 和可选的 `page`，默认第 1 页。红果分类为 `real-drama`、`comic-drama`、`ai-drama`，可用返回的 `genres` 继续传 `genre` 筛选。西饭和河马使用来源返回的分类编号。
 - 榜单省略 `ranking` 可查询可用榜单。指定 `hot-drama`、`hot-real-drama`、`hot-comic-drama` 或 `hot-ai-drama` 返回对应的前 100 个节目。
 - 搜索、分类浏览和榜单使用 `results`，每条提供 `source`、`seriesId`、`title` 和 `total`。榜单另带 `rank`。字段缺失时沿用当前来源的数据范围。分类分页通过 `hasMore` 和 `nextPage` 判断。
@@ -168,10 +168,10 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 
 | 能力 | 默认顺序 | 约束 |
 | --- | --- | --- |
-| 搜索 | OpenHongGuo → Native App → 官网 | 兼容已有的 App 优先搜索设置。SDK 明确返回匿名受限时跳过同类 App 请求，独立查询官网。 |
+| 搜索 | OpenHongGuo 综合 → 剧集 → Native App → 官网 | 兼容已有的 App 优先搜索设置。匿名受限时跳过其他 App 路径，仅在允许回退时查询官网。Native App 可解析多节目卡片、系列剧和其他版本。 |
 | 真人剧、漫剧、AI 剧分类 | OpenHongGuo → Native App → 官网 | SDK 和 App 题材用 cate-数字，优先使用接口返回的题材编号。旧官网题材链接仍走官网。 |
 | 榜单 | 官网 | 保留官网顺序，每榜最多 100 部。 |
-| 分集目录 | OpenHongGuo → Native App 预加载目录 → 官网 | 校验节目、分集身份和集序。官网预览不能充当完整目录。 |
+| 分集目录 | OpenHongGuo listEpisodes → getSeriesBatch → Native App 预加载目录 → 官网 | 单剧目录要求完整页、集号连续、节目归属和总数一致。目录不全时尝试批量详情。身份冲突、限流及明确拒绝不触发同类请求。官网预览不能充当完整目录。 |
 | 节目资料 | 合并已验证目录和官网详情 | 标题、简介优先目录，封面依次取 SDK、官网、App。官网补充演员、评分、热度、收藏和节目评论预览。SDK 可补充播放数、原著、季和合集。整剧完成仍要求有效官网资料。 |
 | 相关作品 | 官网 → OpenHongGuo | 官网完整时使用官网顺序，部分响应保留已核实的旧作品。 |
 | 分集统计 | OpenHongGuo → 官网 | 官网专用标识仅走官网。身份不匹配时停止。 |
@@ -193,7 +193,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 | 红果 App 取源 | `POST https://reading.snssdk.com/novel/player/multi_video_model/preload/v1`，以及 `api5-normal-sinfonline{a,b,c}.fqnovel.com` 上的 `POST /reading/bookapi/video_tab/multi_video_model/v1/`、`POST /novel/player/multi_video_model/player/v1`、`POST /novel/player/video_model/v1/` 和 `POST /novel/player/multi_video_model/v1/`。具体域名与路径组合及顺序由 Worker 取源策略管理。 |
 | 红果官网取源 | `POST https://hongguoduanju.com/api/video/protected/fallback-play-info` 和 `GET https://hongguoduanju.com/player/{seriesId}/{episodeId}` 等公开播放器页面。 |
 | 西饭与河马取源 | 西饭从 `GET https://xifan-api-cn.youlishipin.com/xifan/drama/getDuanjuInfo` 读取指定分集的播放地址，河马从 `GET https://www.kuaikaw.cn/drama/{bookId}` 读取。 |
-| 整剧和单集基础资料 | 红果使用 SDK getSeriesBatch、App 预加载目录和官网详情或播放器页。西饭与河马复用来源剧目详情。 |
+| 整剧和单集基础资料 | 红果使用 SDK listEpisodes、getSeriesBatch、App 预加载目录和官网详情或播放器页。整剧关联信息可在同一次请求内复用 listEpisodes 的详情响应。西饭与河马复用来源剧目详情。 |
 | 红果单集评论与弹幕 | 弹幕优先使用 SDK listDanmaku。Native App 评论和弹幕共用 `POST https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/{episodeId}/v1/`，评论按分页游标读取，弹幕按时间窗口读取。已有限制的官网评论预览来自 `GET https://hongguoduanju.com/player/{seriesId}/{episodeId}`。 |
 
 红果默认按 OpenHongGuo、App、官网顺序取源。旧预加载回退继续由现有取源策略管理。调用方提交和查询任务时，服务端从任务记录返回结果。上游取数在 Worker 执行任务时发生。

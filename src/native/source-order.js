@@ -6,7 +6,7 @@ const { requestContext, throwIfAborted, RATE_LIMITED } = require('./request-sign
 // Each list is an ordered allowlist. A checkpoint pins the original provider.
 const PRIORITY = {
   playback: ['openhongguo', 'app', 'web'],
-  search: ['openhongguo', 'app', 'web'],
+  search: ['openhongguoAll', 'openhongguo', 'app', 'web'],
   category: ['openhongguo', 'app', 'web'],
   ranking: ['web'],
   directory: ['openhongguo', 'app', 'web'],

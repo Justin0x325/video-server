@@ -678,6 +678,7 @@ async function fetchEpisodeList(seriesId, options = {}) {
         return rememberEpisodeIndices(await fetchEpisodeListFresh(seriesId, {
           deadline: remaining === undefined ? 0 : requestTime() + remaining,
           content_type: options.content_type || options.contentType, metadata: options.metadata, webDirectory: options.webDirectory,
+          sdkDetail: options.sdkDetail,
         }));
       } catch (error) {
         throwIfAborted(requestSignal);
@@ -762,7 +763,7 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0, metadata = false)
 
 const OPENHONGGUO_LIST_TIMEOUT_MS = 9000;
 
-async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type, metadata, webDirectory } = {}) {
+async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type, metadata, webDirectory, sdkDetail } = {}) {
   const signal = requestContext()?.signal;
   return playbackSourceOrder.fromSources('directory', {
     openhongguo: async () => {
@@ -771,7 +772,7 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0, content_type, met
       const budget = boundedSignal(signal, Math.min(OPENHONGGUO_LIST_TIMEOUT_MS, remaining));
       try {
         return await require('./openhongguo-source').fetchEpisodeList(seriesId, {
-          deadline, content_type, metadata, signal: budget.signal,
+          deadline, content_type, metadata, signal: budget.signal, sdkDetail,
         });
       } catch (error) {
         throw budget.signal.aborted ? abortError(budget.signal) : error;

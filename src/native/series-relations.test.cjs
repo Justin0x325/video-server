@@ -26,6 +26,7 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
   });
   const calls = [];
   let showSeasons = true, showAlbum = true, showType = 160, label = '相关作品', extra = [];
+  let episodeCount = 2;
   axios.defaults.adapter = async config => {
     const url = new URL(config.url);
     const route = url.pathname;
@@ -34,6 +35,9 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     if (route.includes('device_register')) payload = { new_user: 1, device_id_str: '7100000000000001', install_id_str: '7100000000000002' };
     else if (route.includes('/video_detail/')) payload = { code: 0, data: { video_data: {
       series_id: sid, series_title: '第一季', related_album_id: albumId, is_multi_season: true,
+      episode_cnt: episodeCount, series_play_cnt: 1234, digg_cnt: 0,
+      video_list: [1, 2].map(index => ({ series_id: sid, vid: String(7609630308928867400n + BigInt(index)),
+        vid_index: index, title: '第' + index + '集', comment_count: 42, digged_count: 0, disable_play: index === 2 })),
     }, video_relate_book: { ShowInEpisodeIndex: [3], book_info: { book_id: '7612345678901235', book_name: '原著',
       creation_status: '0', read_count: '123', tags: '悬疑, 都市', thumb_url: 'https://img.example/book.jpg?secret=1' } } } };
     else if (route.includes('/album_detail/')) payload = showAlbum ? { code: 0, data: { album_data: {
@@ -117,6 +121,23 @@ test('SDK programme metadata uses official rows, reuses album fallback and never
     ['888', '同名剧', '相似 IP'], ['777', '番外', '相似 IP'],
   ]);
   assert.ok(!calls.some(([route]) => route.includes('/search/')));
+
+  calls.length = 0;
+  showAlbum = showSeasons = true;
+  const complete = await readSeriesMetadata({ source: 'hongguo', seriesId: sid, refresh: true });
+  assert.deepEqual(complete.episodes.map(row => [row.index, row.episode_id, row.locked]),
+    [[1, '7609630308928867401', false], [2, '7609630308928867402', true]]);
+  assert.equal(complete.public.play_count, 1234);
+  assert.equal(complete.public.like_count, 0);
+  assert.equal(complete.novel.title, '原著');
+  assert.equal(complete.related_works.id, albumId);
+  assert.deepEqual(calls.filter(([route]) => route.includes('/video_detail/')), [['/novel/player/video_detail/v1/', 'metadata']]);
+  assert.ok(!calls.some(([route]) => route.includes('multi_video_detail')));
+  calls.length = 0;
+  episodeCount = 80;
+  await assert.rejects(require('./openhongguo-source').fetchEpisodeList(sid));
+  assert.deepEqual(calls.filter(([route]) => route.includes('video_detail')).map(([, queue]) => queue),
+    [undefined, undefined]);
 });
 
 test('optional SDK failures are isolated and cancellation is propagated', async () => {

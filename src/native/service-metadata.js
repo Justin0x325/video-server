@@ -11,12 +11,14 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
   if (!['hongguo', 'xifan', 'hema'].includes(source))
     throw Object.assign(new Error('当前来源不支持节目详情'), { code: 'SOURCE_UNSUPPORTED', retryable: false });
   let series = directory;
+  // Only share the SDK response within this lookup, never with the persisted directory.
+  const sdkDetail = {};
   let details = source === 'hongguo'
     ? await fetchPublicDetails(seriesId, '', { reviewsLimit: 50, withDirectory: !directory, withRelatedWorks: true, fresh: refresh })
     : null;
   if ((details?.retryable && details.code === 'PUBLIC_DETAILS_INVALID') || details?.http_status === 404) {
     // When both landing pages lack data, use the player link for a verified episode of this same series.
-    series ||= await hongguo.fetchEpisodeList(seriesId, { metadata: true, force: refresh });
+    series ||= await hongguo.fetchEpisodeList(seriesId, { metadata: true, force: refresh, sdkDetail });
     const { available } = readEpisodeDirectory(series, seriesId);
     const episode = available.find(item => item.web_available !== false);
     if (episode) details = await fetchPublicDetails(seriesId, '', {
@@ -24,11 +26,14 @@ async function readSeriesMetadata({ source, seriesId, directory, refresh = false
     });
   }
   if (details && !details.success) throw Object.assign(new Error(details.error), { code: details.code, retryable: details.retryable });
-  series ||= await hongguo.fetchEpisodeList(seriesId, { metadata: true, force: refresh, webDirectory: details?.directory });
+  series ||= await hongguo.fetchEpisodeList(seriesId, { metadata: true, force: refresh, webDirectory: details?.directory, sdkDetail });
+  if (series?.source === 'openhongguo' && Number(details?.total_episodes) > series.episodes?.length)
+    throw Object.assign(new Error('节目分集目录不完整'), { code: 'UPSTREAM_INCOMPLETE_METADATA' });
   readEpisodeDirectory(series, seriesId);
   const { document } = await buildSeriesMetadata({
     source, seriesId, series, catalogRefreshed: refresh, previousRelations,
-    fetchers: { publicDetails: async () => details, relations: require('./openhongguo-source').fetchSeriesRelations },
+    fetchers: { publicDetails: async () => details, relations: (id, options) =>
+      require('./openhongguo-source').fetchSeriesRelations(id, { ...options, sdkDetail }) },
   });
   if (!metadataComplete(document, { source, series_id: seriesId }, 'series'))
     throw Object.assign(new Error('上游未返回完整节目基础信息或分集目录'), { code: 'UPSTREAM_INCOMPLETE_METADATA' });

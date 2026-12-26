@@ -10,6 +10,8 @@
 - 本项目的直接取用基线为桌面版衍生快照 07dcfc31d301bf662edd2b3b99c8b746112218d6。
 - 桌面下载核心来自 jackotom/hongguo-drama v8.5。
   https://github.com/jackotom/hongguo-drama/releases/tag/v8.5
+- Native App 搜索多节目卡片及系列、其他版本解析参考 jackotom/hongguo-drama 10.4.8（GPL-3.0-only）。
+  https://github.com/jackotom/hongguo-drama/blob/226090e8f30cbee0d1fd6857373e7f027cc05a82/src/native/hongguo-app-search.js
 - 早期衍生项目由 zhenyong97 维护。
   https://github.com/zhenyong97/hongguo-downloader
 - 原始项目由 327044572 提供。

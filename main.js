@@ -1187,9 +1187,11 @@ async function searchAtSource(keyword, { source, page, channel, cursor, deadline
     return { ...response, total: response.total || null };
   }
   if (source !== 'hongguo') throw new Error('不支持的搜索来源');
-  if (channel === 'openhongguo') {
+  if (channel === 'openhongguoAll' || channel === 'openhongguo') {
     const sdk = require('./src/native/openhongguo-source');
-    const data = await sdk.search(keyword, cursor || undefined, { timeout: Math.min(7000, deadline - requestTime()) });
+    const data = await sdk.search(keyword, cursor || undefined, {
+      tab: channel === 'openhongguoAll' ? '综合' : '剧集', timeout: Math.min(7000, deadline - requestTime()),
+    });
     return require('./src/native/hongguo-discovery').sdkPage(data, cursor);
   }
   if (channel === 'app') {
@@ -2451,6 +2453,7 @@ function serviceDownloadBackend(state) {
           );
           if (source !== 'hongguo') return searchChannel('web');
           return playbackSourceOrder.fromSources('search', {
+            openhongguoAll: () => searchChannel('openhongguoAll'),
             openhongguo: () => searchChannel('openhongguo'),
             app: () => searchChannel('app'),
             web: () => searchChannel('web'),

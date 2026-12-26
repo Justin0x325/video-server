@@ -63,6 +63,21 @@ test('App search parses titles, ids, covers and cursors', () => {
   assert.deepEqual(result.cursor, { search_id: 'sid-1', passback: 'pb-1', next_offset: 20 });
 });
 
+test('multi-title and nested series cards keep individual titles, order and unique IDs', () => {
+  const one = { series_id: '123456', title: '第一季' };
+  const two = { series_id: '123457', video_detail: { series_title: '第二季', episode_cnt: 80 } };
+  const three = { series_id: '123458', title: '第三季' };
+  const data = [
+    { search_high_light: { title: { text: '合集' } }, video_data: [one, two] },
+    { cell_name: '系列剧', lynx_data: JSON.stringify({ cell_data: [{ video_data: [two, three] }] }) },
+    { cell_name: '其他版本', lynx_data: { cell_data: [{ video_data: [{ series_id: '123459', title: '另一版' }] }] } },
+    { lynx_data: '{' }, { cell_name: '讨论', lynx_data: { cell_data: [{ video_data: [{ series_id: '123460', title: '忽略' }] }] } },
+  ];
+  const page = parseSearchPayload({ search_tabs: [{ tab_type: 11, data }] });
+  assert.deepEqual(page.results.map(x => x.series_title), ['第一季', '第二季', '第三季', '另一版']);
+  assert.equal(page.results[1].episode_count, 80);
+});
+
 test('HEIC covers become a placeholder instead of a broken image', () => {
   const result = parseSearchPayload({ ...payload, search_tabs: [{ ...payload.search_tabs[0], data: [
     { search_high_light: { title: { text: 'HEIC 剧' } }, video_data: [{ series_id: '456', cover: 'https://img.example/a.heic?x=1' }] },

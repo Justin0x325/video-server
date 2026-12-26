@@ -47,6 +47,7 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
   if (!tab) throw appError('App 搜索暂未返回短剧结果', 'APP_TAB_MISSING');
   const seen = new Set(), results = [];
   const playableSeries = item => {
+    if (typeof item?.series_id === 'number' && !Number.isSafeInteger(item.series_id)) return false;
     const contentType = item?.content_type == null ? 1004 : Number(item.content_type);
     // The short-drama tab can label regular series as 1 instead of 1004.
     if (contentType === 1) return /^[1-9]\d{5,29}$/.test(String(item?.series_id || ''));
@@ -58,26 +59,43 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
     }
     return /^\d{1,30}$/.test(String(item?.series_id || ''));
   };
-  for (const cell of Array.isArray(tab.data) ? tab.data : []) {
-    const video = (Array.isArray(cell?.video_data) ? cell.video_data : []).find(playableSeries);
-    // Header/ad/search-suggestion cells have no video_data; their book_id is not a drama.
-    if (!video) continue;
+  function addVideo(video, cell) {
     const contentType = Number(video.content_type) === 1003 ? '1003' : '1004';
     const album = contentType === '1003' ? video.album_info || {} : {};
     const seriesId = String(contentType === '1003' ? album.album_id_str || album.album_id : video.series_id);
-    const title = cleanTitle(cell?.search_high_light?.title?.text || album.title || video.title || cell?.cell_name || '');
-    if (!title || seen.has(seriesId)) continue;
+    const detail = video.video_detail;
+    const title = cleanTitle(cell?.search_high_light?.title?.text || album.title || video.title || detail?.series_title || cell?.cell_name || '');
+    if (!title || seen.has(seriesId)) return;
     seen.add(seriesId);
     results.push({
       series_id: seriesId,
       series_title: title,
-      cover: appCover(album.cover || video?.cover),
-      episode_count: Number(album.episode_cnt ?? video?.episode_cnt ?? video?.episode_count ?? 0) || 0,
-      description: cleanTitle(album.intro || video?.series_intro || video?.video_desc || cell?.series_intro || ''),
+      cover: appCover(album.cover || video.cover || detail?.series_cover),
+      episode_count: Number(album.episode_cnt ?? video.episode_cnt ?? detail?.episode_cnt ?? video.episode_count ?? 0) || 0,
+      description: cleanTitle(album.intro || video.series_intro || video.video_desc || detail?.series_intro || cell?.series_intro || ''),
       content_type: contentType,
       source: 'hongguo',
       url: `https://hongguoduanju.com/detail?series_id=${seriesId}`,
     });
+  }
+  function addCell(cell) {
+    if (!Array.isArray(cell?.video_data)) return;
+    const videos = cell.video_data.filter(playableSeries);
+    // A shared card heading does not identify any one of its programmes.
+    for (const video of videos) addVideo(video, videos.length === 1 ? cell : null);
+  }
+  for (const cell of Array.isArray(tab.data) ? tab.data : []) {
+    addCell(cell);
+    let card = cell?.lynx_data;
+    if (typeof card === 'string') {
+      try { card = JSON.parse(card); } catch { continue; }
+    }
+    if (!Array.isArray(card?.cell_data)) continue;
+    const name = cell.cell_name || card.cell_name;
+    const url = String(cell.cell_url || card.cell_url || '');
+    if (name === '系列剧' || name === '其他版本' || /same_ip_(same|diff)_series_land_page/.test(url)) {
+      for (const child of card.cell_data) addCell(child);
+    }
   }
   const hasMore = tab.has_more === true && page < 50;
   return {

@@ -8,9 +8,11 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const axios = require('axios');
 const { abortError, throwIfAborted, withAbort, pauseRequestClock, boundedSignal, requestContext } = require('./request-signal');
 const { normalizeDownloadQuality } = require('./download-quality');
+const { canFallback } = require('./source-order');
 const { isPublicMediaUrl } = require('./web-media-guard');
 
 const ANONYMOUS_LIMIT_COOLDOWN_MS = 60_000;
+const DETAIL_ROUTE = '/novel/player/video_detail/v1/';
 
 function isSafeHttpsMediaUrl(value) {
   if (!isPublicMediaUrl(value)) return false;
@@ -133,7 +135,7 @@ function recommendationItems(cells, seriesId) {
 // seasons() hides the detail it fetched, and seriesRecommend() drops show_type.
 // Read these fields from the same responses without changing the SDK's input.
 function inspectRelation(trace, route, body) {
-  const detail = route === '/novel/player/video_detail/v1/';
+  const detail = route === DETAIL_ROUTE;
   if (!detail && !(trace.recommending && route === '/reading/bookapi/plan/v1/')) return;
   try {
     const bytes = body[0] === 31 && body[1] === 139 ? gunzipSync(body, { maxOutputLength: 8 * 1024 * 1024 }) : body;
@@ -145,7 +147,18 @@ function inspectRelation(trace, route, body) {
       return;
     }
     const video = data.video_data;
-    if (String(video.series_id_str || video.series_id) !== trace.seriesId) return;
+    const id = String(video.series_id_str || video.series_id);
+    if (id !== trace.seriesId || (video.series_id && String(video.series_id) !== trace.seriesId)) {
+      trace.mismatch = true;
+      return;
+    }
+    if (trace.directory) {
+      trace.series = {
+        id, title: video.series_title, description: video.series_intro, cover_url: video.series_cover,
+        episode_count: video.episode_cnt, content_type: video.content_type, related_album_id: video.related_album_id,
+        digg_count: video.digg_cnt, play_count: video.series_play_cnt,
+      };
+    }
     const book = data.video_relate_book?.book_info;
     trace.novel = novelInfo({
       related_novel_book_id: String(video.related_novel_book_id ?? ''),
@@ -170,7 +183,13 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
         throw new Error('不按标题推测系列关系');
       }
       if (route === '/novel/player/album_detail/v1/') req.relations.albumRequested = true;
-      metadata = ['/reading/bookapi/plan/v1/', '/novel/player/video_detail/v1/', '/novel/player/album_detail/v1/'].includes(route);
+      if (route === DETAIL_ROUTE && req.relations.reuse) {
+        const detail = req.relations.reuse;
+        req.relations.reuse = null;
+        return detail;
+      }
+      metadata = req.relations.directory ? req.metadata && route === DETAIL_ROUTE
+        : ['/reading/bookapi/plan/v1/', DETAIL_ROUTE, '/novel/player/album_detail/v1/'].includes(route);
     }
     const requestHeaders = { ...(req.headers || {}) };
     for (const name of Object.keys(requestHeaders)) {
@@ -215,7 +234,13 @@ function axiosTransport({ request = axios, timeout = 15000 } = {}) {
       }
     }
     const body = Buffer.from(response.data || []);
-    if (req.relations && metadata && response.status === 200) inspectRelation(req.relations, route, body);
+    if (req.relations && response.status === 200) {
+      inspectRelation(req.relations, route, body);
+      if (req.relations.directory && route === DETAIL_ROUTE && req.relations.series && metadata) {
+        req.relations.reuseBody = { status: 200, body, cookies: {},
+          headers: headers['content-encoding'] ? { 'content-encoding': headers['content-encoding'] } : {} };
+      }
+    }
     return {
       status: Number(response.status) || 0,
       headers,
@@ -369,6 +394,29 @@ function createOpenhongguoSource({
     if (!/^\d{1,30}$/.test(sid)) throw Object.assign(new Error('红果剧集编号无效'), { code: 'INVALID_OPTIONS' });
     const client = await withAbort(getClient(), options.signal);
     const query = async () => {
+      if (client.listEpisodes) {
+        const trace = { seriesId: sid, directory: true };
+        try {
+          const page = await invoke(() => client.listEpisodes(sid), options.signal, trace, options.metadata);
+          const rows = page?.items;
+          if (trace.mismatch || (Array.isArray(rows) && rows.some(row => row?.series_id && String(row.series_id) !== sid)))
+            throw Object.assign(new Error('openhongguo 分集归属不匹配'), { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+          // The SDK currently returns a single page. Never publish a preview as the entire series.
+          const count = Number(trace.series?.episode_count);
+          if (page?.has_more === false && Array.isArray(rows) && rows.length && count === rows.length &&
+              rows.every((row, i) => row?.number === i + 1 && row.series_id === sid &&
+                typeof row.id === 'string' && /^[1-9]\d{0,29}$/.test(row.id)) &&
+              new Set(rows.map(row => row.id)).size === count) {
+            if (options.sdkDetail && trace.reuseBody)
+              Object.assign(options.sdkDetail, { seriesId: sid, response: trace.reuseBody, novel: trace.novel });
+            return [{ series: { ...trace.series, novel: trace.novel }, episodes: rows }];
+          }
+        } catch (error) {
+          throwIfAborted(options.signal);
+          if (trace.mismatch) throw Object.assign(new Error('openhongguo 节目编号不匹配'), { code: 'VIDEO_DETAIL_EPISODE_MISMATCH' });
+          if (error?.code === 'ANONYMOUS_LIMITED' || !canFallback(error)) throw noteFailure(error);
+        }
+      }
       try { return await invoke(() => client.getSeriesBatch([sid]), options.signal, undefined, options.metadata); }
       catch (error) { throw noteFailure(error); }
     };
@@ -462,8 +510,12 @@ function createOpenhongguoSource({
     }
   }
 
-  async function relations(seriesId, { albumId, includeRecommendations = true, signal = requestContext()?.signal } = {}) {
+  async function relations(seriesId, { albumId, includeRecommendations = true, signal = requestContext()?.signal, sdkDetail } = {}) {
     const trace = { seriesId };
+    if (sdkDetail?.seriesId === seriesId) {
+      trace.reuse = sdkDetail.response;
+      trace.novel = sdkDetail.novel;
+    }
     async function optional(query) {
       const budget = boundedSignal(signal, 5000);
       try {
@@ -506,7 +558,8 @@ module.exports = {
   selectStreams,
   candidateFrom,
   createOpenhongguoSource,
-  search: (keyword, cursor, options) => provider.query(client => client.search(keyword, { tab: '剧集', cursor }), { ...options, scope: 'search' }),
+  search: (keyword, cursor, { tab = '剧集', ...options } = {}) =>
+    provider.query(client => client.search(keyword, { tab, cursor }), { ...options, scope: 'search' }),
   filterPanel: (genre, options) => provider.query(client => client.shortFilterPanel(genre), { ...options, scope: 'filter' }),
   filter: (selections, cursor, options) => provider.query(client => client.shortFilter({ selections, cursor }), { ...options, scope: 'filter' }),
   danmakuPage: (seriesId, vid, cursor, signal) => provider.query(client =>
