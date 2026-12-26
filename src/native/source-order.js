@@ -63,6 +63,7 @@ async function fromSources(scene, providers, { signal = requestContext()?.signal
   const order = PRIORITY[scene];
   const choices = prefer && order.includes(prefer) ? [prefer, ...order.filter(id => id !== prefer)] : order;
   let failure;
+  let emptySearch;
   for (const id of choices) {
     if ((pinned && pinned !== id) || !providers[id]) continue;
     // An anonymous App restriction must not be retried via another App implementation.
@@ -71,6 +72,10 @@ async function fromSources(scene, providers, { signal = requestContext()?.signal
     try {
       const result = await providers[id]();
       throwIfAborted(signal);
+      if (scene === 'search' && result?.partial === false && result.results?.length === 0) {
+        emptySearch = result;
+        continue;
+      }
       return result;
     } catch (error) {
       throwIfAborted(signal);
@@ -78,6 +83,8 @@ async function fromSources(scene, providers, { signal = requestContext()?.signal
       failure = error;
     }
   }
+  // An unavailable channel may still have matches. Don't cache a failed search as a miss.
+  if (emptySearch && !failure) return emptySearch;
   throw failure || new Error('没有适用的红果来源');
 }
 let activeOrder = [...SOURCE_IDS];

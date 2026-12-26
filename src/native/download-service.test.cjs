@@ -68,6 +68,12 @@ test('Hongguo search starts the fallback at page one and keeps partial results a
     safeErrorText: String, playbackSourceOrder: require('./source-order'), seriesSearch: require('./series-search'),
     async searchAtSource(keyword, { channel, page, cursor: token }) {
       calls.push([channel, page, token]);
+      if (keyword === 'failed-empty' && channel === 'openhongguo') throw new Error('network');
+      if (keyword === 'all-empty' || keyword === 'failed-empty' ||
+          (keyword === 'app-hit' && channel === 'openhongguo') ||
+          (keyword === 'web-hit' && channel !== 'web')) {
+        return { success: true, results: [], hasMore: false, total: 0 };
+      }
       if (keyword === 'cooldown') throw Object.assign(new Error('fixture cooldown'), { code: RATE_LIMITED, retryAt: 2000000000000 });
       if (channel === 'openhongguo' && (keyword === 'fallback' || page === 2)) throw new Error('HTTP 444');
       return { success: true, results: [{ series_id: String(page), series_title: `Fixture ${page}` }], hasMore: page === 1, cursor };
@@ -79,6 +85,20 @@ test('Hongguo search starts the fallback at page one and keeps partial results a
   const search = keyword => fetch(`http://127.0.0.1:${server.address().port}/v1/search?source=hongguo&q=${keyword}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
+  const firstPages = [['openhongguo', 1, null], ['app', 1, null], ['web', 1, null]];
+  for (const [keyword, channel, count] of [['app-hit', 'app', 2], ['web-hit', 'web', 3]]) {
+    const hit = await search(keyword);
+    assert.equal(hit.status, 200);
+    assert.deepEqual((await hit.json()).results.map(row => row.seriesId), ['1', '2']);
+    assert.deepEqual(calls.splice(0), [...firstPages.slice(0, count), [channel, 2, cursor]]);
+  }
+  const empty = await search('all-empty');
+  assert.equal(empty.status, 200);
+  assert.deepEqual((await empty.json()).results, []);
+  assert.deepEqual(calls.splice(0), firstPages);
+  assert.equal((await search('failed-empty')).status, 502);
+  assert.deepEqual(calls.splice(0), firstPages);
+
   let response = await search('fallback');
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).results.map(row => row.seriesId), ['1', '2']);

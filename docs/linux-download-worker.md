@@ -139,6 +139,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 ### 内容发现
 
 - 搜索传 `source`、`q` 和可选的 `limit`。默认 100，上限 100。参数 `source` 可取 `hongguo`、`xifan`、`hema`，省略时使用红果。
+- 红果搜索默认依次尝试 OpenHongGuo、Native App、官网。一个渠道完整返回空列表时继续下一渠道，取得非空结果即返回，不合并渠道。全部正常返回空列表才判定无结果。若有渠道请求失败且其余渠道均为空，返回错误。限流、拒绝访问及部分结果沿用原处理规则。
 - 分类先传 `source` 查询列表。浏览时加 `category` 和可选的 `page`，默认第 1 页。红果分类为 `real-drama`、`comic-drama`、`ai-drama`，可用返回的 `genres` 继续传 `genre` 筛选。西饭和河马使用来源返回的分类编号。
 - 榜单省略 `ranking` 可查询可用榜单。指定 `hot-drama`、`hot-real-drama`、`hot-comic-drama` 或 `hot-ai-drama` 返回对应的前 100 个节目。
 - 搜索、分类浏览和榜单使用 `results`，每条提供 `source`、`seriesId`、`title` 和 `total`。榜单另带 `rank`。字段缺失时沿用当前来源的数据范围。分类分页通过 `hasMore` 和 `nextPage` 判断。
