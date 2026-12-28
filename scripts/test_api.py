@@ -38,7 +38,8 @@ class Endpoint:
 SOURCE = Field("source", "来源", choices=("hongguo", "xifan", "hema"))
 SERIES_ID = Field("seriesId", "剧目 ID", required=True)
 EPISODE_ID = Field("episodeId", "分集 ID，可从节目详情的 episodes 取得", required=True)
-ITEMS = Field("items", '节目 JSON 数组，例如 [{"source":"hongguo","seriesId":"123456","types":["metadata"]}]',
+ITEMS = Field("items", '节目 JSON 数组，metadataScope 可选 series、episodes、both（默认），'
+              '例如 [{"source":"hongguo","seriesId":"123456","types":["metadata"],"metadataScope":"episodes"}]',
               json.loads, required=True)
 PAGINATION = (Field("offset", "偏移量"), Field("limit", "最多返回数 1–100"))
 JOB = "download-jobs/{jobId}"

@@ -251,3 +251,143 @@ test('programme progress stays running between episodes and through worker resta
   runtime.state.saveMetadataPart(secondRow, { status: 'failed', error: 'fixture' });
   check('partial');
 });
+
+function servicePlan(runtime, id, operation = 'download', work = [seriesInput, episodeInput]) {
+  const job = { id, root: runtime.root, run: id, phase: 'submit', operation, trackEpisodes: true,
+    origin: { kind: 'service', type: 'outputs', outputs: ['metadata'] } };
+  runtime.state.createBatch(job, [{ item: { source, seriesId: first } }]);
+  runtime.state.planOutputs(id, first, { detail: { series_id: first, series_title: id } },
+    work.map(input => ({ ...input, refresh: operation === 'update' })));
+  return job;
+}
+
+test('service executions share programme and episode data, retries and failures, then detach after a terminal result', t => {
+  const runtime = setup(t);
+  servicePlan(runtime, 'a');
+  const state = runtime.state;
+  const comment = state.nextMetadataPart('comments');
+  const stale = { ...comment };
+  assert.ok(state.saveMetadataPart(comment, { status: 'running' }));
+  assert.equal(state.saveMetadataPart(stale, { status: 'running' }), null);
+  servicePlan(runtime, 'b', 'update');
+  assert.equal(runtime.read('SELECT id FROM download_tasks').length, 4);
+  assert.equal(runtime.read('SELECT DISTINCT execution_id FROM collection_work_items').length, 4);
+  assert.equal(runtime.read('SELECT * FROM collection_work_items').length, 8);
+  assert.equal(state.nextMetadataPart('comments'), undefined);
+  state.metadataCheckpoint(comment, 'comments', { cursor: '12', pages: [1] });
+  state.saveMetadataPart(comment, { status: 'retry', retryAt: Date.now() - 1, attempts: 1 });
+  const retry = state.nextMetadataPart('comments');
+  assert.equal(retry.attempts, 1);
+  assert.equal(state.saveMetadataPart(comment, { status: 'failed' }), null);
+  assert.ok(state.saveMetadataPart(retry, { status: 'running', attempts: 1 }));
+  runtime.reopen();
+  const recovered = runtime.state.nextMetadataPart('comments');
+  assert.equal(recovered.execution_id, comment.execution_id);
+  assert.equal(runtime.state.saveMetadataPart(retry, { status: 'failed' }), null);
+  assert.equal(runtime.state.metadataCheckpoint(recovered, 'comments').cursor, '12');
+  assert.ok(runtime.state.saveMetadataPart(recovered, { status: 'failed', error: 'fixture' }));
+  for (const batch of ['a','b']) assert.equal(runtime.state.seriesTasks(batch).get(first).comments.failed, 1);
+  assert.equal(runtime.state.nextMetadataPart('comments'), undefined);
+  servicePlan(runtime, 'c', 'update');
+  const fresh = runtime.state.nextMetadataPart('comments');
+  assert.notEqual(fresh.execution_id, recovered.execution_id);
+  assert.equal(runtime.state.metadataCheckpoint(fresh, 'comments'), null);
+  assert.equal(runtime.state.tasks.read().length, 0);
+  runtime.state.tasks.replace([]);
+  assert.equal(runtime.read('SELECT * FROM download_tasks').length, 5);
+  assert.equal(runtime.state.videoQueue.pending(), 0);
+  assert.equal(runtime.state.knownDirectory(runtime.root, source, first).series_title, 'c');
+  assert.equal(runtime.state.knownDirectory('other', source, first), null);
+  assert.equal(runtime.state.knownDirectory(runtime.root, 'xifan', first), null);
+});
+
+test('successful shared collection commits both consumers, clears the checkpoint and only reuses for downloads', t => {
+  const runtime = setup(t);
+  const targets = [{ ...episodeInput, parts: ['comments'] }];
+  const firstJob = servicePlan(runtime, 'a', 'download', targets);
+  const state = runtime.state;
+  const row = state.nextMetadataPart('comments');
+  state.metadataCheckpoint(row, 'comments', { cursor: '32' });
+  servicePlan(runtime, 'b', 'update', targets);
+  state.saveBatch({ ...firstJob, paused: true });
+  const other = state.nextMetadataPart('comments');
+  assert.equal(other.batch, 'b');
+  assert.equal(state.metadataCheckpoint(other, 'comments').cursor, '32');
+  assert.ok(state.saveMetadataPart(other, { status: 'running' }));
+  assert.throws(() => state.saveMetadataPart(other, { status: 'completed' }), /未通过校验/);
+  const { record } = runtime.save(first, episode, 'comments',
+    { ...episodeDocument(first), kind: 'comments', comments }, false);
+  assert.ok(state.saveMetadataPart(other, { status: 'completed' }, [record]));
+  assert.equal(state.metadataCheckpoint(row, 'comments'), null);
+  for (const batch of ['a','b']) assert.equal(state.seriesTasks(batch).get(first).comments.completed, 1);
+  servicePlan(runtime, 'c', 'download', targets);
+  assert.equal(workItems(runtime, 'c').length, 0);
+  assert.equal(state.seriesTasks('c').get(first).comments.completed, 1);
+  servicePlan(runtime, 'd', 'update', targets);
+  const fresh = state.nextMetadataPart('comments');
+  assert.notEqual(fresh.execution_id, row.execution_id);
+  assert.equal(fresh.refresh, 1);
+});
+
+test('video queue claims atomically, preserves series positions, respects holds and retains delayed retries on restart', t => {
+  const runtime = setup(t);
+  const video = (id, series_id, vid_index, more) => ({ id, status: 'pending', hongguoInfo: { series_id, vid_index }, ...more });
+  runtime.state.tasks.update([video('a2', first, 2), video('b1', second, 1), video('a1', first, 1),
+    video('a3', first, 3, { status: 'failed', retryAt: 5000, sourceRetries: 2 }),
+    video('done', second, 2, { status: 'completed' }), video('failed', second, 3, { status: 'failed' })]);
+  const queue = runtime.state.videoQueue;
+  assert.equal(queue.pending(new Set(['a2'])), 2);
+  assert.equal(queue.next(10, () => true), 'a1');
+  assert.equal(queue.next(10, id => id !== 'a1'), 'b1');
+  assert.equal(queue.claim('a1', 10).status, 'downloading');
+  assert.equal(queue.claim('a1', 10), null);
+  assert.equal(queue.claim('a3', 10), null);
+  assert.equal(queue.nextRetry(10), 5000);
+  assert.equal(queue.nextRetry(10, new Set(['a3'])), Infinity);
+  runtime.reopen();
+  const recovered = runtime.state.videoQueue;
+  const retry = recovered.claim('a3', 5000);
+  assert.equal(retry.sourceRetries, 2);
+  assert.equal(retry.retryAt, undefined);
+  assert.equal(recovered.pending(), 2);
+  assert.equal(recovered.claim('done', 5000), null);
+  assert.equal(recovered.claim('failed', 5000), null);
+});
+
+test('interrupted planning resumes by type without exposing or duplicating partially planned work', t => {
+  const runtime = setup(t);
+  const db = new DatabaseSync(runtime.database);
+  try {
+    db.exec(`CREATE TRIGGER fail_comments BEFORE INSERT ON collection_work_items
+      WHEN NEW.data_type='comments' BEGIN SELECT RAISE(ABORT,'interrupted plan'); END`);
+    assert.throws(() => servicePlan(runtime, 'partial'), /interrupted plan/);
+    assert.equal(workItems(runtime, 'partial').length, 2);
+    assert.equal(runtime.state.nextMetadataPart('base'), undefined);
+    db.exec('DROP TRIGGER fail_comments');
+  } finally { db.close(); }
+  runtime.reopen();
+  assert.ok(runtime.state.outputPlan('partial', first));
+  assert.equal(workItems(runtime, 'partial').length, 4);
+  assert.equal(runtime.read('SELECT id FROM download_tasks').length, 4);
+  assert.equal(runtime.state.nextMetadataPart('base').batch, 'partial');
+});
+
+test('upgrade moves existing service checkpoints to a shared execution and preserves retry time', t => {
+  const runtime = setup(t);
+  const job = runtime.batch('previous', [first], ['metadata']);
+  runtime.state.planOutputs(job.id, first, {}, [{ ...episodeInput, parts: ['comments'] }]);
+  const old = runtime.state.nextMetadataPart('comments');
+  runtime.state.metadataCheckpoint(old, 'comments', { cursor: 'before-upgrade' });
+  const retryAt = Date.now() + 100000;
+  runtime.state.saveMetadataPart(old, { status: 'partial', attempts: 1, retryAt });
+  runtime.state.saveBatch({ ...job, origin: { ...job.origin, kind: 'service' } });
+  runtime.reopen();
+  const migrated = runtime.state.nextMetadataPart('comments');
+  assert.ok(migrated.execution_id);
+  assert.equal(migrated.retry_at, retryAt);
+  assert.equal(runtime.state.saveMetadataPart(migrated, { status: 'running' }), null);
+  runtime.reopen();
+  const row = runtime.state.nextMetadataPart('comments');
+  assert.equal(row.execution_id, migrated.execution_id);
+  assert.equal(runtime.state.metadataCheckpoint(row, 'comments').cursor, 'before-upgrade');
+});

@@ -77,14 +77,24 @@ function batchRequest(body) {
   if (body.items.length > MAX_BATCH_SERIES) throw new RequestError(400, '每批最多提交 500 个剧目');
   const items = new Map();
   for (const item of body.items) {
-    if (!item || typeof item.source !== 'string' || Object.keys(item).some(key => !['source','seriesId','types'].includes(key)))
+    if (!item || typeof item.source !== 'string' || Object.keys(item).some(key => !['source','seriesId','types','metadataScope'].includes(key)))
       throw new RequestError(400, '每项须提供 source、seriesId 和 types');
     const { source, seriesId } = seriesRequest(item.source, item.seriesId);
     if (!Array.isArray(item.types) || !item.types.length || item.types.some(type => !TYPES.includes(type)))
       throw new RequestError(400, 'types 须指定 media、metadata、comments 或 danmaku');
+    if (item.metadataScope !== undefined &&
+        (!item.types.includes('metadata') || !['series', 'episodes', 'both'].includes(item.metadataScope)))
+      throw new RequestError(400, 'metadataScope 仅适用于 metadata，可选 series、episodes 或 both');
     const key = source + '/' + seriesId;
-    const previous = items.get(key)?.types || [];
-    items.set(key, { source, seriesId, types: TYPES.filter(type => previous.includes(type) || item.types.includes(type)) });
+    const previous = items.get(key);
+    const types = TYPES.filter(type => previous?.types.includes(type) || item.types.includes(type));
+    const merged = { source, seriesId, types };
+    // Omit the default scope so existing idempotency keys keep the same request hash.
+    const scopes = [previous, item].filter(entry => entry?.types.includes('metadata'))
+      .map(entry => entry.metadataScope ?? 'both');
+    if (scopes.length && scopes[0] !== 'both' && scopes.every(scope => scope === scopes[0]))
+      merged.metadataScope = scopes[0];
+    items.set(key, merged);
   }
   return [...items.values()];
 }

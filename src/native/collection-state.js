@@ -109,11 +109,18 @@ function createCollectionState(db) {
   const write = db.prepare(`UPDATE series_tasks SET status=?,progress=?,attempts=?,retry_at=?,error=?,updated_at=? WHERE ${parentWhere}`);
   const setContext = db.prepare(`UPDATE series_tasks SET context=?,operation=? WHERE ${parentWhere}`);
   const setReuse = db.prepare(`UPDATE series_tasks SET reused=? WHERE ${parentWhere}`);
+  if (!db.prepare('PRAGMA table_info(collection_work_items)').all().some(column => column.name === 'execution_id')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE collection_work_items ADD COLUMN execution_id TEXT;
+      UPDATE collection_work_items SET execution_id=media_task_id WHERE media_task_id IS NOT NULL;
+      COMMIT;`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS collection_execution ON collection_work_items(execution_id) WHERE execution_id IS NOT NULL');
   const child = db.prepare(`SELECT * FROM collection_work_items WHERE ${childWhere}`);
   const addWork = db.prepare(`INSERT OR IGNORE INTO collection_work_items
     (batch_id,source,series_id,data_type,target_scope,episode_id,episode_index,media_task_id) VALUES (?,?,?,?,?,?,?,?)`);
   const updateWork = db.prepare(`UPDATE collection_work_items SET status=?,attempts=?,retry_at=?,error=?,error_code=?,
-    media_task_id=COALESCE(?,media_task_id),episode_index=COALESCE(?,episode_index),
+    media_task_id=COALESCE(?,media_task_id),execution_id=COALESCE(?,execution_id),episode_index=COALESCE(?,episode_index),
     refresh=COALESCE(?,refresh),published_identity=COALESCE(?,published_identity) WHERE ${childWhere}`);
   const dropWork = db.prepare(`DELETE FROM collection_work_items WHERE ${childWhere}`);
   const batchTasks = db.prepare('SELECT * FROM series_tasks WHERE batch_id=? ORDER BY series_id, data_type');
@@ -191,7 +198,7 @@ function createCollectionState(db) {
     }
     const added = addWork.run(...goal, index ?? null, mediaTask).changes;
     if (result.status) updateWork.run(result.status, result.attempts || 0, result.retryAt || 0, result.error || null,
-      collectionError(result), mediaTask, index ?? null, result.refresh == null ? null : Number(result.refresh),
+      collectionError(result), mediaTask, mediaTask, index ?? null, result.refresh == null ? null : Number(result.refresh),
       result.publishedIdentity ?? null, ...goal);
     return !!added;
   }
@@ -254,4 +261,4 @@ function createCollectionState(db) {
     reused: id => JSON.parse(parent.get(...id)?.reused || '{}'), child: (...goal) => child.get(...goal), rows: id => batchTasks.all(id) };
 }
 
-module.exports = { createCollectionState, TYPES, typeFor, activeWork, partForType, outputsForTypes, outputTaskTypes };
+module.exports = { createCollectionState, collectionError, TYPES, typeFor, activeWork, partForType, outputsForTypes, outputTaskTypes };

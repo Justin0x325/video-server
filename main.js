@@ -114,7 +114,7 @@ async function prepareHlsFile(playInfo, output, options = {}) {
 // ===== 下载任务管理 =====
 let downloadTasks = [];
 
-let downloadQueue = [];
+const videoById = new Map();
 
 let activeDownloads = 0;
 
@@ -249,6 +249,12 @@ function loadDownloadTasks() {
       qualityNotice: task.status === 'completed' ? task.qualityNotice || '' : '',
     };
   });
+  const recovered = [];
+  for (const [index, task] of downloadTasks.entries()) {
+    videoById.set(task.id, task);
+    if (saved[index].status !== task.status || saved[index].resumeAfterRestart) recovered.push(task);
+  }
+  return recovered;
 }
 
 /**
@@ -320,10 +326,9 @@ function saveDownloadTasks(changed, removed, artifacts = []) {
   else store.saveTasks(serializable);
 }
 
-/** 重试/继续类操作在持久化失败时恢复任务字段与队列，避免未保存的任务随后被启动。 */
+/** 重试/继续类操作在持久化失败时恢复任务字段，避免未保存的任务随后被启动。 */
 function snapshotQueueTasks(tasks) {
   return {
-    previousQueue: [...downloadQueue],
     snapshots: tasks.map(task => ({ task, previous: { ...task } })),
   };
 }
@@ -332,10 +337,6 @@ function restoreQueueTasks(snapshot) {
   for (const { task, previous } of snapshot.snapshots) {
     for (const key of Object.keys(task)) if (!(key in previous)) delete task[key];
     Object.assign(task, previous);
-  }
-  downloadQueue = snapshot.previousQueue;
-  for (const { task } of snapshot.snapshots) {
-    if (task.status === 'failed' && task.retryAt) armSourceRetry(task);
   }
 }
 
@@ -401,55 +402,49 @@ function upsertSeriesRegistry(data) {
 // 现在由 runTask 自行在结束时回调 pumpQueue，调度器只负责按并发上限派发。
 let hongguoDownloadReadyAt = 0;
 
-let downloadQueueTimer = null;
+let videoWakeTimer = null;
 
 function pumpQueue() {
-  clearTimeout(downloadQueueTimer);
-  downloadQueueTimer = null;
-  if (quitCleanup || batchClosing) return;
-  downloadQueue = downloadQueue.filter(task => task.status === 'pending');
-  // Recovered/retried episodes reuse their series' queue slots without overtaking another series.
-  const episodeSlots = new Map();
-  downloadQueue.forEach((task, index) => {
-    const seriesId = String(task.hongguoInfo?.series_id ?? '');
-    const episode = Number(task.hongguoInfo?.vid_index);
-    if (!seriesId || !Number.isSafeInteger(episode) || episode < 1) return;
-    const slots = episodeSlots.get(seriesId) || [];
-    slots.push(index);
-    episodeSlots.set(seriesId, slots);
-  });
-  for (const slots of episodeSlots.values()) {
-    const episodes = slots.map(index => downloadQueue[index])
-      .sort((a, b) => Number(a.hongguoInfo.vid_index) - Number(b.hongguoInfo.vid_index));
-    slots.forEach((index, order) => { downloadQueue[index] = episodes[order]; });
+  clearTimeout(videoWakeTimer);
+  if (quitCleanup || batchClosing || storageError || batchRunnerError) return;
+  const queue = store.getDownloadState().videoQueue;
+  try {
+    while (activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
+      const now = Date.now();
+      const proxyWait = downloadProxyPool?.waitMs() || 0;
+      let wakeAt = Infinity;
+      const id = queue.next(now, id => {
+        const task = videoById.get(id);
+        if (!task || runningDownloads.has(id) || batchTaskHeld(task)) return false;
+        const at = Math.max(/^\d{1,30}$/.test(String(task.hongguoInfo?.vid || '')) ? hongguoDownloadReadyAt : 0,
+          taskUsesDownloadProxy(task) ? now + proxyWait : 0);
+        if (at > now) { wakeAt = Math.min(wakeAt, at); return false; }
+        repairTaskDestination(task);
+        return !runningDownloadPaths.has(task.savePath);
+      });
+      if (!id) {
+        wakeAt = Math.min(wakeAt, queue.nextRetry(now, serviceHeldTasks));
+        if (Number.isFinite(wakeAt)) {
+          videoWakeTimer = setTimeout(pumpQueue, Math.max(1, Math.min(MAX_TIMER_MS, wakeAt - Date.now())));
+          videoWakeTimer.unref?.();
+        }
+        break;
+      }
+      const claimed = queue.claim(id, now);
+      if (!claimed) continue;
+      const task = videoById.get(id);
+      Object.assign(task, { status: claimed.status, cancelled: false, progress: 0, receivedBytes: 0, totalBytes: 0 });
+      delete task.error;
+      delete task.retryAt;
+      runningDownloads.add(id);
+      runningDownloadPaths.add(task.savePath);
+      activeDownloads++;
+      downloadRuns.set(id, runTask(task));
+    }
+    batchRunner?.wake();
+  } catch (error) {
+    batchRunnerError = safeErrorText(error?.message || error);
   }
-  if (downloadQueue.length) {
-    const conflicts = pathConflicts(downloadTasks);
-    for (const task of downloadQueue) if (!batchTaskHeld(task)) repairTaskDestination(task, conflicts);
-  }
-  const sourceCooldown = Math.max(0, hongguoDownloadReadyAt - Date.now());
-  const proxyCooldown = downloadProxyPool?.waitMs() || 0;
-  let nextStart = Infinity;
-  while (activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
-    const index = downloadQueue.findIndex(task => {
-      if (runningDownloads.has(task.id) || runningDownloadPaths.has(task.savePath) || batchTaskHeld(task)) return false;
-      const wait = Math.max(/^\d{1,30}$/.test(String(task.hongguoInfo?.vid || '')) ? sourceCooldown : 0,
-        taskUsesDownloadProxy(task) ? proxyCooldown : 0);
-      if (wait > 0) nextStart = Math.min(nextStart, wait);
-      return wait === 0;
-    });
-    if (index < 0) break;
-    const [task] = downloadQueue.splice(index, 1);
-    runningDownloads.add(task.id);
-    runningDownloadPaths.add(task.savePath);
-    activeDownloads++;
-    downloadRuns.set(task.id, runTask(task));
-  }
-  if (activeDownloads < MAX_CONCURRENT_DOWNLOADS && nextStart < Infinity) {
-    downloadQueueTimer = setTimeout(pumpQueue, nextStart);
-    downloadQueueTimer.unref?.();
-  }
-  batchRunner?.wake();
 }
 
 async function runTask(task) {
@@ -473,15 +468,6 @@ async function runTask(task) {
   }
 }
 
-/** 把等待中的任务重新排进队列（用于启动时自动续跑 / 一键启动） */
-function enqueuePendingTasks() {
-  const pending = downloadTasks.filter(
-    (t) => t.status === 'pending' && !downloadQueue.some((q) => q.id === t.id)
-  );
-  for (const t of pending) downloadQueue.push(t);
-  return pending.length;
-}
-
 // Give temporary source/transport failures a bounded recovery window.
 const SOURCE_RETRY_DELAYS = [3, 8, 15].map(minutes => minutes * 60000);
 
@@ -489,7 +475,6 @@ const TRANSFER_RETRY_DELAYS = [10, 30, 60].map(seconds => seconds * 1000);
 
 const REJECTION_RETRY_DELAYS = [15, 30, 60, 120, 300, 600].map(seconds => seconds * 1000);
 
-const sourceRetryTimers = new Map();
 
 let sourceRejectionStreak = 0;
 
@@ -552,42 +537,12 @@ function isDeferrableSourceError(task, error) {
   return [404, 410].includes(error?.mediaStatus) && normalizeDownloadQuality(task.downloadQuality) === 'auto';
 }
 
-function armSourceRetry(task) {
-  clearTimeout(sourceRetryTimers.get(task.id));
-  sourceRetryTimers.delete(task.id);
-  if ((batchTaskHeld(task))) return;
-  const at = task.retryAt;
-  sourceRetryTimers.set(task.id, setTimeout(() => {
-    sourceRetryTimers.delete(task.id);
-    if (task.status !== 'failed' || task.retryAt !== at || !downloadTasks.includes(task)
-      || (batchTaskHeld(task))) return;
-    if (Date.now() < at) { armSourceRetry(task); return; }
-    repairTaskDestination(task);
-    // Keep the plan durable while waiting for a free download slot.
-    task.status = 'pending'; task.progress = 0; task.receivedBytes = 0; task.totalBytes = 0; task.cancelled = false;
-    delete task.error;
-    if (!downloadQueue.some((t) => t.id === task.id)) downloadQueue.push(task);
-    try { saveDownloadTasks([task]); }
-    catch (error) {
-      // store reports storage-error; keep the plan for manual retry or the next launch.
-      task.status = 'failed'; task.error = storageError?.error || error.message;
-      delete task.retryAt;
-      downloadQueue = downloadQueue.filter(t => t.id !== task.id);
-      return;
-    }
-    pumpQueue();
-  }, Math.min(MAX_TIMER_MS, Math.max(1000, at - Date.now()))));
-}
-
-/** Manual retry, pause and resume take over from any scheduled automatic retry. */
 function clearSourceRetry(task) {
-  clearTimeout(sourceRetryTimers.get(task.id));
-  sourceRetryTimers.delete(task.id);
   delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
 }
 
 /**
- * 一键暂停：取消进行中的任务、清空等待队列、把等待中的标记为已停止。
+ * 暂停指定的执行任务，保留恢复时间。
  * 返回被暂停的任务数。
  */
 function pauseAllTasks(matches = null, preserveForRestart = false) {
@@ -603,14 +558,9 @@ function pauseAllTasks(matches = null, preserveForRestart = false) {
     delete task.retryAt;
     if (!preserveForRestart || !task.desktopBatchId) { delete task.sourceRetries; delete task.sourceRetryLimit; }
   }
-  downloadQueue = matches ? downloadQueue.filter(task => !matches(task)) : [];
   try { saveDownloadTasks(tasks); }
   catch (error) { restoreQueueTasks(snapshot); throw error; }
-  clearTimeout(downloadQueueTimer);
-  downloadQueueTimer = null;
   for (const task of tasks) {
-    clearTimeout(sourceRetryTimers.get(task.id));
-    sourceRetryTimers.delete(task.id);
     try { task.cancelSource?.cancel('用户一键暂停'); } catch (_) {}
     try { task.writer?.destroy(); } catch (_) {}
     delete task.cancelSource; delete task.writer;
@@ -1095,7 +1045,6 @@ async function executeHongguoDownload(task) {
       task.errorCode = RATE_LIMITED;
       task.retryAt = error.retryAt;
       task.error = error.message;
-      withoutDownloadProxy(() => armSourceRetry(task));
     } else {
       const retries = task.sourceRetries || 0;
       const publicLimited = numeric && sourceFailureIsPublicLimited(error);
@@ -1121,7 +1070,6 @@ async function executeHongguoDownload(task) {
         task.sourceRetries = retries + 1; task.retryAt = Date.now() + delay; task.sourceRetryLimit = delays.length;
         const wait = delay >= 120000 ? `${delay / 60000} 分钟` : `${delay / 1000} 秒`;
         task.error = `${error.message} 将在 ${wait}后自动重试（${retries + 1}/${delays.length}）。`;
-        withoutDownloadProxy(() => armSourceRetry(task));
       } else if (publicLimited) {
         delete task.sourceRetries;
         delete task.sourceRetryLimit;
@@ -1587,7 +1535,7 @@ function conversionNotice(meta) {
  * 返回新建的任务数。
  */
 async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality, nasDestination, selectionDestination, indexDirectories,
-  desktopBatchId, batchRun, trackMissingFiles = false, sourceChecked = false, mediaOnly = false, onAccepted, canCommit }) {
+  desktopBatchId, batchRun, trackMissingFiles = false, sourceChecked = false, mediaOnly = false, separateAttempts = false, onAccepted, canCommit }) {
   if (!Array.isArray(episodes) || episodes.length === 0) return 0;
   const settings = getCurrentSettings();
   const publicEpisodeLimit = typeof seriesRegistry === 'undefined' ? null
@@ -1619,14 +1567,16 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
   const keyFor = episode => JSON.stringify([String(episode.vid), Number(episode.vid_index)]);
   const episodeIndex = () => new Map(downloadTasks.filter(task => String(task.hongguoInfo?.series_id) === String(seriesId)
     && (!selectionDestination || task.savePath && pathInside(root, task.savePath)))
-    .map(task => [keyFor(task.hongguoInfo), task]));
+    .reverse().map(task => [keyFor(task.hongguoInfo), task]));
   let knownTasks = episodeIndex();
   const findTask = episode => knownTasks.get(keyFor(episode));
   const sameBatchRun = task => task.desktopBatchId === desktopBatchId && task.desktopBatchRun === batchRun;
   const parked = task => (task.resumeAfterRestart) && task.status !== 'completed'
     && normalizeDownloadQuality(task.downloadQuality) === downloadQuality;
+  const shareable = task => task.status === 'pending' || task.status === 'downloading' ||
+    task.status === 'failed' && !!task.retryAt;
   const replayed = task => batchRun && task && (sameBatchRun(task)
-    || task.status === 'failed' && task.retryAt);
+    || task.status === 'failed' && task.retryAt && normalizeDownloadQuality(task.downloadQuality) === downloadQuality);
   const candidates = localEpisodeCandidates(indexDirectories || selectionBatch.indexSelectionDirectories(root),
     { ...settings, root }, seriesId, cleanSeriesTitle);
   const episodeFilename = episode => nasDestination ? nasEpisodeFilename(nasDestination, episode)
@@ -1637,7 +1587,7 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
   for (const ep of episodes) {
     const dup = findTask(ep);
     if (replayed(dup)) continue;
-    if (dup && ['pending', 'downloading'].includes(dup.status) && normalizeDownloadQuality(dup.downloadQuality) !== downloadQuality) {
+    if (dup && isTaskInFlight(dup) && normalizeDownloadQuality(dup.downloadQuality) !== downloadQuality) {
       throw new Error('同一集已有其他清晰度的下载任务，请先停止该任务再重新选择');
     }
     if (dup?.status === 'completed' && hasCompleteTaskFile(dup)) {
@@ -1703,7 +1653,7 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
   for (const episode of episodes) {
     const current = findTask(episode);
     if (replayed(current)) continue;
-    if (current && ['pending', 'downloading'].includes(current.status) && normalizeDownloadQuality(current.downloadQuality) !== downloadQuality)
+    if (current && isTaskInFlight(current) && normalizeDownloadQuality(current.downloadQuality) !== downloadQuality)
       throw new Error('同一集已有其他清晰度的下载任务，请先停止该任务再重新选择');
     const ready = localReady.get(String(episode.vid));
     const file = ready?.savePath || path.join(downloadDir, episodeFilename(episode));
@@ -1730,17 +1680,19 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
 
   let created = 0;
   const changedTasks = [], newTasks = [], accepted = [];
-  const previousQueue = downloadQueue.slice();
   for (const ep of episodes) {
     const epIndexStr = String(ep.vid_index).padStart(3, '0');
     const filename = episodeFilename(ep);
     const finalPath = path.join(downloadDir, filename);
     const ready = localReady.get(String(ep.vid));
 
-    // 已有同一集在队列/已完成，避免重复建任务
-    const dup = findTask(ep);
+    // A terminal execution stays in the original batch. Only active work or a verified file is shared.
+    const previous = findTask(ep);
+    const fresh = separateAttempts && previous && !replayed(previous) && !shareable(previous) && !parked(previous)
+      && !(previous.status === 'completed' && hasCompleteTaskFile(previous));
+    const dup = fresh ? null : previous;
     if (dup) {
-      if (replayed(dup) || batchRun && (isTaskInFlight(dup) || parked(dup))) {
+      if (replayed(dup) || batchRun && (shareable(dup) || parked(dup))) {
         accepted.push({ taskId: dup.id, kind: sameBatchRun(dup) ? dup.desktopBatchAdmission || 'shared' : 'shared' });
         continue;
       }
@@ -1767,7 +1719,6 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
         if (nasReady.has(String(ep.vid)) && dup.status !== 'downloading' && !runningDownloads.has(dup.id)) {
           Object.assign(dup, { status: 'completed', progress: 100, endTime: Date.now(), fileIdentity: readFileIdentity(finalPath) });
           delete dup.error;
-          downloadQueue = downloadQueue.filter(task => task !== dup);
         }
       }
       if ((selectionDestination || ready) && !dup.nasDestination && !isTaskInFlight(dup) && !hasPendingTemporaries(dup)
@@ -1797,7 +1748,6 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
         dup.downloadQuality = downloadQuality;
         delete dup.actualQuality;
         delete dup.error;
-        if (!downloadQueue.some((t) => t.id === dup.id)) downloadQueue.push(dup);
         created++;
       }
       const kind = dup.status === 'completed' ? 'existing' : wasMissing ? 'repair' : 'download';
@@ -1859,7 +1809,6 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
     knownTasks.set(keyFor(ep), task);
     accepted.push({ taskId: task.id, kind });
     newTasks.push(task);
-    if (task.status === 'pending') downloadQueue.push(task);
     if (task.status === 'pending') created++;
   }
 
@@ -1870,7 +1819,7 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
   catch (error) {
     // An unpersisted submission must not start later through another queue action.
     downloadTasks = downloadTasks.filter(task => task.batchId !== batchId);
-    restoreQueueTasks({ snapshots: changedTasks, previousQueue });
+    restoreQueueTasks({ snapshots: changedTasks });
     throw error;
   }
   if (selectionDestination) {
@@ -1880,8 +1829,9 @@ async function enqueueEpisodes({ seriesId, seriesTitle, episodes, cover, quality
       queueAutomaticMetadata(task);
     }
   }
+  for (const task of newTasks) videoById.set(task.id, task);
   onAccepted?.(accepted);
-  pumpQueue();
+  if (!onAccepted) pumpQueue();
   return created;
 }
 
@@ -2020,19 +1970,15 @@ function releaseServiceTasks(tasks) {
     && task.status !== 'completed' && task.resumeAfterRestart);
   if (released.length) {
     const snapshot = snapshotQueueTasks(released);
-    const queued = new Set(downloadQueue.map(task => task.id));
     for (const task of released) {
       const next = restartDownloadTask(task);
       delete task.resumeAfterRestart;
       delete task.resumeRetryAt;
       Object.assign(task, next);
-      if (task.status === 'pending' && !queued.has(task.id)) downloadQueue.push(task);
     }
     try { saveDownloadTasks(released); }
     catch (error) { restoreQueueTasks(snapshot); throw error; }
   }
-  for (const task of tasks) if (!batchTaskHeld(task) && task.status === 'failed' && task.retryAt
-    && !sourceRetryTimers.has(task.id)) armSourceRetry(task);
 }
 
 function refreshServiceTaskHolds(state, tasks, { stop = false, restore = true } = {}) {
@@ -2057,7 +2003,7 @@ function refreshServiceTaskHolds(state, tasks, { stop = false, restore = true } 
 }
 
 function batchAdmissionCapacity() {
-  return Math.max(0, BATCH_QUEUE_BUFFER - downloadQueue.filter(task => !batchTaskHeld(task)).length - runningDownloads.size);
+  return Math.max(0, BATCH_QUEUE_BUFFER - store.getDownloadState().videoQueue.pending(serviceHeldTasks) - runningDownloads.size);
 }
 
 function pauseBatchForDisk(id, failedTask) {
@@ -2098,7 +2044,8 @@ function batchDetail(detail, classification) {
 function planSeriesOutputs(state, job, item, detail) {
   const selection = job.origin.selection?.[item.seriesId];
   const types = outputTaskTypes(job.origin, item.seriesId);
-  const parts = types.filter(type => type !== 'media').map(partForType);
+  const scope = job.origin.metadataScopes?.[item.seriesId] ?? 'both';
+  const parts = types.filter(type => type !== 'media' && !(type === 'metadata' && scope === 'series')).map(partForType);
   const { available } = selectionBatch.readEpisodeDirectory(detail, item.seriesId);
   const selected = (kind, episode) => !selection || selection[kind].some(
     item => item.episodeId === String(episode.vid) && item.index === Number(episode.vid_index));
@@ -2123,7 +2070,7 @@ function planSeriesOutputs(state, job, item, detail) {
     }
   }
   const metadataWork = [
-    ...(types.includes('metadata') && (!selection || selection.seriesMetadata)
+    ...(types.includes('metadata') && scope !== 'episodes' && (!selection || selection.seriesMetadata)
       ? [{ source: item.source, episodeId: '', refresh: job.operation === 'update' || !!selection?.refreshSeries }] : []),
     ...metadata.map(episode => {
       const episodeId = String(episode.vid);
@@ -2161,6 +2108,10 @@ function startDownloadBatchRunner(state) {
       if (job.origin?.type === 'outputs') {
         const existing = state.outputPlan(job.id, item.seriesId);
         if (existing) return existing.admission;
+        if (job.operation === 'download' && job.origin.kind === 'service') {
+          const known = state.knownDirectory(job.root, item.source, item.seriesId);
+          if (known) return planSeriesOutputs(state, job, item, known);
+        }
       }
       const selection = job.origin?.selection?.[item.seriesId];
       const capturesMetadata = job.origin?.type === 'outputs'
@@ -2168,7 +2119,7 @@ function startDownloadBatchRunner(state) {
         : job.origin?.metadataIndependent;
       const metadata = capturesMetadata && (item.source === 'hongguo' ||
         (['xifan', 'hema'].includes(item.source) && (!selection || selection.seriesMetadata) &&
-          (job.operation === 'update' || selection?.refreshSeries ||
+          (job.origin.metadataScopes?.[item.seriesId] === 'episodes' || job.operation === 'update' || selection?.refreshSeries ||
             !state.checkedArtifact(job.root, item.source, item.seriesId, '', 'metadata'))));
       const detail = await hongguo.fetchEpisodeList(item.seriesId, { contentType: item.contentType, force: true,
         ...(metadata && { metadata: true }) });
@@ -2209,7 +2160,7 @@ function startDownloadBatchRunner(state) {
       const conflicted = pathConflicts(downloadTasks);
       const completed = new Map(downloadTasks.filter(task => task.status === 'completed' && String(task.hongguoInfo?.series_id) === item.seriesId
         && task.savePath && pathInside(job.root, task.savePath))
-        .map(task => [String(task.hongguoInfo.vid), task]));
+        .reverse().map(task => [String(task.hongguoInfo.vid), task]));
       const remaining = episodes.filter(episode => {
         state.checkedArtifact(job.root, item.source, item.seriesId, String(episode.vid), 'media', Number(episode.vid_index));
         const existing = completed.get(String(episode.vid));
@@ -2231,7 +2182,8 @@ function startDownloadBatchRunner(state) {
           cover: detail.cover, episodes: remaining, quality: job.quality, indexDirectories: recentDownloadDirectoryIndex(job.root),
           selectionDestination: { root: job.root, source: item.source, category: classification.category, genre: classification.genre,
             flatOutput: job.origin.flatOutput },
-          mediaOnly: job.origin.type === 'outputs' || !!job.origin.metadataIndependent, sourceChecked: true, desktopBatchId: job.id, batchRun: job.run, trackMissingFiles: !!job.update, canCommit: stillCurrent,
+          separateAttempts: !!job.operation, mediaOnly: job.origin.type === 'outputs' || !!job.origin.metadataIndependent,
+          sourceChecked: true, desktopBatchId: job.id, batchRun: job.run, trackMissingFiles: !!job.update, canCommit: stillCurrent,
           onAccepted: records => admissions.push(...records) });
         return { taskIds: admissions.map(({ taskId }) => taskId), count, admissions, artifacts };
       } catch (error) {
@@ -2241,8 +2193,7 @@ function startDownloadBatchRunner(state) {
     },
     onAdmitted(_job, taskIds) {
       const held = new Set(taskIds.filter(id => serviceHeldTasks.has(id)));
-      if (!held.size) return;
-      try { refreshServiceTaskHolds(state, downloadTasks.filter(task => held.has(task.id))); }
+      try { if (held.size) refreshServiceTaskHolds(state, downloadTasks.filter(task => held.has(task.id))); }
       catch (_) { /* The existing storage error keeps the worker paused. */ }
       pumpQueue();
     },
@@ -2412,7 +2363,7 @@ function serviceDownloadBackend(state) {
       return { success: !error, worker: error ? 'degraded' : 'ready',
         upstream: upstream && { ...upstream, cooldowns: (upstream.cooldowns || []).map(entry =>
           ({ ...entry, retryAt: isoTime(entry.retryAt) })) },
-        queue: { pending: downloadQueue.length, running: runningDownloads.size },
+        queue: { pending: state.videoQueue.pending(serviceHeldTasks), running: runningDownloads.size },
         ...(error && { error: safeErrorText(error) }) };
     },
     deleteArtifact({ source, seriesId, episodeId, kind }) {
@@ -2434,8 +2385,10 @@ function serviceDownloadBackend(state) {
       ensureQueue();
       const seriesIds = items.map(item => item.seriesId);
       const typesBySeries = Object.fromEntries(items.map(item => [item.seriesId, item.types]));
+      const metadataScopes = Object.fromEntries(items.filter(item => item.metadataScope)
+        .map(item => [item.seriesId, item.metadataScope]));
       const outputs = outputsForTypes(items.flatMap(item => item.types));
-      const origin = { kind: 'service', type: 'outputs', operation, seriesIds, outputs, typesBySeries,
+      const origin = { kind: 'service', type: 'outputs', operation, seriesIds, outputs, typesBySeries, metadataScopes,
         flatOutput: true, requestIdentity: request };
       const rows = items.map(({ source, seriesId }) => ({ source, seriesId, title: seriesId }));
       persistSelectionBatch({ plans: [], summary: { root: serviceOptions.root, quality: 'auto', rows } }, null, origin, id);
@@ -2541,7 +2494,8 @@ function serviceDownloadBackend(state) {
 }
 
 function isTaskInFlight(task) {
-  return task.status === 'pending' || task.status === 'downloading' || runningDownloads.has(task.id);
+  return task.status === 'pending' || task.status === 'downloading' ||
+    (task.status === 'failed' && !!task.retryAt) || runningDownloads.has(task.id);
 }
 
 // ===== 动态取源策略：签名包热更新，只允许声明式官方请求配置 =====
@@ -2562,8 +2516,9 @@ async function startWorker() {
     }
     upstreamScheduler = createRequestScheduler({ state, ...requestSettings() });
     startDownloadBatchRunner(state);
-    loadDownloadTasks();
+    const recovered = loadDownloadTasks();
     await recoverPublishedDownloads();
+    if (recovered.length) saveDownloadTasks(recovered);
     refreshServiceTaskHolds(state, downloadTasks, { restore: false });
     loadSeriesRegistry();
     try { rebuildSeriesRegistryFromTasks(); } catch (_) { /* Storage errors are reported by health. */ }
@@ -2619,8 +2574,7 @@ async function startWorker() {
       const conflicts = pathConflicts(downloadTasks);
       for (const task of downloadTasks) if (pendingMetadata.has(task.id)) queueDownloadMetadata(task, conflicts);
     }
-    for (const task of downloadTasks) if (task.status === 'failed' && task.retryAt) armSourceRetry(task);
-    if (enqueuePendingTasks()) pumpQueue();
+    pumpQueue();
     batchRunner.wake();
     outputMetadataWorker.wake();
     if (appSourcePacks) {
@@ -2642,10 +2596,10 @@ app.on('before-quit', event => {
   upstreamScheduler?.close();
   batchClosing = true;
   const pending = [batchRunner?.stop(), outputMetadataWorker?.stop(), ...downloadRuns.values()].filter(Boolean);
-  const downloading = downloadQueue.length || pending.length || sourceRetryTimers.size;
-  if (!downloading) return;
+  clearTimeout(videoWakeTimer);
+  if (!pending.length) return;
   event.preventDefault();
-  try { pauseAllTasks(null, true); }
+  try { pauseAllTasks(task => runningDownloads.has(task.id), true); }
   catch (_) { app.exit(1); return; }
   let timer;
   quitCleanup = Promise.race([

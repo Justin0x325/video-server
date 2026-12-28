@@ -336,6 +336,89 @@ test('jobs share one cross-source contract, with normalized idempotency and page
   assert.equal((await request(first.location + '/retry', { body: {} })).status, 404);
 });
 
+test('each job item selects series or all episode metadata independently of other types', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const { backend, plan } = fixtureBackend(state, os.tmpdir());
+  const request = await fixtureServer(t, backend);
+  const source = 'hongguo';
+  const items = [
+    { source, seriesId: '123456', types: ['metadata', 'comments'], metadataScope: 'series' },
+    { source, seriesId: '123457', types: ['metadata'], metadataScope: 'episodes' },
+    { source, seriesId: '123458', types: ['metadata'] },
+  ];
+  for (const operation of ['download', 'update']) {
+    const submitted = await request('/v1/' + operation + '-jobs', { body: { items } });
+    assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+    const job = state.getBatch(submitted.data.batchId);
+    for (const { item } of state.listBatchItems(job.id, 10, 0)) {
+      const episodes = [1, 2, 3].map(i => ({ vid: String(780000 + i), vid_index: i, locked: i === 3 }));
+      plan(state, job, item, { series_id: item.seriesId, episodes });
+      const work = vid => state.getMetadataWork(job.id, item.seriesId, vid);
+      assert.equal(!!work(''), item.seriesId !== '123457');
+      assert.equal(work('780003'), undefined);
+      for (const vid of ['780001', '780002']) {
+        const payload = JSON.parse(work(vid).payload);
+        assert.deepEqual(payload.parts, item.seriesId === '123456' ? ['comments'] : ['base']);
+        assert.equal(payload.refresh, operation === 'update');
+      }
+    }
+    const detail = await request(submitted.location);
+    assert.deepEqual(detail.data.items.map(item => item.tasks.metadata.total), [1, 2, 3]);
+    assert.equal(detail.data.items[0].tasks.comments.total, 2);
+  }
+});
+
+test('metadata scopes merge by union and keep the original idempotency identity for both', async t => {
+  const state = openDownloadState(':memory:');
+  t.after(() => state.close());
+  const { backend } = fixtureBackend(state, os.tmpdir());
+  const request = await fixtureServer(t, backend);
+  const item = { source: 'hongguo', seriesId: '123456', types: ['metadata'] };
+  const series = { ...item, metadataScope: 'series' };
+  const episodes = { ...item, metadataScope: 'episodes' };
+  const comments = { ...item, types: ['comments'] };
+  const post = (items, key) => request('/v1/download-jobs', { body: { items }, key });
+  assert.equal((await post([item], 'old')).status, 202);
+  assert.equal((await post([{ ...item, metadataScope: 'both' }], 'old')).status, 200);
+  assert.equal((await post([episodes, series], 'old')).status, 200);
+  assert.equal((await post([series], 'old')).status, 409);
+  assert.equal((await post([series, comments], 'scoped')).status, 202);
+  assert.equal((await post([comments, series, series], 'scoped')).status, 200);
+  assert.equal((await post([episodes, comments], 'scoped')).status, 409);
+  for (const invalid of [null, '', ['series'], 'episode', 'ALL'])
+    assert.equal((await post([{ ...item, metadataScope: invalid }])).status, 400);
+  assert.equal((await post([{ ...comments, metadataScope: 'episodes' }])).status, 400);
+  assert.equal((await post([{ ...episodes, episodeId: '123457' }])).status, 400);
+});
+
+test('series-only metadata survives restart and reuses an existing programme without scheduling episodes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metadata-scope-'));
+  const db = path.join(root, 'state.sqlite');
+  let state = openDownloadState(db);
+  t.after(() => { state.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const item = { source: 'hongguo', seriesId: '123456', types: ['metadata'], metadataScope: 'series' };
+  const { artifactRecord } = require('./artifact-files');
+  const file = path.join(root, '123456_metadata.json');
+  fs.writeFileSync(file, JSON.stringify({ kind: 'series', source: item.source, series_id: item.seriesId,
+    public: { status: 'available' }, episodes: [{ episode_id: '123457', index: 1 }] }));
+  state.registerArtifacts([artifactRecord(root, file, { seriesId: item.seriesId, episodeId: '', index: null, kind: 'metadata' })]);
+  const submitted = ['download', 'update'].map(operation =>
+    fixtureBackend(state, root).backend.submit({ items: [item], operation }));
+  state.close();
+  state = openDownloadState(db);
+  const { plan } = fixtureBackend(state, root);
+  for (const { batchId, operation } of submitted) {
+    const job = state.getBatch(batchId);
+    plan(state, job, state.listBatchItems(batchId, 1, 0)[0].item,
+      { series_id: item.seriesId, episodes: [{ vid: '123457', vid_index: 1 }] });
+    const { metadata } = state.seriesTasks(batchId).get(item.seriesId);
+    assert.equal(metadata.target, 1);
+    assert.equal(metadata.completed, operation === 'download' ? 1 : 0);
+    assert.equal(state.getMetadataWork(batchId, item.seriesId, '123457'), undefined);
+  }
+});
+
 test('verified media is counted for download and excluded from the update target', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'collection-media-target-'));
   const state = openDownloadState(':memory:');
@@ -459,6 +542,8 @@ test('task errors aggregate current targets by code, retain the earliest retry a
   save(0, { status: 'completed' });
   assert.deepEqual((await task()).errors[1],
     { code: 'UPSTREAM_RATE_LIMITED', count: 1, retryAt: new Date(retryAt + 1).toISOString() });
+  // A terminal failure requires a fresh execution before the target can recover.
+  assert.equal(state.enqueueMetadata(id, series, [work[2]], { retry: true }), true);
   for (const i of [1, 2, 3]) save(i, { status: 'completed' });
   assert.equal((await task()).errors, undefined);
 });

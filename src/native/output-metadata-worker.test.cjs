@@ -63,7 +63,8 @@ async function setup(t, handlers, series = sid, source = 'hongguo') {
   return {
     root, open, stop, db: () => state, lookups: () => lookups,
     plan: (batch, parts, items = [input], operation = 'download') => {
-      state.createBatch({ id: batch, root, operation, createdAt: Date.now(), phase: 'settled', origin: { type: 'outputs', outputs: ['metadata'] } }, []);
+      state.createBatch({ id: batch, root, operation, createdAt: Date.now(), phase: 'settled',
+        origin: { type: 'outputs', outputs: ['metadata'], ...(handlers.service && { kind: 'service' }) } }, []);
       state.planOutputs(batch, series, { metadataTotal: items.length }, items.map(item => ({ ...item, parts })));
 
       active.worker.wake();
@@ -509,6 +510,7 @@ test('concurrent restartable updates share a refreshed artifact, while a later u
   t.after(release);
   let refreshCalls = 0;
   const runtime = await setup(t, {
+    service: true,
     base: async ({ force }) => {
       if (force && ++refreshCalls === 1) {
         entered();
@@ -586,14 +588,15 @@ test('discussion refresh replaces old items and resumes only its own capture', a
 test('a SQLite COMMIT failure restores the previous inode and timestamp before retrying publication', async t => {
   const { DatabaseSync } = require('node:sqlite');
   const logs = [];
+  let sql;
+  t.after(() => sql?.close());
   const runtime = await setup(t, { comments: async () => commentsDone, danmaku: async () => danmakuDone, log: (...args) => logs.push(args) });
   runtime.plan('seed', ['base']);
   await until(() => runtime.tasks('seed').metadata.completed === 1);
   const initial = runtime.key('metadata');
   const file = path.join(runtime.root, initial.relative_path);
   const contents = await fs.readFile(file, 'utf8');
-  const sql = new DatabaseSync(path.join(runtime.root, 'state.sqlite'));
-  t.after(() => sql.close());
+  sql = new DatabaseSync(path.join(runtime.root, 'state.sqlite'));
   sql.exec(`CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
     CREATE TABLE fixture_commit_failure (id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
     CREATE TRIGGER reject_publish AFTER UPDATE OF identity ON artifacts WHEN new.identity!=old.identity
@@ -704,4 +707,22 @@ test('programme JSON includes independent relations and retains valid sections a
   assert.deepEqual(second.related_works, first.related_works);
   assert.ok(!Object.hasOwn(second, 'album'));
   assert.equal(requests.length, 2);
+});
+
+test('one upstream comment failure settles every linked service job without replaying the request', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  let requests = 0;
+  const runtime = await setup(t, {
+    service: true,
+    comments: async () => { requests++; await gate; failure(); },
+    danmaku: failure,
+  });
+  runtime.plan('initial', ['comments']);
+  await until(() => requests === 1);
+  runtime.plan('following', ['comments'], [{ ...input, refresh: true }], 'update');
+  release();
+  await until(() => runtime.tasks('initial').comments.failed && runtime.tasks('following').comments.failed);
+  assert.equal(requests, 1);
 });

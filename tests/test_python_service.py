@@ -117,7 +117,7 @@ class ServiceTest(unittest.TestCase):
                     self.assertEqual(json.loads(body)["path"], route)
                     self.assertEqual(json.loads(body)["auth"], "Bearer worker-test")
                 for route in ("/v1/download-jobs", "/v1/update-jobs"):
-                    payload = '{"items":[{"source":"hongguo","seriesId":"123456","types":["media"]}]}'
+                    payload = '{"items":[{"source":"hongguo","seriesId":"123456","types":["media","metadata"],"metadataScope":"episodes"}]}'
                     status, headers, body = request("POST", route, body=payload, extra={"Idempotency-Key": "test-key"})
                     self.assertEqual(status, 202)
                     self.assertEqual(headers["Location"], f"/v1/download-jobs/{JOB}")
@@ -475,7 +475,7 @@ class ApiConsoleTest(unittest.TestCase):
         self.assertEqual(key, "test-key")
 
     def test_update_submission_uses_the_same_items_contract_and_remembers_the_batch(self):
-        items = [{"source": "hongguo", "seriesId": "123456", "types": ["comments"]}]
+        items = [{"source": "hongguo", "seriesId": "123456", "types": ["comments", "metadata"], "metadataScope": "series"}]
         prompts = ["8", json.dumps(items), "y", "update-key", "9", "", "0", "5", "0"]
         with patch("builtins.input", side_effect=prompts), redirect_stdout(StringIO()), \
                 patch.object(test_api.Client, "send", side_effect=[{"batchId": JOB}, {"batchId": JOB}]) as send:

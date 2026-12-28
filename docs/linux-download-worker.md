@@ -160,7 +160,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 - 不同官方分组有各自编号时，`related_works.groups` 分别保存系列与合集的编号、名称、简介、封面、季数和 `members`。成员只引用 `series_id` 和本组的 `index`，从 `related_works.seasons` 取节目详情。此时顶层 `season_count` 是去重后的节目数，季序按各分组读取。单组时沿用原字段，若声明季数大于列表长度，不应视为采全。
 - **兼容变更**：新生成的 `/v1/series` 响应和整剧 JSON 不再提供顶层 `album`。旧文件可以原样读取。原来读取 `album.seasons` 的调用方应改读 `related_works.seasons`，同时兼容旧文件中的独立 `album`。更新会合并已验证的历史关系，不需要重新下载视频。
 
-上述请求使用 Metadata 配额。系列查询使用 `/novel/player/video_detail/v1/` 和 `/reading/bookapi/plan/v1/`，推荐以不同参数请求同一 plan 路径，合集使用 `/novel/player/album_detail/v1/`。各部分独立获取，缺失时为 `null`。刷新时未取到的部分保留旧值，已知合集 ID 变化时不沿用原合集及其系列。已有完整文件按下载补缺策略复用，需补齐这些字段时提交 `/v1/update-jobs` 并选择 `["metadata"]`，会同时刷新该剧的分集基础信息。
+上述请求使用 Metadata 配额。系列查询使用 `/novel/player/video_detail/v1/` 和 `/reading/bookapi/plan/v1/`，推荐以不同参数请求同一 plan 路径，合集使用 `/novel/player/album_detail/v1/`。各部分独立获取，缺失时为 `null`。刷新时未取到的部分保留旧值，已知合集 ID 变化时不沿用原合集及其系列。已有完整文件按下载补缺策略复用，需补齐这些字段时提交 `/v1/update-jobs` 并选择 `["metadata"]`，默认同时刷新该剧的分集基础信息。只刷新节目时指定 `metadataScope: "series"`。
 
 ### 红果来源优先级
 
@@ -205,16 +205,34 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 ```json
 {
   "items": [
-    {"source": "hongguo", "seriesId": "123456", "types": ["media", "metadata"]},
-    {"source": "xifan", "seriesId": "xifan:source:series", "types": ["metadata"]},
+    {"source": "hongguo", "seriesId": "123456", "types": ["media", "metadata"], "metadataScope": "series"},
+    {"source": "xifan", "seriesId": "xifan:source:series", "types": ["metadata"], "metadataScope": "episodes"},
     {"source": "hongguo", "seriesId": "789012", "types": ["comments", "danmaku"]}
   ]
 }
 ```
 
-每批接受 1 至 500 个节目条目，按 `source` 和 `seriesId` 合并重复条目并取类型并集。幂等判断包含操作和规范化后的节目、类型集合。相同键更改操作或所选内容会返回 409。受理响应包含 `batchId`、`operation` 和 `reused`，`Location` 指向批次详情。
+仅当该条目的 `types` 包含 `metadata` 时，才可指定 `metadataScope`。下载与更新使用相同的范围规则。假设目录有 N 个可用分集（不含锁定集），批次详情按下表计算 `tasks.metadata.total`。
 
-下载复用完整成果并计入完成数。更新的 `media` 目标是新增或缺失的视频，已就绪的视频不计入更新目标。更新的 `metadata`、`comments`、`danmaku` 会重新采集所选类型的全部目标。结果完整并安全发布后，成果时间才改变。评论和弹幕刷新仅使用本次采集与本工作项的断点。下载补缺可复用之前的部分采集数据。刷新失败时保留原有可用成果与采集时间。若文件已替换但 SQLite 提交失败，Worker 会恢复旧文件并重试登记；进程中断后，Worker 根据发布凭据校验并登记已发布的文件。相同目标的并发刷新可共享在提交后发布、身份核对通过的刷新产物。当前仅红果提供评论和弹幕，其他来源的这些类型按 `skipped` 处理。
+| `metadataScope` | 采集的基础 JSON | 目标数 |
+| --- | --- | --- |
+| `series` | 仅节目，节目 JSON 仍包含分集目录 | 1 |
+| `episodes` | 仅全部可用分集 | N |
+| `both` 或省略 | 节目及全部可用分集 | N + 1 |
+
+该字段不改变视频、评论、弹幕的采集范围。请求不能指定单集 ID。取值无效或未选择 `metadata` 却指定范围时返回 400。
+
+每批接受 1 至 500 个节目条目，按 `source` 和 `seriesId` 合并重复条目并取类型及元数据范围的并集。仅选择其他类型的条目不扩大元数据范围。`series` 和 `episodes` 合并等同于 `both`。幂等判断包含操作和规范化后的节目、类型、范围。旧请求与显式选择 `both` 等价。相同键更改操作或所选内容会返回 409。受理响应包含 `batchId`、`operation` 和 `reused`，`Location` 指向批次详情。
+
+普通下载以相同输出根目录、来源、节目最近一次成功取得的目录为准。首次没有目录时从来源获取。需要发现新增分集时提交更新任务，更新会重新获取目录。目录获取失败会体现在对应节目的任务状态中。
+
+下载复用完整成果并计入完成数。更新的 `media` 目标是新增或缺失的视频，已就绪的视频不计入更新目标。更新的 `metadata`、`comments`、`danmaku` 会重新采集所选类型的全部目标。结果完整并安全发布后，成果时间才改变。评论和弹幕刷新沿用同一次执行的分页断点。下载补缺可复用之前的部分采集数据。刷新失败时保留原有可用成果与采集时间。若文件已替换但 SQLite 提交失败，Worker 会恢复旧文件并重试登记；进程中断后，Worker 根据发布凭据校验并登记已发布的文件。当前仅红果提供评论和弹幕，其他来源的这些类型按 `skipped` 处理。
+
+### 跨批次共享和恢复
+
+同一输出根目录下，来源、节目、资源类型和目标分集身份（分集 ID 与集序）相同的工作可以共用一次执行。节目基础元数据单独判断。视频还要匹配清晰度策略。更新即使已有 JSON 也会创建工作项，遇到同一目标正在排队、执行或等待重试时会加入该次执行。各批次共享重试、成功及最终失败。已结束的执行不会接收新工作项。
+
+SQLite 保存等待任务和重试时间。Worker 按可用并发数领取，重启后先核对发布凭据，再恢复未完成的工作。视频分段安排，沿用原有的批次进度和容量限制。成功复用的目标只计入节目任务的完成数，不生成待采集工作项。批次历史不会因后续更新或补缺而改写。
 
 ### 批次进度
 
@@ -251,7 +269,7 @@ Python 服务默认监听 `127.0.0.1:8080`。请求使用 `Authorization: Bearer
 }
 ```
 
-状态取值为 `pending`、`running`、`completed`、`partial`、`failed`、`skipped`。节目任务开始后，分集切换和等待自动重试期间均显示为 `running`。基础元数据总数含整剧 JSON。批次状态和完成数来自 SQLite 持久化的节目级任务，后续文件修改或删除不回写历史进度。逐集成果使用成果接口查询。
+状态取值为 `pending`、`running`、`completed`、`partial`、`failed`、`skipped`。节目任务开始后，分集切换和等待自动重试期间均显示为 `running`。基础元数据总数按所选范围计算。批次状态和完成数来自 SQLite 持久化的节目级任务，后续文件修改或删除不回写历史进度。逐集成果使用成果接口查询。
 
 批次详情的 `items[].tasks` 中，有当前错误的类型附带 `errors`。每个错误码的 `count` 统计当前受影响的目标数，同一目标多次重试计一次。目录准备失败按一次节目级错误记录。`retryAt` 为该组最早的计划重试时间，组内都没有计划重试时为 `null`。计数包含自动重试中的目标，`failed` 仅统计终态失败目标。正常分页续采和跳过不产生错误。目标重新执行或完成后移除对应错误。历史任务可能只有 `message`。
 

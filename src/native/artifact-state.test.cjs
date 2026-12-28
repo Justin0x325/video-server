@@ -8,9 +8,8 @@ const { artifactRecord, currentArtifact, deleteArtifactFile } = require('./artif
 
 test('artifact state and download completion commit together and deletion preserves task history', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-artifacts-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const store = openDownloadState(path.join(root, 'state.sqlite'));
-  t.after(() => store.close());
+  t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const file = path.join(root, 'video.mp4');
   const seriesId = '7609630308928867352', episodeId = '7609630308928867353';
   const key = ['hongguo', seriesId, episodeId, 'media'];

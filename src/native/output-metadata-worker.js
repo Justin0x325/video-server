@@ -161,9 +161,9 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
 
   async function publishSeries(row, input, check) {
     const { source } = input;
-    const refresh = Boolean(row.refresh);
+    const refresh = Boolean(row.force_refresh ?? row.refresh);
     const ready = state.checkedArtifact(root, source, row.series, '', 'metadata');
-    if (ready && (!refresh || state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
+    if (ready && (!refresh || !row.execution_id && state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
     const record = state.getArtifact(source, row.series, '', 'metadata');
     const basename = downloadIdName(row.series);
     const file = ['ready', 'invalid', 'partial'].includes(record?.status) ? path.join(root, record.relative_path)
@@ -197,11 +197,11 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
 
   async function publishEpisode(row, input, part, check, attemptSignal) {
     const { source, episode } = input;
-    const refreshPart = Boolean(row.refresh);
+    const refreshPart = Boolean(row.force_refresh ?? row.refresh);
     const type = artifactKind(part);
     const index = Number(episode.vid_index);
     const ready = state.checkedArtifact(root, source, row.series, row.episode, type, index);
-    if (ready && (!refreshPart || state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
+    if (ready && (!refreshPart || !row.execution_id && state.hasFreshUpdate(row.batch, ready))) return { artifacts: [] };
 
     if (part !== 'base' && source !== 'hongguo') return { status: 'skipped', error: '来源未接入分集评论和弹幕' };
     if (part !== 'base' && isWebEpisodeToken(row.episode))
@@ -270,7 +270,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
   }
 
   async function captureDiscussion(row, input, part, previous, force, checkpoint, signal) {
-    const refresh = Boolean(row.refresh);
+    const refresh = Boolean(row.force_refresh ?? row.refresh);
     const resume = checkpoint(part) || (!refresh && state.previousMetadataCheckpoint(row, part));
     const partial = checkpoint(part + ':partial') || (!refresh && state.previousMetadataCheckpoint(row, part + ':partial'));
     const request = { seriesId: row.series, vid: row.episode, signal, resume, checkpoint: value => checkpoint(part, value) };
@@ -328,7 +328,7 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       const skipped = input.legacyTaskId && validateLegacy?.(input);
       if (skipped) throw Object.assign(new Error(skipped), { code: 'LEGACY_SKIPPED' });
     };
-    state.saveMetadataPart(row, { status: 'running', attempts: row.attempts });
+    if (!state.saveMetadataPart(row, { status: 'running', attempts: row.attempts })) return;
     let result;
     const receipt = () => state.metadataCheckpoint(row, row.part + ':publication');
     try {
@@ -398,6 +398,10 @@ function createOutputMetadataWorker({ state, root, signal, isEnabled, validateLe
       const attempt = AbortSignal.any([signal, controller.signal]);
       const promise = runUnproxied(() => run(row, attempt))
         .then(() => storageRetry.delete(part), error => {
+          if (row.execution_id) {
+            try { state.saveMetadataPart(row, { status: 'pending', attempts: row.attempts }); }
+            catch (failure) { log('恢复执行状态失败', safeErrorText(failure.message)); }
+          }
           storageRetry.set(part, Date.now() + 1000);
           log('元数据进度保存失败', safeErrorText(error?.message || error));
         }).finally(() => {

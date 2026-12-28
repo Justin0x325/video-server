@@ -60,6 +60,8 @@ function setup(t, doc = original, logged = true, oldNames = false) {
 }
 
 test('preview is read-only, migration preserves data and timestamps, and rerun keeps file identities', t => {
+  let available;
+  t.after(() => available?.close());
   const m = setup(t);
   const seriesFile = path.join(m.sub, `${series}_metadata.json`);
   const reviews = { status: 'partial', items: [{ content: 'programme review' }] };
@@ -99,8 +101,7 @@ test('preview is read-only, migration preserves data and timestamps, and rerun k
     });
     assert.ok(sameArtifactFingerprint({ size: row.size, identity: JSON.parse(row.identity) }, info));
   }
-  const available = openDownloadState(m.database);
-  t.after(() => available.close());
+  available = openDownloadState(m.database);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(m.root, rows[2].relative_path))).danmaku, original.danmaku);
   assert.equal(available.checkedArtifact(m.root, source, series, episode, 'danmaku', 1), null);
   assert.ok(available.checkedArtifact(m.root, source, series, episode, 'comments', 1));
@@ -144,7 +145,7 @@ test('unregistered historical name is supported and missing sections do not manu
   const result = m.run();
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(m.query('SELECT kind, relative_path, collected_at FROM artifacts').map(row => [...Object.values(row)]),
-    [['metadata', `${series}/1_${episode}_metadata.json`, null]]);
+    [['metadata', path.join(series, `1_${episode}_metadata.json`), null]]);
   assert.deepEqual(fs.readdirSync(m.sub), [`1_${episode}_metadata.json`]);
   assert.deepEqual(fs.readFileSync(m.archive), m.raw);
   assert.equal(m.run().stats.artifacts, 0);

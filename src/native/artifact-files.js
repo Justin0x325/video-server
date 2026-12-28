@@ -53,13 +53,13 @@ function artifactRecord(root, file, { seriesId, episodeId = '', index = null, ki
   return { source, seriesId, episodeId, index, kind, relativePath, size, identity };
 }
 
-function currentArtifact(root, row) {
+function currentArtifact(root, row, { identityOnly = false } = {}) {
   if (row?.status !== 'ready') return false;
   try {
     const { file, size, identity } = inspectFile(root, row.relative_path);
     const recorded = JSON.parse(row.identity);
     if (size !== row.size || !Object.keys(identity).every(key => identity[key] === recorded[key])) return false;
-    if (row.kind !== 'media') {
+    if (!identityOnly && row.kind !== 'media') {
       const { metadataComplete } = require('./download-metadata');
       const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
